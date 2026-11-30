@@ -543,6 +543,10 @@ const checkIn = async (req, res) => {
       console.error('Attendance streak tracking error:', streakErr);
     }
 
+    try {
+      require('./analyticsController').invalidateStudentAnalyticsCache(req.user._id);
+    } catch {}
+
     res.status(201).json(attendance);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -574,7 +578,14 @@ const checkOut = async (req, res) => {
 
       evaluateAttendanceRecord(attendance, elapsedSec);
       await attendance.save();
+      try {
+        require('./analyticsController').invalidateStudentAnalyticsCache(attendance.studentId);
+      } catch {}
     }
+
+    try {
+      require('./analyticsController').invalidateStudentAnalyticsCache(req.user._id);
+    } catch {}
 
     res.json(attendance);
   } catch (error) {
@@ -909,6 +920,9 @@ const adminCheckOutStudent = async (req, res) => {
 
       evaluateAttendanceRecord(attendance, elapsedSec);
       await attendance.save();
+      try {
+        require('./analyticsController').invalidateStudentAnalyticsCache(attendance.studentId);
+      } catch {}
 
       // Emit socket event
       try {
@@ -917,6 +931,9 @@ const adminCheckOutStudent = async (req, res) => {
       } catch (err) {
         console.error('Failed to emit force-checkout socket event:', err);
       }
+      try {
+        require('./analyticsController').invalidateStudentAnalyticsCache(attendance.studentId);
+      } catch {}
     }
 
     res.json(attendance);
@@ -986,6 +1003,9 @@ const adminCheckOutAll = async (req, res) => {
 
       evaluateAttendanceRecord(attendance, elapsedSec);
       await attendance.save();
+      try {
+        require('./analyticsController').invalidateStudentAnalyticsCache(attendance.studentId);
+      } catch {}
 
       // Emit socket event
       try {

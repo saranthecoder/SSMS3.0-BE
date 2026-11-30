@@ -32,6 +32,10 @@ const applyLeave = async (req, res) => {
       attachmentUrl
     });
 
+    try {
+      require('./analyticsController').invalidateStudentAnalyticsCache(req.user._id);
+    } catch {}
+
     res.status(201).json(leave);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -231,6 +235,10 @@ const updateLeaveStatus = async (req, res) => {
         }
       }
     }
+
+    try {
+      require('./analyticsController').invalidateStudentAnalyticsCache(leave.studentId);
+    } catch {}
 
     res.json(leave);
   } catch (error) {

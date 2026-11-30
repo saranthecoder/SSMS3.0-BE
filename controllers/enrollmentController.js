@@ -71,6 +71,12 @@ const approveEnrollment = async (req, res) => {
         ensureBatchCommonGroup(enrollment.batchId).catch(err => console.warn('Enrollment group sync error:', err.message));
       }
 
+      try {
+        const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+        invalidateStudentAnalyticsCache(enrollment.studentId);
+        invalidateLeaderboardCache(enrollment.batchId);
+      } catch {}
+
       res.json(updatedEnrollment);
     } else {
       res.status(404).json({ message: 'Enrollment request not found' });
@@ -90,6 +96,11 @@ const rejectEnrollment = async (req, res) => {
     if (enrollment) {
       enrollment.status = 'rejected';
       const updatedEnrollment = await enrollment.save();
+      try {
+        const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+        invalidateStudentAnalyticsCache(enrollment.studentId);
+        invalidateLeaderboardCache(enrollment.batchId);
+      } catch {}
       res.json(updatedEnrollment);
     } else {
       res.status(404).json({ message: 'Enrollment request not found' });

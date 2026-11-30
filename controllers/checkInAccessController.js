@@ -6,15 +6,13 @@ const {
   getISTDayStartUTC,
   evaluateBatchEligibility
 } = require('../utils/checkinEligibility');
+const {
+  normalizeHHmm,
+  getISTTimeStr,
+  resolveAutoScheduleTargetIds
+} = require('../utils/autoWfhScheduler');
 
-const getISTTimeStr = (date = new Date()) => {
-  const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  const hours = String(istTime.getHours()).padStart(2, '0');
-  const minutes = String(istTime.getMinutes()).padStart(2, '0');
-  return `${hours}:${minutes}`;
-};
-
-// Helper: Automatically grant scheduled WFH access to all students of a batch
+// Helper: Automatically grant scheduled WFH access to all eligible/cohort students of a batch
 const triggerAutoWfhGrant = async (batchId, dateStr = getISTDateStr()) => {
   try {
     const DailyWorkload = require('../models/DailyWorkload');
@@ -29,15 +27,22 @@ const triggerAutoWfhGrant = async (batchId, dateStr = getISTDateStr()) => {
     const effOnsiteMin = dw.onsiteMinHours || 2;
     const effOnsiteMax = dw.onsiteMaxHours || 10;
 
-    const existingGrants = dw.restrictedToGranted
-      ? await CheckInAccess.find({ batchId, dateStr }).select('studentId').lean()
-      : [];
+    const existingGrants = await CheckInAccess.find({ batchId, dateStr }).select('studentId').lean();
     const enrollments = dw.restrictedToGranted
       ? []
       : await Enrollment.find({ batchId, status: 'approved' }).select('studentId').lean();
-    const studentIds = dw.restrictedToGranted
-      ? existingGrants.map(g => g.studentId)
-      : enrollments.map(e => e.studentId);
+
+    const studentIds = resolveAutoScheduleTargetIds({
+      restrictedToGranted: Boolean(dw.restrictedToGranted),
+      activatedStudentIds: dw.activatedStudentIds || [],
+      currentGrantedIds: existingGrants.map(g => g.studentId),
+      approvedStudentIds: enrollments.map(e => e.studentId)
+    });
+
+    // Guard against permanently locking autoWfhGranted=true if no target students exist yet
+    if (studentIds.length === 0) {
+      return false;
+    }
 
     // Mark DailyWorkload as wfhAllocated: true and autoWfhGranted: true
     dw.wfhAllocated = true;
@@ -45,23 +50,25 @@ const triggerAutoWfhGrant = async (batchId, dateStr = getISTDateStr()) => {
     await dw.save();
 
     for (const sId of studentIds) {
+      const accessSet = {
+        accessType: 'wfh',
+        workHours: effWfhMin,
+        minHours: effWfhMin,
+        maxHours: effWfhMax,
+        onsiteMinHours: effOnsiteMin,
+        onsiteMaxHours: effOnsiteMax,
+        wfhMinHours: effWfhMin,
+        wfhMaxHours: effWfhMax,
+        onsiteAllocated: Boolean(dw.onsiteAllocated),
+        wfhAllocated: true
+      };
+      if (dw.updatedBy) {
+        accessSet.grantedBy = dw.updatedBy;
+      }
+
       await CheckInAccess.findOneAndUpdate(
-        { studentId: sId, dateStr },
-        {
-          $set: {
-            batchId,
-            accessType: 'wfh',
-            workHours: effWfhMin,
-            minHours: effWfhMin,
-            maxHours: effWfhMax,
-            onsiteMinHours: effOnsiteMin,
-            onsiteMaxHours: effOnsiteMax,
-            wfhMinHours: effWfhMin,
-            wfhMaxHours: effWfhMax,
-            onsiteAllocated: Boolean(dw.onsiteAllocated),
-            wfhAllocated: true
-          }
-        },
+        { studentId: sId, batchId, dateStr },
+        { $set: accessSet },
         { upsert: true }
       );
 
@@ -84,14 +91,28 @@ const triggerAutoWfhGrant = async (batchId, dateStr = getISTDateStr()) => {
     }
 
     try {
-      const { emitToBatch } = require('../sockets/socketHandlers');
-      emitToBatch(batchId.toString(), 'checkin_access_updated', {
+      const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+      studentIds.forEach(sId => invalidateStudentAnalyticsCache(sId));
+    } catch {}
+
+    try {
+      const { emitToUser, emitToBatch } = require('../sockets/socketHandlers');
+      const socketPayload = {
+        hasAccess: true,
         batchId: batchId.toString(),
         accessType: 'wfh',
+        workHours: effWfhMin,
+        minHours: effWfhMin,
+        maxHours: effWfhMax,
         autoScheduled: true
-      });
+      };
+      emitToBatch(batchId.toString(), 'checkin-access-updated', socketPayload);
+      emitToBatch(batchId.toString(), 'checkin_access_updated', socketPayload);
       emitToBatch(batchId.toString(), 'attendance_policy_updated', {
         batchId: batchId.toString()
+      });
+      studentIds.forEach(sId => {
+        emitToUser(sId.toString(), 'checkin-access-updated', socketPayload);
       });
     } catch (socketErr) {}
 
@@ -113,17 +134,19 @@ const triggerAutoOnsiteCheckoutAndRevoke = async (batchId, dateStr = getISTDateS
     const dw = await DailyWorkload.findOne({ batchId, dateStr });
     if (!dw || !dw.autoOnsiteCheckoutEnabled) return false;
 
-    const existingGrants = dw.restrictedToGranted
-      ? await CheckInAccess.find({ batchId, dateStr }).select('studentId').lean()
-      : [];
+    const existingGrants = await CheckInAccess.find({ batchId, dateStr }).select('studentId').lean();
     const enrollments = dw.restrictedToGranted
       ? []
       : await Enrollment.find({ batchId, status: 'approved' }).select('studentId').lean();
-    const studentIds = dw.restrictedToGranted
-      ? existingGrants.map(g => g.studentId)
-      : enrollments.map(e => e.studentId);
 
-    // Mark DailyWorkload as autoOnsiteCheckoutDone: true
+    const studentIds = resolveAutoScheduleTargetIds({
+      restrictedToGranted: Boolean(dw.restrictedToGranted),
+      activatedStudentIds: dw.activatedStudentIds || [],
+      currentGrantedIds: existingGrants.map(g => g.studentId),
+      approvedStudentIds: enrollments.map(e => e.studentId)
+    });
+
+    // Mark DailyWorkload as autoOnsiteCheckoutDone: true (preserving activatedStudentIds for later Auto-WFH)
     dw.autoOnsiteCheckoutDone = true;
     await dw.save();
 
@@ -149,25 +172,36 @@ const triggerAutoOnsiteCheckoutAndRevoke = async (batchId, dateStr = getISTDateS
         await record.save();
       }
 
-      // 2. Remove On-Site check-in access for all students in this batch for today
+      // 2. Remove On-Site check-in access for these students for today
       await CheckInAccess.deleteMany({
         studentId: { $in: studentIds },
         batchId,
         dateStr,
         accessType: { $ne: 'wfh' }
       });
+
+      try {
+        const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+        studentIds.forEach(sId => invalidateStudentAnalyticsCache(sId));
+      } catch {}
     }
 
     try {
-      const { emitToBatch } = require('../sockets/socketHandlers');
-      emitToBatch(batchId.toString(), 'checkin_access_updated', {
+      const { emitToUser, emitToBatch } = require('../sockets/socketHandlers');
+      const socketPayload = {
+        hasAccess: false,
         batchId: batchId.toString(),
         accessType: 'none',
         autoOnsiteCheckout: true
-      });
+      };
+      emitToBatch(batchId.toString(), 'checkin-access-updated', socketPayload);
+      emitToBatch(batchId.toString(), 'checkin_access_updated', socketPayload);
       emitToBatch(batchId.toString(), 'attendance_updated', {
         batchId: batchId.toString(),
         autoOnsiteCheckout: true
+      });
+      studentIds.forEach(sId => {
+        emitToUser(sId.toString(), 'checkin-access-updated', socketPayload);
       });
     } catch (socketErr) {}
 
@@ -274,7 +308,10 @@ const grantAccess = async (req, res) => {
     }
     const dailyWl = await DailyWorkload.findOneAndUpdate(
       { batchId, dateStr },
-      { $set: dailyWlUpdate },
+      {
+        $set: dailyWlUpdate,
+        $addToSet: { activatedStudentIds: { $each: targetStudentIds } }
+      },
       { upsert: true, returnDocument: 'after' }
     );
 
@@ -366,6 +403,11 @@ const grantAccess = async (req, res) => {
       console.warn('Socket emit error in grantAccess:', socketErr.message);
     }
 
+    try {
+      const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+      targetStudentIds.forEach(id => invalidateStudentAnalyticsCache(id));
+    } catch {}
+
     const skippedCount = studentIds.length - targetStudentIds.length;
     let message = 'Access granted successfully.';
     if (skippedCount > 0) {
@@ -391,13 +433,23 @@ const revokeAccess = async (req, res) => {
 
     const dateStr = getISTDateStr();
 
-    if (studentIds && Array.isArray(studentIds) && studentIds.length > 0) {
-      await CheckInAccess.deleteMany({ studentId: { $in: studentIds }, batchId, dateStr });
-    } else if (studentId) {
-      await CheckInAccess.findOneAndDelete({ studentId, batchId, dateStr });
-    } else {
+    const revokedIds = (studentIds && Array.isArray(studentIds) && studentIds.length > 0)
+      ? studentIds
+      : (studentId ? [studentId] : []);
+
+    if (revokedIds.length === 0) {
       return res.status(400).json({ message: 'studentId or studentIds is required.' });
     }
+
+    await CheckInAccess.deleteMany({ studentId: { $in: revokedIds }, batchId, dateStr });
+
+    try {
+      const DailyWorkload = require('../models/DailyWorkload');
+      await DailyWorkload.updateOne(
+        { batchId, dateStr },
+        { $pullAll: { activatedStudentIds: revokedIds } }
+      );
+    } catch {}
 
     // Emit real-time socket event so student dashboards update immediately without manual reload
     try {
@@ -411,6 +463,12 @@ const revokeAccess = async (req, res) => {
     } catch (socketErr) {
       console.warn('Socket emit error in revokeAccess:', socketErr.message);
     }
+
+    try {
+      const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+      if (studentId) invalidateStudentAnalyticsCache(studentId);
+      if (Array.isArray(studentIds)) studentIds.forEach(id => invalidateStudentAnalyticsCache(id));
+    } catch {}
 
     res.status(200).json({ message: 'Access revoked successfully.' });
   } catch (error) {
@@ -439,6 +497,17 @@ const getTodayAccess = async (req, res) => {
 
     const yesterdayDateStr = getPreviousDayISTDateStr();
     const todayStartIST = getISTDayStartUTC();
+
+    if (batchId) {
+      const existingDw = await DailyWorkload.findOne({ batchId, dateStr }).lean();
+      const currentISTTime = getISTTimeStr();
+      if (existingDw?.autoOnsiteCheckoutEnabled && !existingDw.autoOnsiteCheckoutDone && currentISTTime >= normalizeHHmm(existingDw.autoOnsiteCheckoutTime, '17:00')) {
+        await triggerAutoOnsiteCheckoutAndRevoke(batchId, dateStr);
+      }
+      if (existingDw?.autoWfhEnabled && !existingDw.autoWfhGranted && currentISTTime >= normalizeHHmm(existingDw.autoWfhTime, '19:00')) {
+        await triggerAutoWfhGrant(batchId, dateStr);
+      }
+    }
 
     const [grants, leaves, dailyWorkload, batchEnrollments, prevTasks] = await Promise.all([
       CheckInAccess.find(query)
@@ -571,9 +640,12 @@ const getMyStatus = async (req, res) => {
       const bId = primaryBatch._id || primaryBatch;
       dailyWl = await DailyWorkload.findOne({ batchId: bId, dateStr }).lean();
 
-      // Check auto WFH scheduled grant
+      // Check auto WFH scheduled grant (and auto On-Site checkout if past due)
       const currentISTTime = getISTTimeStr();
-      if (dailyWl && dailyWl.autoWfhEnabled && !dailyWl.autoWfhGranted && currentISTTime >= (dailyWl.autoWfhTime || '19:00')) {
+      if (dailyWl && dailyWl.autoOnsiteCheckoutEnabled && !dailyWl.autoOnsiteCheckoutDone && currentISTTime >= normalizeHHmm(dailyWl.autoOnsiteCheckoutTime, '17:00')) {
+        await triggerAutoOnsiteCheckoutAndRevoke(bId, dateStr);
+      }
+      if (dailyWl && dailyWl.autoWfhEnabled && !dailyWl.autoWfhGranted && currentISTTime >= normalizeHHmm(dailyWl.autoWfhTime, '19:00')) {
         await triggerAutoWfhGrant(bId, dateStr);
         dailyWl = await DailyWorkload.findOne({ batchId: bId, dateStr }).lean();
       }
@@ -738,7 +810,9 @@ const saveDailyWorkload = async (req, res) => {
       ? Number(wfhMaxHours) : 10;
 
     const currentISTTime = getISTTimeStr();
-    const effAutoOnsiteTime = autoOnsiteCheckoutTime || '17:00';
+    const effAutoWfhEnabled = autoWfhEnabled !== undefined ? Boolean(autoWfhEnabled) : false;
+    const effAutoWfhTime = normalizeHHmm(autoWfhTime, '19:00');
+    const effAutoOnsiteTime = normalizeHHmm(autoOnsiteCheckoutTime, '17:00');
     const effAutoOnsiteEnabled = autoOnsiteCheckoutEnabled !== undefined ? Boolean(autoOnsiteCheckoutEnabled) : false;
 
     const workload = await DailyWorkload.findOneAndUpdate(
@@ -751,14 +825,17 @@ const saveDailyWorkload = async (req, res) => {
           wfhAllocated: Boolean(wfhAllocated),
           wfhMinHours: effWfhMin,
           wfhMaxHours: effWfhMax,
-          autoWfhEnabled: autoWfhEnabled !== undefined ? Boolean(autoWfhEnabled) : false,
-          autoWfhTime: autoWfhTime || '19:00',
+          autoWfhEnabled: effAutoWfhEnabled,
+          autoWfhTime: effAutoWfhTime,
+          ...(effAutoWfhEnabled && currentISTTime < effAutoWfhTime ? { autoWfhGranted: false } : {}),
           autoOnsiteCheckoutEnabled: effAutoOnsiteEnabled,
           autoOnsiteCheckoutTime: effAutoOnsiteTime,
           ...(effAutoOnsiteEnabled && currentISTTime < effAutoOnsiteTime ? { autoOnsiteCheckoutDone: false } : {}),
-          ...(saveOnly ? { restrictedToGranted: true } : {}),
           notes: notes || '',
           updatedBy: req.user._id
+        },
+        $setOnInsert: {
+          restrictedToGranted: false
         }
       },
       { upsert: true, returnDocument: 'after' }
@@ -766,15 +843,15 @@ const saveDailyWorkload = async (req, res) => {
 
     await Batch.findByIdAndUpdate(batchId, {
       $set: {
-        autoWfhEnabled: autoWfhEnabled !== undefined ? Boolean(autoWfhEnabled) : false,
-        autoWfhTime: autoWfhTime || '19:00',
+        autoWfhEnabled: effAutoWfhEnabled,
+        autoWfhTime: effAutoWfhTime,
         autoOnsiteCheckoutEnabled: effAutoOnsiteEnabled,
         autoOnsiteCheckoutTime: effAutoOnsiteTime
       }
     });
 
-    // When saveOnly is true, do NOT bulk-grant WFH to unselected students automatically
-    if (!saveOnly && autoWfhEnabled && currentISTTime >= (autoWfhTime || '19:00')) {
+    // When saveOnly is true, do NOT bulk-grant WFH to unselected students immediately
+    if (!saveOnly && effAutoWfhEnabled && currentISTTime >= effAutoWfhTime) {
       await triggerAutoWfhGrant(batchId, dateStr);
     }
 
@@ -834,6 +911,10 @@ const saveDailyWorkload = async (req, res) => {
         workload
       });
     } catch (e) {}
+
+    try {
+      require('./analyticsController').invalidateStudentAnalyticsCache();
+    } catch {}
 
     res.status(200).json({
       success: true,
@@ -896,12 +977,12 @@ const activateDailyWorkload = async (req, res) => {
     const effWfhMin = Number(wfhMinHours ?? existingDw?.wfhMinHours ?? 4) || 4;
     const effWfhMax = Number(wfhMaxHours ?? existingDw?.wfhMaxHours ?? 10) || 10;
     const effAutoWfhEnabled = autoWfhEnabled !== undefined ? Boolean(autoWfhEnabled) : Boolean(existingDw?.autoWfhEnabled ?? true);
-    const effAutoWfhTime = autoWfhTime || existingDw?.autoWfhTime || '19:00';
+    const effAutoWfhTime = normalizeHHmm(autoWfhTime || existingDw?.autoWfhTime, '19:00');
     const effAutoOnsiteEnabled = autoOnsiteCheckoutEnabled !== undefined ? Boolean(autoOnsiteCheckoutEnabled) : Boolean(existingDw?.autoOnsiteCheckoutEnabled ?? true);
-    const effAutoOnsiteTime = autoOnsiteCheckoutTime || existingDw?.autoOnsiteCheckoutTime || '17:00';
+    const effAutoOnsiteTime = normalizeHHmm(autoOnsiteCheckoutTime || existingDw?.autoOnsiteCheckoutTime, '17:00');
     const currentISTTime = getISTTimeStr();
 
-    // Persist DailyWorkload benchmark & mark restrictedToGranted so auto-schedule only affects granted students
+    // Persist DailyWorkload benchmark & remember selected studentIds so Auto-Checkout/Auto-WFH target them alone
     const workload = await DailyWorkload.findOneAndUpdate(
       { batchId, dateStr },
       {
@@ -914,10 +995,12 @@ const activateDailyWorkload = async (req, res) => {
           wfhMaxHours: effWfhMax,
           autoWfhEnabled: effAutoWfhEnabled,
           autoWfhTime: effAutoWfhTime,
+          ...(effAutoWfhEnabled && currentISTTime < effAutoWfhTime ? { autoWfhGranted: false } : {}),
           autoOnsiteCheckoutEnabled: effAutoOnsiteEnabled,
           autoOnsiteCheckoutTime: effAutoOnsiteTime,
           ...(effAutoOnsiteEnabled && currentISTTime < effAutoOnsiteTime ? { autoOnsiteCheckoutDone: false } : {}),
           restrictedToGranted: true,
+          activatedStudentIds: studentIds,
           notes: notes !== undefined ? notes : (existingDw?.notes || ''),
           updatedBy: req.user._id
         }
@@ -1046,6 +1129,11 @@ const activateDailyWorkload = async (req, res) => {
     } catch (socketErr) {
       console.warn('Socket emit error in activateDailyWorkload:', socketErr.message);
     }
+
+    try {
+      const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+      activatedIds.forEach(id => invalidateStudentAnalyticsCache(id));
+    } catch {}
 
     const msgParts = [`Daily Workload activated for ${activatedIds.length} selected student(s).`];
     if (skippedLeaveCount > 0) {

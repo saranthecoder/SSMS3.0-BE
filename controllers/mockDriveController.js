@@ -534,6 +534,12 @@ const saveMockDrive = async (req, res) => {
       }
     }
 
+    try {
+      const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+      invalidateStudentAnalyticsCache();
+      invalidateLeaderboardCache(batchId);
+    } catch {}
+
     res.status(201).json({
       message: 'Mock drive and score reports saved successfully',
       mockDrive,
@@ -602,6 +608,12 @@ const deleteMockDrive = async (req, res) => {
     // Remove the mock drive itself
     await mockDrive.deleteOne();
 
+    try {
+      const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+      invalidateStudentAnalyticsCache();
+      invalidateLeaderboardCache(mockDrive.batchId);
+    } catch {}
+
     res.json({ message: 'Mock drive and score reports deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -635,6 +647,11 @@ const updateStudentScoreManually = async (req, res) => {
     scoreRecord.attended = attended !== undefined ? attended : scoreRecord.attended;
 
     await scoreRecord.save();
+    try {
+      const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+      invalidateStudentAnalyticsCache(studentId);
+      invalidateLeaderboardCache();
+    } catch {}
     res.json({ message: 'Score record updated successfully', scoreRecord });
   } catch (error) {
     res.status(500).json({ message: error.message });

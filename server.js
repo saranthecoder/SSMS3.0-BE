@@ -376,32 +376,35 @@ cron.schedule('* * * * *', async () => {
       getISTTimeStr,
       getISTDateStr
     } = require('./controllers/checkInAccessController');
+    const { normalizeHHmm } = require('./utils/autoWfhScheduler');
     const dateStr = getISTDateStr();
     const currentISTTime = getISTTimeStr();
 
     const pendingWorkloads = await DailyWorkload.find({
       dateStr,
       autoWfhEnabled: true,
-      autoWfhGranted: { $ne: true },
-      autoWfhTime: { $lte: currentISTTime }
+      autoWfhGranted: { $ne: true }
     });
 
     for (const dw of pendingWorkloads) {
-      await triggerAutoWfhGrant(dw.batchId, dateStr);
+      if (normalizeHHmm(dw.autoWfhTime, '19:00') <= currentISTTime) {
+        await triggerAutoWfhGrant(dw.batchId, dateStr);
+      }
     }
 
     const pendingOnsiteCheckouts = await DailyWorkload.find({
       dateStr,
       autoOnsiteCheckoutEnabled: true,
-      autoOnsiteCheckoutDone: { $ne: true },
-      autoOnsiteCheckoutTime: { $lte: currentISTTime }
+      autoOnsiteCheckoutDone: { $ne: true }
     });
 
     for (const dw of pendingOnsiteCheckouts) {
-      await triggerAutoOnsiteCheckoutAndRevoke(dw.batchId, dateStr);
+      if (normalizeHHmm(dw.autoOnsiteCheckoutTime, '17:00') <= currentISTTime) {
+        await triggerAutoOnsiteCheckoutAndRevoke(dw.batchId, dateStr);
+      }
     }
   } catch (err) {
-    // silently handle background job errors
+    console.error('Auto-Schedule WFH/Onsite cron error:', err.message);
   }
 });
 

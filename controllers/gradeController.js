@@ -1,7 +1,7 @@
 const Grade = require('../models/Grade');
 const Submission = require('../models/Submission');
 const socketHandlers = require('../sockets/socketHandlers');
-const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
 
 // @desc    Add grade to a submission
 // @route   POST /api/grades
@@ -137,9 +137,10 @@ const addGrade = async (req, res) => {
     savePromises.push(submission.save());
     await Promise.all(savePromises);
 
-    // Invalidate student analytics cache immediately
+    // Invalidate student analytics & leaderboard caches immediately
     if (submission.studentId) {
       invalidateStudentAnalyticsCache(submission.studentId);
+      invalidateLeaderboardCache(submission.taskId?.batchId);
       // Real-time socket notification to the student
       try {
         socketHandlers.emitToUser(submission.studentId.toString(), 'task-graded', {
@@ -186,6 +187,7 @@ const updateGrade = async (req, res) => {
       const sub = await Submission.findByIdAndUpdate(grade.submissionId, { status: 'graded' }).populate('taskId');
       if (sub?.studentId) {
         invalidateStudentAnalyticsCache(sub.studentId);
+        invalidateLeaderboardCache(sub.taskId?.batchId);
         try {
           socketHandlers.emitToUser(sub.studentId.toString(), 'task-graded', {
             gradeId: updatedGrade._id,

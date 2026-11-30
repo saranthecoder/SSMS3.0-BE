@@ -149,10 +149,31 @@ const getLeaderboardData = async (batchId) => {
 };
 
 const { getApprovedBatchIds } = require('../utils/studentBatchCache');
+const { computeStudentAttendanceStats } = require('../utils/studentAttendanceStats');
 
 // In-memory cache for student analytics to avoid heavy queries.
 const studentAnalyticsCache = {};
 const STUDENT_ANALYTICS_CACHE_TTL_MS = 30000; // 30s Cache TTL for fast responsiveness
+
+const invalidateLeaderboardCache = (batchId = null) => {
+  if (batchId) {
+    delete leaderboardCache[batchId.toString()];
+  } else {
+    Object.keys(leaderboardCache).forEach(k => delete leaderboardCache[k]);
+  }
+};
+
+const formatLeaveRangeLabel = (leave) => {
+  if (!leave) return '';
+  if (leave.leaveType === 'multiple_days' && leave.startDate && leave.endDate) {
+    return `${leave.startDate} to ${leave.endDate}`;
+  }
+  if (leave.leaveType === 'hours' && leave.startDate) {
+    const timeRange = (leave.startTime && leave.endTime) ? ` (${leave.startTime} - ${leave.endTime})` : '';
+    return `${leave.startDate}${timeRange}`;
+  }
+  return leave.startDate || leave.date || '';
+};
 
 const invalidateStudentAnalyticsCache = (studentId = null) => {
   if (studentId) {
@@ -183,24 +204,26 @@ const getStudentAnalytics = async (req, res) => {
     }
 
     if (isMini) {
-      // Get all approved batch IDs from memory cache
-      const batchIds = await getApprovedBatchIds(studentId);
+      // Get all approved batch IDs from memory cache (filter out orphaned null batches)
+      const rawBatchIds = await getApprovedBatchIds(studentId);
+      const existingBatches = await Batch.find({ _id: { $in: rawBatchIds } }).select('_id').lean();
+      const batchIds = existingBatches.map(b => b._id);
 
       const [
-        totalTasks,
+        unlockedTasksList,
         submissions,
         recentMessagesCount,
         newTasks,
         leaveUpdates
       ] = await Promise.all([
-        Task.countDocuments({
+        Task.find({
           batchId: { $in: batchIds },
           $or: [
             { scheduledAt: { $exists: false } },
             { scheduledAt: null },
             { scheduledAt: { $lte: new Date() } }
           ]
-        }),
+        }).select('_id').lean(),
         Submission.find({ studentId }).select('_id taskId status createdAt updatedAt').lean(),
         Message.countDocuments({
           createdAt: { $gte: new Date(Date.now() - 7 * 24 * 3600 * 1000) },
@@ -219,8 +242,17 @@ const getStudentAnalytics = async (req, res) => {
             { scheduledAt: { $lte: new Date() } }
           ]
         }).sort({ createdAt: -1 }).limit(5).select('title createdAt').lean(),
-        Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date reason status updatedAt').lean()
+        Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date startDate endDate leaveType startTime endTime reason status updatedAt').lean()
       ]);
+
+      const unlockedTaskIdsSet = new Set(unlockedTasksList.map(t => t._id.toString()));
+      const completedTaskIdsSet = new Set(
+        submissions
+          .filter(s => s.taskId && s.status !== 'resubmit' && unlockedTaskIdsSet.has(s.taskId.toString()))
+          .map(s => s.taskId.toString())
+      );
+      const miniTotalTasks = unlockedTasksList.length;
+      const miniCompletedTasks = completedTaskIdsSet.size;
 
       // Fetch 5 latest grades
       const latestGrades = await Grade.find({ submissionId: { $in: submissions.map(s => s._id) } })
@@ -291,11 +323,12 @@ const getStudentAnalytics = async (req, res) => {
 
       leaveUpdates.forEach(l => {
         if (new Date() - new Date(l.updatedAt) < 7 * 24 * 60 * 60 * 1000) {
+          const dateLabel = formatLeaveRangeLabel(l);
           notifications.push({
             id: 'nl_' + l._id,
             type: l.status === 'approved' ? 'grade' : 'warning',
             title: `Leave Request ${l.status.charAt(0).toUpperCase() + l.status.slice(1)}`,
-            message: `Your leave for ${new Date(l.date).toLocaleDateString()} was ${l.status}.`,
+            message: dateLabel ? `Your leave for ${dateLabel} was ${l.status}.` : `Your leave request was ${l.status}.`,
             time: l.updatedAt
           });
         }
@@ -334,7 +367,7 @@ const getStudentAnalytics = async (req, res) => {
       notifications = notifications.slice(0, 10);
 
       const miniPayload = {
-        pendingTasks: Math.max(0, totalTasks - submissions.length),
+        pendingTasks: Math.max(0, miniTotalTasks - miniCompletedTasks),
         recentChats: recentMessagesCount,
         notifications
       };
@@ -347,30 +380,32 @@ const getStudentAnalytics = async (req, res) => {
       return res.json(miniPayload);
     }
 
-    // Get all enrollments for student (populated to get batch start date)
-    const enrollments = await Enrollment.find({ studentId, status: 'approved' }).populate('batchId').lean();
-    const batchIds = enrollments.map(e => e.batchId?._id || e.batchId);
+    // Get all enrollments for student and filter out orphaned batch references
+    const rawEnrollments = await Enrollment.find({ studentId, status: 'approved' }).populate('batchId').lean();
+    const enrollments = rawEnrollments.filter(e => e.batchId && e.batchId._id);
+    const primaryEnrollment = enrollments.find(e => e.batchId.status === 'Active') || enrollments[0] || null;
+    const primaryBatch = primaryEnrollment ? primaryEnrollment.batchId : null;
+    const batchIds = enrollments.map(e => e.batchId._id);
 
     // Run first batch of queries in parallel
     const [
-      totalTasks,
+      unlockedTasksList,
       submissions,
       recentMessagesList,
-      allBatchesCount,
-      activeBatchesList,
+      allStudentEnrollments,
       pendingLeavesCount,
       latestLeave,
       newTasks,
       leaveUpdates
     ] = await Promise.all([
-      Task.countDocuments({
+      Task.find({
         batchId: { $in: batchIds },
         $or: [
           { scheduledAt: { $exists: false } },
           { scheduledAt: null },
           { scheduledAt: { $lte: new Date() } }
         ]
-      }),
+      }).select('_id title createdAt').sort({ createdAt: -1 }).lean(),
       Submission.find({ studentId }).select('_id taskId status createdAt updatedAt').populate('taskId', 'title maxMarks').lean(),
       Message.find({
         createdAt: { $gte: new Date(Date.now() - 7 * 24 * 3600 * 1000) },
@@ -381,10 +416,9 @@ const getStudentAnalytics = async (req, res) => {
           { batchId: { $in: batchIds }, recipientId: null }
         ]
       }).sort({ createdAt: -1 }).limit(3).populate('senderId', 'name').select('senderId text createdAt').lean(),
-      Batch.countDocuments({ status: { $in: ['Active', 'Upcoming'] } }),
-      Batch.find({ _id: { $in: batchIds } }).limit(3).select('batchName status').lean(),
+      Enrollment.find({ studentId }).select('batchId').lean(),
       Leave.countDocuments({ studentId, status: 'pending' }),
-      Leave.findOne({ studentId }).sort({ createdAt: -1 }).select('date reason status createdAt').lean(),
+      Leave.findOne({ studentId }).sort({ createdAt: -1 }).select('date startDate endDate leaveType startTime endTime reason status createdAt').lean(),
       Task.find({
         batchId: { $in: batchIds },
         $or: [
@@ -393,14 +427,32 @@ const getStudentAnalytics = async (req, res) => {
           { scheduledAt: { $lte: new Date() } }
         ]
       }).sort({ createdAt: -1 }).limit(5).select('title createdAt').lean(),
-      Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date reason status updatedAt').lean()
+      Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date startDate endDate leaveType startTime endTime reason status updatedAt').lean()
     ]);
 
-    const completedTasks = submissions.length;
+    const unlockedTaskIdsSet = new Set(unlockedTasksList.map(t => t._id.toString()));
+    const totalTasks = unlockedTasksList.length;
+    const completedTaskIdsSet = new Set(
+      submissions
+        .filter(s => s.taskId && s.status !== 'resubmit' && unlockedTaskIdsSet.has(s.taskId._id.toString()))
+        .map(s => s.taskId._id.toString())
+    );
+    const completedTasks = completedTaskIdsSet.size;
+    const pendingTasks = Math.max(0, totalTasks - completedTasks);
     const taskCompletionRate = totalTasks === 0 ? 0 : Math.round((completedTasks / totalTasks) * 100);
     const recentChats = recentMessagesList.length;
+
     const myBatchesCount = enrollments.length;
-    const availableBatchesCount = Math.max(0, allBatchesCount - myBatchesCount);
+    const activeBatchesList = enrollments.map(e => ({
+      _id: e.batchId._id,
+      batchName: e.batchId.batchName,
+      status: e.batchId.status
+    }));
+    const allStudentBatchIds = allStudentEnrollments.map(e => e.batchId).filter(Boolean);
+    const availableBatchesCount = await Batch.countDocuments({
+      status: { $in: ['Active', 'Upcoming'] },
+      _id: { $nin: allStudentBatchIds }
+    });
 
     // Get grades for these submissionIds (without heavy nested populate!)
     const submissionIds = submissions.map(s => s._id);
@@ -418,10 +470,11 @@ const getStudentAnalytics = async (req, res) => {
     let totalMaxMarks = 0;
 
     grades.forEach(grade => {
-      totalMarksObtained += grade.marksObtained;
       const sub = submissionMap[grade.submissionId.toString()];
       if (sub && sub.taskId) {
-        totalMaxMarks += sub.taskId.maxMarks;
+        const maxMarks = (sub.taskId.maxMarks && Number(sub.taskId.maxMarks) > 0) ? Number(sub.taskId.maxMarks) : 100;
+        totalMarksObtained += (grade.marksObtained || 0);
+        totalMaxMarks += maxMarks;
       }
     });
 
@@ -431,17 +484,25 @@ const getStudentAnalytics = async (req, res) => {
     if (averageScore >= 80) performanceTrend = 'Improving';
     else if (averageScore >= 60) performanceTrend = 'Stable';
 
-    // Chart Data (Student Performance Trend) - Up to 7 most recent grades
-    const sortedGrades = [...grades].sort((a, b) => new Date(a.reviewedAt || a.createdAt) - new Date(b.reviewedAt || b.createdAt));
+    // Chart Data (Student Performance Trend) - Up to 7 most recent grades normalized to percentage (0-100)
+    const sortedGrades = [...grades]
+      .filter(g => {
+        const sub = submissionMap[g.submissionId.toString()];
+        return Boolean(sub && sub.taskId);
+      })
+      .sort((a, b) => new Date(a.reviewedAt || a.createdAt) - new Date(b.reviewedAt || b.createdAt));
     const recentGrades = sortedGrades.slice(-7);
     
     const chartData = recentGrades.map(g => {
       const sub = submissionMap[g.submissionId.toString()];
       const taskTitle = sub?.taskId?.title || 'Task';
+      const maxMarks = (sub?.taskId?.maxMarks && Number(sub.taskId.maxMarks) > 0) ? Number(sub.taskId.maxMarks) : 100;
+      const pctScore = Math.min(100, Math.max(0, Math.round(((g.marksObtained || 0) / maxMarks) * 100)));
       return {
         name: taskTitle.length > 15 ? taskTitle.substring(0, 15) + '...' : taskTitle,
-        score: g.marksObtained,
-        max: sub?.taskId?.maxMarks || 100
+        score: pctScore,
+        marksObtained: g.marksObtained || 0,
+        max: maxMarks
       };
     });
 
@@ -489,21 +550,21 @@ const getStudentAnalytics = async (req, res) => {
 
     leaveUpdates.forEach(l => {
       if (new Date() - new Date(l.updatedAt) < 7 * 24 * 60 * 60 * 1000) {
+        const dateLabel = formatLeaveRangeLabel(l);
         notifications.push({
           id: 'nl_' + l._id,
           type: l.status === 'approved' ? 'grade' : 'warning',
           title: `Leave Request ${l.status.charAt(0).toUpperCase() + l.status.slice(1)}`,
-          message: `Your leave for ${new Date(l.date).toLocaleDateString()} was ${l.status}.`,
+          message: dateLabel ? `Your leave for ${dateLabel} was ${l.status}.` : `Your leave request was ${l.status}.`,
           time: l.updatedAt
         });
       }
     });
 
-    // Fetch student's leaderboard rank in their primary batch using cached leaderboard data
+    // Fetch student's leaderboard rank in their primary active batch using cached leaderboard data
     let rank = 'N/A';
-    if (batchIds.length > 0) {
-      const primaryBatchId = batchIds[0];
-      const leaderboard = await getLeaderboardData(primaryBatchId);
+    if (primaryBatch) {
+      const leaderboard = await getLeaderboardData(primaryBatch._id);
       const studentObj = leaderboard.find(s => s.studentId === studentId.toString());
       if (studentObj) {
         rank = studentObj.rank;
@@ -514,81 +575,121 @@ const getStudentAnalytics = async (req, res) => {
     notifications.sort((a, b) => new Date(b.time) - new Date(a.time));
     notifications = notifications.slice(0, 10);
 
-    let batchStartDate = null;
-    if (enrollments.length > 0 && enrollments[0].batchId) {
-      batchStartDate = enrollments[0].batchId.startDate;
+    // Compute student attendance stats aligned with AttendanceTracker.jsx:
+    // covers all batch-tracked dates >= batchStartDate and <= todayIST, including missed days as Absent,
+    // evaluated against DailyWorkload dual-mode (On-Site / WFH) thresholds.
+    const todayDateStr = getISTDateStr();
+    const batchStartDate = primaryBatch?.startDate || null;
+    const batchStartStr = batchStartDate ? getISTDateStr(new Date(batchStartDate)) : null;
+
+    const studentAttQuery = { studentId, dateStr: { $lte: todayDateStr } };
+    if (batchStartStr) {
+      studentAttQuery.dateStr.$gte = batchStartStr;
     }
 
-    const attQuery = { studentId };
-    if (batchStartDate) {
-      const batchStartStr = new Date(batchStartDate).toISOString().split('T')[0];
-      attQuery.dateStr = { $gte: batchStartStr };
+    let batchStudentIds = [studentId];
+    if (primaryBatch) {
+      const batchEnrollments = await Enrollment.find({ batchId: primaryBatch._id, status: 'approved' })
+        .select('studentId')
+        .lean();
+      if (batchEnrollments.length > 0) {
+        batchStudentIds = batchEnrollments.map(e => e.studentId);
+      }
     }
 
-    // Fetch and compute student attendance stats on the backend for fast bento dashboard renders
-    const attendanceLogs = await Attendance.find(attQuery)
-      .select('dateStr sessionDurationSeconds checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status')
-      .sort({ dateStr: -1 })
-      .lean();
-
-    const dayMap = {};
-    attendanceLogs.forEach(log => {
-      const key = log.dateStr;
-      if (!dayMap[key]) {
-        dayMap[key] = { totalSeconds: 0, isLeave: false, isActive: false, leaveHours: 0, status: null };
-      }
-      
-      let currentDuration = log.sessionDurationSeconds;
-      if (log.isActive) {
-        currentDuration += Math.floor((Date.now() - new Date(log.lastCheckInTime).getTime()) / 1000);
-      }
-      
-      dayMap[key].totalSeconds += currentDuration;
-      if (log.isLeave || log.status === 'Leave') dayMap[key].isLeave = true;
-      if (log.isActive) dayMap[key].isActive = true;
-      dayMap[key].leaveHours = Math.max(dayMap[key].leaveHours, log.leaveHours || 0);
-    });
-
-    let present = 0, absent = 0, leave = 0, inProgress = 0, invalid = 0;
-    const todayDateStr = new Date(Date.now() - (new Date().getTimezoneOffset() * 60000)).toISOString().split('T')[0];
-    
-    const reqHours = (enrollments.length > 0 && enrollments[0].batchId && enrollments[0].batchId.requiredPresentHours !== undefined) ? enrollments[0].batchId.requiredPresentHours : 8;
-    const maxHours = (enrollments.length > 0 && enrollments[0].batchId && enrollments[0].batchId.maxValidHours !== undefined) ? enrollments[0].batchId.maxValidHours : 10;
-
-    Object.entries(dayMap).forEach(([dateKey, day]) => {
-      if (dateKey === todayDateStr) return; // skip today
-      if (day.isLeave && (day.leaveHours || 0) === 0) { leave++; return; }
-      const hours = day.totalSeconds / 3600;
-      const minRequired = reqHours - (day.leaveHours || 0);
-      if (hours >= minRequired && hours <= maxHours) { present++; }
-      else if (hours > maxHours) { invalid++; }
-      else if (day.isActive) { inProgress++; }
-      else { absent++; }
-    });
-
-    const totalDays = Object.keys(dayMap).length;
-    const pastDays = totalDays - (dayMap[todayDateStr] ? 1 : 0);
-    const denominator = pastDays - leave;
-    const attendancePercentage = denominator > 0 ? Math.round((present / denominator) * 100) : 0;
-    
-    const attendanceStats = {
-      present,
-      absent,
-      leave,
-      inProgress,
-      invalid,
-      total: totalDays,
-      percentage: attendancePercentage
+    const batchAttMatch = {
+      studentId: { $in: batchStudentIds },
+      dateStr: { $lte: todayDateStr }
     };
+    if (batchStartStr) {
+      batchAttMatch.dateStr.$gte = batchStartStr;
+    }
+
+    const DailyWorkload = require('../models/DailyWorkload');
+    const dwQuery = primaryBatch ? { batchId: primaryBatch._id, dateStr: batchAttMatch.dateStr } : null;
+
+    const [attendanceLogs, batchDateAgg, dailyWorkloads] = await Promise.all([
+      Attendance.find(studentAttQuery)
+        .select('dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status workHours minRequiredHours maxValidHours')
+        .sort({ dateStr: -1, createdAt: -1 })
+        .lean(),
+      Attendance.aggregate([
+        { $match: batchAttMatch },
+        {
+          $group: {
+            _id: '$dateStr',
+            onsiteAllocated: { $max: '$onsiteAllocated' },
+            wfhAllocated: { $max: '$wfhAllocated' },
+            maxOnsiteSecs: { $max: '$onsiteDurationSeconds' },
+            maxWfhSecs: { $max: '$wfhDurationSeconds' },
+            onsiteMinHours: { $max: '$onsiteMinHours' },
+            wfhMinHours: { $max: '$wfhMinHours' },
+            onsiteMaxHours: { $max: '$onsiteMaxHours' },
+            wfhMaxHours: { $max: '$wfhMaxHours' }
+          }
+        }
+      ]),
+      dwQuery ? DailyWorkload.find(dwQuery).sort({ updatedAt: -1 }).lean() : Promise.resolve([])
+    ]);
+
+    const dateMetaMap = new Map();
+    for (const row of batchDateAgg) {
+      if (!row._id) continue;
+      dateMetaMap.set(row._id, {
+        onsiteAllocated: Boolean(row.onsiteAllocated || (row.maxOnsiteSecs || 0) > 0),
+        wfhAllocated: Boolean(row.wfhAllocated || (row.maxWfhSecs || 0) > 0),
+        onsiteMinHours: row.onsiteMinHours || 2,
+        wfhMinHours: row.wfhMinHours || 3,
+        onsiteMaxHours: row.onsiteMaxHours || 10,
+        wfhMaxHours: row.wfhMaxHours || 10
+      });
+    }
+    for (const wl of dailyWorkloads) {
+      if (!wl.dateStr || dateMetaMap.get(wl.dateStr)?._fromWorkload) continue;
+      const existing = dateMetaMap.get(wl.dateStr) || {};
+      dateMetaMap.set(wl.dateStr, {
+        _fromWorkload: true,
+        onsiteAllocated: Boolean(wl.onsiteAllocated || existing.onsiteAllocated),
+        wfhAllocated: Boolean(wl.wfhAllocated || existing.wfhAllocated),
+        onsiteMinHours: wl.onsiteMinHours || existing.onsiteMinHours || 2,
+        wfhMinHours: wl.wfhMinHours || existing.wfhMinHours || 3,
+        onsiteMaxHours: wl.onsiteMaxHours || existing.onsiteMaxHours || 10,
+        wfhMaxHours: wl.wfhMaxHours || existing.wfhMaxHours || 10
+      });
+    }
+
+    const studentLogsByDate = new Map();
+    for (const log of attendanceLogs) {
+      if (!log.dateStr || studentLogsByDate.has(log.dateStr)) continue;
+      studentLogsByDate.set(log.dateStr, log);
+      if (!dateMetaMap.has(log.dateStr)) {
+        dateMetaMap.set(log.dateStr, {
+          onsiteAllocated: Boolean(log.onsiteAllocated || (log.onsiteDurationSeconds || 0) > 0),
+          wfhAllocated: Boolean(log.wfhAllocated || (log.wfhDurationSeconds || 0) > 0),
+          onsiteMinHours: log.onsiteMinHours || 2,
+          wfhMinHours: log.wfhMinHours || 3,
+          onsiteMaxHours: log.onsiteMaxHours || 10,
+          wfhMaxHours: log.wfhMaxHours || 10
+        });
+      }
+    }
+
+    const batchDates = Array.from(dateMetaMap.keys()).sort();
+    const attendanceStats = computeStudentAttendanceStats({
+      batchDates,
+      studentLogsByDate,
+      dateMetaMap,
+      todayStr: todayDateStr
+    });
 
     const payload = {
       totalTasks,
       completedTasks,
-      pendingTasks: totalTasks - completedTasks,
+      pendingTasks,
       taskCompletionRate,
       averageScore,
       performanceTrend,
-      totalGradesReceived: grades.length,
+      totalGradesReceived: sortedGrades.length,
       chartData,
       notifications,
       recentChats,
@@ -1142,5 +1243,6 @@ module.exports = {
   getActivityLogs,
   getLeaderboardData,
   isStudentRankOne,
-  invalidateStudentAnalyticsCache
+  invalidateStudentAnalyticsCache,
+  invalidateLeaderboardCache
 };

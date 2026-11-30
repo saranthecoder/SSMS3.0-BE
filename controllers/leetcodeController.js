@@ -193,6 +193,12 @@ const submitSolution = async (req, res) => {
       metadata: { problemId, codingStreak: user.codingStreak }
     });
 
+    try {
+      const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+      invalidateStudentAnalyticsCache(req.user._id);
+      invalidateLeaderboardCache(problem.batchId);
+    } catch {}
+
     res.status(201).json({
       submission,
       user: {

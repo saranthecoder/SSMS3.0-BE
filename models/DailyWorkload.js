@@ -66,6 +66,10 @@ const dailyWorkloadSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  activatedStudentIds: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  }],
   updatedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'

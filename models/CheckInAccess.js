@@ -55,7 +55,7 @@ const checkInAccessSchema = new mongoose.Schema({
   grantedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
-    required: true
+    required: false
   },
   batchId: {
     type: mongoose.Schema.Types.ObjectId,
