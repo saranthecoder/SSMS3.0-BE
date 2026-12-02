@@ -30,7 +30,7 @@ const resolvePeriodDates = ({ reportType, startDate, endDate, month, weekStart, 
   if (reportType === 'weekly') {
     let sStr = startDate || weekStart;
     if (!sStr) {
-      // Default: current week Monday -> Sunday (capped at today or Sunday)
+      // Default: current week Monday -> Sunday
       const now = new Date(`${todayStr}T12:00:00+05:30`);
       const day = now.getDay(); // 0=Sun, 1=Mon
       const diffToMon = day === 0 ? -6 : 1 - day;
@@ -44,6 +44,11 @@ const resolvePeriodDates = ({ reportType, startDate, endDate, month, weekStart, 
       const sun = new Date(sDate);
       sun.setDate(sDate.getDate() + 6);
       eStr = toISTDateStr(sun);
+    }
+    if (sStr > eStr) {
+      const err = new Error('Week Start date cannot be after Week End date.');
+      err.statusCode = 400;
+      throw err;
     }
     // ISO week key
     const d = new Date(`${sStr}T12:00:00+05:30`);
@@ -59,12 +64,18 @@ const resolvePeriodDates = ({ reportType, startDate, endDate, month, weekStart, 
     const sStr = startDate || `${yr}-${String(mo).padStart(2, '0')}-01`;
     const lastDay = new Date(yr, mo, 0).getDate();
     const eStr = endDate || `${yr}-${String(mo).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+    if (sStr > eStr) {
+      const err = new Error('Start date cannot be after end date.');
+      err.statusCode = 400;
+      throw err;
+    }
     return { startDate: sStr, endDate: eStr, periodKey: targetMonth };
   }
 
-  // cumulative
-  const sStr = startDate || joiningDate || todayStr;
+  // cumulative (Joining / Batch start -> End Date / Today)
   const eStr = endDate || todayStr;
+  const rawStart = startDate || joiningDate || eStr;
+  const sStr = rawStart <= eStr ? rawStart : eStr;
   return {
     startDate: sStr,
     endDate: eStr,
@@ -809,33 +820,54 @@ const computeBatchPerformanceReports = async ({
   const endDt = endOfDayDate(endDate);
   const startDt = startOfDayDate(startDate);
 
-  // Parallel bulk queries — zero N+1 queries
+  // Parallel bulk queries with lean projections (avoids downloading megabytes of task/submission HTML bodies)
   const [
     workloads,
     attendances,
     leaves,
     tasks,
-    submissions,
     leetcodes,
     leetcodeSubs,
     gamificationEvents
   ] = await Promise.all([
     DailyWorkload.find({ batchId, dateStr: { $lte: endDate } }).select('dateStr onsiteAllocated wfhAllocated').lean(),
-    Attendance.find({ studentId: { $in: studentIds }, dateStr: { $lte: endDate } }).lean(),
-    Leave.find({ studentId: { $in: studentIds }, status: 'approved', startDate: { $lte: endDate } }).lean(),
-    Task.find({ batchId, createdAt: { $lte: endDt } }).lean(),
-    Submission.find({ studentId: { $in: studentIds }, submittedAt: { $lte: endDt } }).lean(),
-    Leetcode.find({ batchId, createdAt: { $lte: endDt } }).lean(),
-    LeetcodeSubmission.find({ studentId: { $in: studentIds }, createdAt: { $lte: endDt } }).lean(),
+    Attendance.find({ studentId: { $in: studentIds }, dateStr: { $gte: startDate, $lte: endDate } })
+      .select('studentId dateStr status checkInTime onsiteDurationSeconds wfhDurationSeconds sessionDurationSeconds accessType')
+      .lean(),
+    Leave.find({ studentId: { $in: studentIds }, status: 'approved', startDate: { $lte: endDate } })
+      .select('studentId leaveType startDate endDate')
+      .lean(),
+    Task.find({ batchId, createdAt: { $lte: endDt } })
+      .select('_id title category scheduledAt createdAt dueDate maxMarks')
+      .lean(),
+    Leetcode.find({ batchId, createdAt: { $lte: endDt } })
+      .select('_id title problemLink scheduledAt createdAt deadline')
+      .lean(),
+    LeetcodeSubmission.find({ studentId: { $in: studentIds }, createdAt: { $lte: endDt } })
+      .select('studentId problemId solutionLink createdAt')
+      .lean(),
     GamificationEvent.find({
       userId: { $in: studentIds },
       createdAt: { $gte: startDt, $lte: endDt }
     }).select('userId coinsChange xpChange').lean()
   ]);
 
+  const taskIds = tasks.map(t => t._id);
+  const submissions = taskIds.length > 0
+    ? await Submission.find({
+        studentId: { $in: studentIds },
+        taskId: { $in: taskIds },
+        submittedAt: { $lte: endDt }
+      })
+        .select('_id studentId taskId status submittedAt isLate')
+        .lean()
+    : [];
+
   const submissionIds = submissions.map(s => s._id);
   const grades = submissionIds.length > 0
-    ? await Grade.find({ submissionId: { $in: submissionIds } }).lean()
+    ? await Grade.find({ submissionId: { $in: submissionIds } })
+        .select('submissionId marksObtained feedback reviewedAt createdAt')
+        .lean()
     : [];
 
   // Index everything into O(1) Maps
@@ -902,7 +934,7 @@ const computeBatchPerformanceReports = async ({
     const st = enr.studentId;
     const sid = String(st._id);
     const joiningDateStr = enr.createdAt ? toISTDateStr(enr.createdAt) : startDate;
-    const effectiveStart = (reportType === 'cumulative' && joiningDateStr > startDate)
+    const effectiveStart = (reportType === 'cumulative' && joiningDateStr > startDate && joiningDateStr <= endDate)
       ? joiningDateStr
       : startDate;
 

@@ -55,6 +55,10 @@ const getRecordSplitSeconds = (record, nowMs = Date.now()) => {
 const evaluateBatchDayStatus = (record, dateMeta = {}, nowMs = Date.now()) => {
   if (!record) return 'Absent';
 
+  if (record.manualOverride && !record.isActive && record.status && record.status !== 'In Progress') {
+    return record.status;
+  }
+
   if (record.status === 'Leave' || (record.isLeave && (record.leaveHours || 0) === 0)) {
     return 'Leave';
   }

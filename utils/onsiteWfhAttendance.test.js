@@ -100,4 +100,21 @@ describe('On-Site and WFH Attendance Separation & Evaluation Suite', () => {
     const status = evaluateAttendanceRecord(record, 0);
     assert.strictEqual(status, 'In Progress');
   });
+
+  it('preserves manualOverride status when mentor explicitly marks a partial day Present', () => {
+    const record = {
+      onsiteDurationSeconds: Math.round(6.9 * 3600),
+      wfhDurationSeconds: Math.round(0.14 * 3600),
+      onsiteMinHours: 4,
+      wfhMinHours: 4,
+      onsiteAllocated: true,
+      wfhAllocated: true,
+      isActive: false,
+      manualOverride: true,
+      status: 'Present'
+    };
+
+    const status = evaluateAttendanceRecord(record, 0);
+    assert.strictEqual(status, 'Present');
+  });
 });

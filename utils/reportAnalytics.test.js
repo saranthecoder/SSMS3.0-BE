@@ -189,3 +189,18 @@ test('150-student batch calculation throughput benchmark completes under 150ms',
   const elapsed = Date.now() - t0;
   assert.ok(elapsed < 150, `Expected 150-student batch calculation < 150ms, took ${elapsed}ms`);
 });
+
+test('resolvePeriodDates rejects reversed weekly ranges and clamps cumulative startDate <= endDate', () => {
+  assert.throws(
+    () => resolvePeriodDates({ reportType: 'weekly', startDate: '2026-12-05', endDate: '2026-12-01' }),
+    (err) => err.statusCode === 400
+  );
+
+  const clampedCum = resolvePeriodDates({
+    reportType: 'cumulative',
+    joiningDate: '2026-12-10',
+    endDate: '2026-12-02'
+  });
+  assert.equal(clampedCum.startDate, '2026-12-02');
+  assert.equal(clampedCum.endDate, '2026-12-02');
+});

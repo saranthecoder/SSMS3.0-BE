@@ -8,6 +8,7 @@ const JobLock = require('../models/JobLock');
 const socketHandlers = require('../sockets/socketHandlers');
 const {
   DEFAULT_WEIGHTS,
+  toISTDateStr,
   resolvePeriodDates,
   computeBatchPerformanceReports
 } = require('../services/reportAnalyticsService');
@@ -27,9 +28,11 @@ const verifyBatchAuthorization = async (user, batchId) => {
   }
   if (user.role === 'mentor') {
     const uid = user._id.toString();
+    const bid = batchId.toString();
     const isLead = batch.mentorId && batch.mentorId.toString() === uid;
     const isCoMentor = Array.isArray(batch.mentors) && batch.mentors.some(m => m && m.toString() === uid);
-    if (isLead || isCoMentor) {
+    const isInUserBatches = Array.isArray(user.batches) && user.batches.some(b => b && b.toString() === bid);
+    if (isLead || isCoMentor || isInUserBatches) {
       return { ok: true, batch };
     }
   }
@@ -152,17 +155,22 @@ const generateReports = async (req, res) => {
   }
 
   const batchStartStr = auth.batch.startDate
-    ? new Date(auth.batch.startDate).toISOString().split('T')[0]
+    ? toISTDateStr(auth.batch.startDate)
     : undefined;
 
-  const period = resolvePeriodDates({
-    reportType,
-    startDate,
-    endDate,
-    month,
-    weekStart,
-    joiningDate: batchStartStr
-  });
+  let period;
+  try {
+    period = resolvePeriodDates({
+      reportType,
+      startDate,
+      endDate,
+      month,
+      weekStart,
+      joiningDate: batchStartStr
+    });
+  } catch (periodErr) {
+    return res.status(periodErr.statusCode || 400).json({ message: periodErr.message });
+  }
 
   const lockName = `report_gen_${batchId}_${reportType}_${period.periodKey}`;
   const now = new Date();
@@ -170,14 +178,22 @@ const generateReports = async (req, res) => {
 
   let lockAcquired = false;
   try {
-    const lock = await JobLock.findOneAndUpdate(
-      {
-        jobName: lockName,
-        $or: [{ expiresAt: { $lt: now } }, { lockedBy: INSTANCE_ID }]
-      },
-      { $set: { lockedBy: INSTANCE_ID, lockedAt: now, expiresAt } },
-      { upsert: true, returnDocument: 'after' }
-    ).catch(() => null);
+    let lock = null;
+    try {
+      lock = await JobLock.findOneAndUpdate(
+        {
+          _id: lockName,
+          $or: [{ expiresAt: { $lt: now } }, { lockedBy: INSTANCE_ID }]
+        },
+        { $set: { lockedBy: INSTANCE_ID, lockedAt: now, expiresAt, lastRunAt: now } },
+        { upsert: true, returnDocument: 'after' }
+      );
+    } catch (lockErr) {
+      if (lockErr?.code === 11000) {
+        return res.status(409).json({ message: 'Report generation for this batch & period is already in progress on another worker.' });
+      }
+      throw lockErr;
+    }
 
     if (!lock) {
       return res.status(409).json({ message: 'Report generation for this batch & period is already in progress on another worker.' });
@@ -209,50 +225,62 @@ const generateReports = async (req, res) => {
       startedAt: new Date()
     });
 
-    const createdReports = [];
-    const CHUNK_SIZE = 25;
+    // Fetch latest existing version per student in a single bulk query (eliminates N+1 round-trips)
+    const existingReports = await StudentReport.find({
+      batchId,
+      reportType,
+      periodKey: period.periodKey
+    })
+      .sort({ version: -1 })
+      .lean();
 
-    for (let i = 0; i < studentReports.length; i += CHUNK_SIZE) {
-      const chunk = studentReports.slice(i, i + CHUNK_SIZE);
-      for (const sr of chunk) {
-        const latest = await StudentReport.findOne({
-          studentId: sr.student._id,
-          batchId,
-          reportType,
-          periodKey: period.periodKey
-        }).sort({ version: -1 });
-
-        if (latest && !regenerate) {
-          // Avoid duplicate generation; reuse existing unless regenerate is requested
-          createdReports.push(latest);
-          continue;
-        }
-
-        const nextVersion = latest ? latest.version + 1 : 1;
-        const doc = await StudentReport.create({
-          studentId: sr.student._id,
-          batchId,
-          reportType,
-          periodKey: period.periodKey,
-          startDate: sr.effectiveStart,
-          endDate: sr.effectiveEnd,
-          joiningDate: sr.joiningDate,
-          status: 'generated',
-          version: nextVersion,
-          dataSnapshot: sr.snapshot,
-          scoringWeights: weights,
-          dataCompleteness: sr.dataCompleteness,
-          mentorFeedback: latest?.mentorFeedback || {},
-          generatedBy: req.user._id,
-          generatedAt: new Date()
-        });
-        createdReports.push(doc);
+    const latestByStudent = new Map();
+    for (const r of existingReports) {
+      const sid = String(r.studentId);
+      if (!latestByStudent.has(sid)) {
+        latestByStudent.set(sid, r);
       }
-
-      job.processedStudents = Math.min(studentReports.length, i + chunk.length);
-      await job.save();
     }
 
+    const reusedReports = [];
+    const docsToInsert = [];
+
+    for (const sr of studentReports) {
+      const sid = String(sr.student._id);
+      const latest = latestByStudent.get(sid);
+
+      if (latest && !regenerate) {
+        reusedReports.push(latest);
+        continue;
+      }
+
+      const nextVersion = latest ? latest.version + 1 : 1;
+      docsToInsert.push({
+        studentId: sr.student._id,
+        batchId,
+        reportType,
+        periodKey: period.periodKey,
+        startDate: sr.effectiveStart,
+        endDate: sr.effectiveEnd,
+        joiningDate: sr.joiningDate,
+        status: 'generated',
+        version: nextVersion,
+        dataSnapshot: sr.snapshot,
+        scoringWeights: weights,
+        dataCompleteness: sr.dataCompleteness,
+        mentorFeedback: latest?.mentorFeedback || {},
+        generatedBy: req.user._id,
+        generatedAt: new Date()
+      });
+    }
+
+    const insertedReports = docsToInsert.length > 0
+      ? await StudentReport.insertMany(docsToInsert)
+      : [];
+
+    const createdReports = [...reusedReports, ...insertedReports];
+
+    job.processedStudents = studentReports.length;
     job.status = 'completed';
     job.completedAt = new Date();
     await job.save();
@@ -267,10 +295,10 @@ const generateReports = async (req, res) => {
     });
   } catch (err) {
     console.error('Error generating performance reports:', err);
-    res.status(500).json({ message: err.message });
+    res.status(err.statusCode || 500).json({ message: err.message });
   } finally {
     if (lockAcquired) {
-      await JobLock.deleteOne({ jobName: lockName, lockedBy: INSTANCE_ID }).catch(() => {});
+      await JobLock.deleteOne({ _id: lockName, lockedBy: INSTANCE_ID }).catch(() => {});
     }
   }
 };
@@ -453,8 +481,10 @@ const releaseReports = async (req, res) => {
       return res.status(400).json({ message: 'Provide reportIds or batchId to release reports.' });
     }
 
-    const targets = await StudentReport.find(query);
+    const targets = await StudentReport.find(query).lean();
+    const toReleaseIds = [];
     let releasedCount = 0;
+    const nowRelease = new Date();
 
     for (const rep of targets) {
       if (req.user.role === 'mentor') {
@@ -463,15 +493,11 @@ const releaseReports = async (req, res) => {
       }
 
       if (rep.status === 'revoked') continue;
-
-      const wasAlreadyReleased = rep.status === 'released';
-      rep.status = 'released';
-      if (!rep.releasedAt) rep.releasedAt = new Date();
-      rep.releasedBy = req.user._id;
+      if (rep.status !== 'released') releasedCount++;
+      toReleaseIds.push(rep._id);
 
       // Prevent duplicate release notifications
       if (!rep.notificationSent) {
-        rep.notificationSent = true;
         try {
           socketHandlers.emitToUser(rep.studentId.toString(), 'report-released', {
             reportId: rep._id,
@@ -482,9 +508,22 @@ const releaseReports = async (req, res) => {
           });
         } catch (sockErr) {}
       }
+    }
 
-      await rep.save();
-      if (!wasAlreadyReleased) releasedCount++;
+    if (toReleaseIds.length > 0) {
+      await StudentReport.updateMany(
+        { _id: { $in: toReleaseIds } },
+        [
+          {
+            $set: {
+              status: 'released',
+              releasedAt: { $ifNull: ['$releasedAt', nowRelease] },
+              releasedBy: req.user._id,
+              notificationSent: true
+            }
+          }
+        ]
+      );
     }
 
     res.json({

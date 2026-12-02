@@ -91,6 +91,14 @@ const attendanceSchema = new mongoose.Schema({
     type: String,
     enum: ['In Progress', 'Present', 'Absent', 'Invalid', 'Leave'],
     default: 'In Progress'
+  },
+  manualOverride: {
+    type: Boolean,
+    default: false
+  },
+  manualOverrideBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
   }
 }, {
   timestamps: true

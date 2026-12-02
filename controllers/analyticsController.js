@@ -610,7 +610,7 @@ const getStudentAnalytics = async (req, res) => {
 
     const [attendanceLogs, batchDateAgg, dailyWorkloads] = await Promise.all([
       Attendance.find(studentAttQuery)
-        .select('dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status workHours minRequiredHours maxValidHours')
+        .select('dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status manualOverride workHours minRequiredHours maxValidHours')
         .sort({ dateStr: -1, createdAt: -1 })
         .lean(),
       Attendance.aggregate([

@@ -138,6 +138,11 @@ const evaluateAttendanceRecord = (record, additionalSeconds = 0) => {
     ? Number(record.wfhMaxHours)
     : (record.maxValidHours || 10);
 
+  // Respect manual mentor/admin override when session is not actively running
+  if (record.manualOverride && !record.isActive && record.status && record.status !== 'In Progress') {
+    return record.status;
+  }
+
   // Check over-time first: if either exceeds maximum allowed
   if (onsiteHrs > onsiteMax || wfhHrs > wfhMax) {
     record.status = 'Invalid';
@@ -431,6 +436,7 @@ const checkIn = async (req, res) => {
       attendance.lastCheckInTime = Date.now();
       attendance.isActive = true;
       attendance.status = 'In Progress';
+      attendance.manualOverride = false;
       attendance.accessType = access.accessType || 'on-site';
       if (todayApprovedLeave) {
         attendance.isLeave = true;
@@ -707,7 +713,7 @@ const getAttendanceSummary = async (req, res) => {
     }
     
     const logs = await Attendance.find(query)
-      .select('studentId dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType isActive lastCheckInTime checkInTime checkOutTime isLeave leaveHours status workHours minRequiredHours maxValidHours')
+      .select('studentId dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType isActive lastCheckInTime checkInTime checkOutTime isLeave leaveHours status manualOverride workHours minRequiredHours maxValidHours')
       .populate('studentId', 'name email rollNumber')
       .sort({ dateStr: -1, createdAt: -1 })
       .lean();
@@ -761,9 +767,9 @@ const getAttendanceSummary = async (req, res) => {
       const effOnsiteAlloc = Boolean(log.onsiteAllocated || wl?.onsiteAllocated || (log.onsiteDurationSeconds > 0));
       const effWfhAlloc = Boolean(log.wfhAllocated || wl?.wfhAllocated || (log.wfhDurationSeconds > 0));
 
-      // Re-compute status against authoritative batch DailyWorkload if present
+      // Re-compute status against authoritative batch DailyWorkload if present (unless manually overridden by mentor/admin)
       let effStatus = log.status;
-      if (wl && !log.isActive && !log.isLeave && log.status !== 'Leave') {
+      if (wl && !log.manualOverride && !log.isActive && !log.isLeave && log.status !== 'Leave') {
         if (currentOnsite > effOnsiteMax * 3600 || currentWfh > effWfhMax * 3600) {
           effStatus = 'Invalid';
         } else {
@@ -797,7 +803,8 @@ const getAttendanceSummary = async (req, res) => {
         leaveHours: log.leaveHours,
         requiredPresentHours: log.minRequiredHours || log.workHours || (log.accessType === 'wfh' ? effWfhMin : effOnsiteMin),
         maxValidHours: log.maxValidHours || 10,
-        status: effStatus
+        status: effStatus,
+        manualOverride: Boolean(log.manualOverride)
       };
     });
     
@@ -837,7 +844,7 @@ const getMyAttendanceSummary = async (req, res) => {
     }
 
     const logs = await Attendance.find(query)
-      .select('dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status accessType workHours minRequiredHours maxValidHours')
+      .select('dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status manualOverride accessType workHours minRequiredHours maxValidHours')
       .sort({ dateStr: -1, createdAt: -1 })
       .lean();
     
@@ -889,7 +896,8 @@ const getMyAttendanceSummary = async (req, res) => {
         accessType: log.accessType || 'on-site',
         workHours: log.workHours || dayReqHours,
         requiredPresentHours: dayReqHours,
-        maxValidHours: dayMaxHours
+        maxValidHours: dayMaxHours,
+        manualOverride: Boolean(log.manualOverride)
       };
     });
     
@@ -1145,7 +1153,7 @@ const getPublicAttendanceSummary = async (req, res) => {
 
     const [logs, accessGrants, leaves, dailyWorkload] = await Promise.all([
       Attendance.find(query)
-        .select('studentId dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType isActive lastCheckInTime checkInTime checkOutTime isLeave leaveHours status workHours minRequiredHours maxValidHours')
+        .select('studentId dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType isActive lastCheckInTime checkInTime checkOutTime isLeave leaveHours status manualOverride workHours minRequiredHours maxValidHours')
         .lean(),
       CheckInAccess.find(batchId ? { batchId, dateStr: targetDateStr } : { dateStr: targetDateStr })
         .select('studentId dateStr accessType workHours minHours maxHours onsiteAllocated wfhAllocated onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours')
@@ -1221,10 +1229,12 @@ const getPublicAttendanceSummary = async (req, res) => {
       const wfhMet = !wfhAllocated || currentWfh >= (wfhMinHours * 3600);
       const bothMet = onsiteMet && wfhMet;
 
-      // Evaluate accurate day status (Present, In Progress, Invalid, Leave, Absent)
+      // Evaluate accurate day status (Present, In Progress, Invalid, Leave, Absent), respecting manual mentor/admin overrides
       let computedStatus = 'Absent';
       const isOvertime = (currentOnsite / 3600) > onsiteMaxHours || (currentWfh / 3600) > wfhMaxHours;
-      if (log?.status === 'Leave' || (studentLeave && studentLeave.leaveType !== 'hours' && !log?.isActive && !bothMet)) {
+      if (log?.manualOverride && !log?.isActive && log?.status && log.status !== 'In Progress') {
+        computedStatus = log.status;
+      } else if (log?.status === 'Leave' || (studentLeave && studentLeave.leaveType !== 'hours' && !log?.isActive && !bothMet)) {
         computedStatus = 'Leave';
       } else if (log?.status === 'Invalid' || isOvertime) {
         computedStatus = 'Invalid';
@@ -1258,6 +1268,7 @@ const getPublicAttendanceSummary = async (req, res) => {
         firstCheckIn: log ? log.checkInTime : null,
         lastCheckOut: log ? log.checkOutTime : null,
         isActive: log ? log.isActive : false,
+        manualOverride: Boolean(log?.manualOverride),
         isLeave: Boolean(log?.isLeave || (studentLeave && studentLeave.leaveType !== 'hours')),
         leaveHours: log ? log.leaveHours : 0,
         leaveInfo: studentLeave ? (
@@ -1283,10 +1294,16 @@ const getPublicAttendanceSummary = async (req, res) => {
   }
 };
 
+const ALLOWED_ATTENDANCE_STATUSES = ['In Progress', 'Present', 'Absent', 'Invalid', 'Leave'];
+
 const updateAttendanceRecord = async (req, res) => {
   try {
     const { id } = req.params;
     const { dateStr, hours, onsiteHours, wfhHours, status } = req.body;
+
+    if (!ALLOWED_ATTENDANCE_STATUSES.includes(status)) {
+      return res.status(400).json({ message: 'Invalid attendance status.' });
+    }
 
     const hasSplitHours = onsiteHours !== undefined || wfhHours !== undefined;
     const onsiteSec = hasSplitHours ? Math.max(0, Math.round(Number(onsiteHours || 0) * 3600)) : null;
@@ -1295,23 +1312,38 @@ const updateAttendanceRecord = async (req, res) => {
       ? (onsiteSec + wfhSec)
       : Math.max(0, Math.round(Number(hours || 0) * 3600));
 
+    const isManualFinalStatus = status !== 'In Progress';
+    const targetDate = dateStr || getISTDateStr();
+
     let record;
     if (id.startsWith('absent_')) {
       const studentId = id.replace('absent_', '');
-      record = new Attendance({
-        studentId,
-        dateStr: dateStr || getISTDateStr(),
-        checkInTime: new Date(),
-        lastCheckInTime: new Date(),
-        checkOutTime: new Date(),
-        sessionDurationSeconds: totalSec,
-        onsiteDurationSeconds: hasSplitHours ? onsiteSec : totalSec,
-        wfhDurationSeconds: hasSplitHours ? wfhSec : 0,
-        onsiteAllocated: hasSplitHours ? onsiteSec > 0 : totalSec > 0,
-        wfhAllocated: hasSplitHours ? wfhSec > 0 : false,
-        status,
-        isActive: false
-      });
+      const now = new Date();
+      record = await Attendance.findOneAndUpdate(
+        { studentId, dateStr: targetDate },
+        {
+          $set: {
+            sessionDurationSeconds: totalSec,
+            onsiteDurationSeconds: hasSplitHours ? onsiteSec : totalSec,
+            wfhDurationSeconds: hasSplitHours ? wfhSec : 0,
+            onsiteAllocated: hasSplitHours ? onsiteSec > 0 : totalSec > 0,
+            wfhAllocated: hasSplitHours ? wfhSec > 0 : false,
+            status,
+            isLeave: status === 'Leave',
+            isActive: !isManualFinalStatus,
+            manualOverride: isManualFinalStatus,
+            manualOverrideBy: req.user._id,
+            ...(isManualFinalStatus ? { checkOutTime: now } : { lastCheckInTime: now })
+          },
+          $setOnInsert: {
+            studentId,
+            dateStr: targetDate,
+            checkInTime: now,
+            lastCheckInTime: now
+          }
+        },
+        { upsert: true, returnDocument: 'after' }
+      );
     } else {
       record = await Attendance.findById(id);
       if (!record) {
@@ -1329,13 +1361,23 @@ const updateAttendanceRecord = async (req, res) => {
         record.onsiteDurationSeconds = totalSec;
       }
       record.status = status;
-      if (status !== 'In Progress') {
+      record.isLeave = status === 'Leave';
+      record.manualOverride = isManualFinalStatus;
+      record.manualOverrideBy = req.user._id;
+      if (isManualFinalStatus) {
         record.isActive = false;
         record.checkOutTime = record.checkOutTime || new Date();
+      } else {
+        record.isActive = true;
+        record.lastCheckInTime = new Date();
       }
+      await record.save();
     }
 
-    await record.save();
+    try {
+      require('./analyticsController').invalidateStudentAnalyticsCache(record.studentId);
+    } catch {}
+
     res.json({ success: true, message: 'Attendance updated successfully', record });
   } catch (error) {
     res.status(500).json({ message: error.message });

@@ -131,4 +131,23 @@ describe('studentAttendanceStats helper parity with AttendanceTracker', () => {
       percentage: 50
     });
   });
+
+  it('preserves manualOverride Present status even when split hours fall below DailyWorkload minimum', () => {
+    const rec = {
+      status: 'Present',
+      manualOverride: true,
+      isActive: false,
+      onsiteDurationSeconds: Math.round(6.9 * 3600),
+      wfhDurationSeconds: Math.round(0.14 * 3600),
+      onsiteAllocated: true,
+      wfhAllocated: true
+    };
+    const dateMeta = {
+      onsiteAllocated: true,
+      wfhAllocated: true,
+      onsiteMinHours: 4,
+      wfhMinHours: 4
+    };
+    assert.equal(evaluateBatchDayStatus(rec, dateMeta), 'Present');
+  });
 });
