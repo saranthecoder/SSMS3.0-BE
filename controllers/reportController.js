@@ -4,16 +4,29 @@ const StudentReport = require('../models/StudentReport');
 const ReportConfig = require('../models/ReportConfig');
 const ReportJob = require('../models/ReportJob');
 const Batch = require('../models/Batch');
+const User = require('../models/User');
 const JobLock = require('../models/JobLock');
 const socketHandlers = require('../sockets/socketHandlers');
 const {
   DEFAULT_WEIGHTS,
   toISTDateStr,
   resolvePeriodDates,
-  computeBatchPerformanceReports
+  computeBatchPerformanceReports,
+  fetchLatestReportSummaries
 } = require('../services/reportAnalyticsService');
 
-const safeInvalidateMonitorCache = () => {
+const batchReportsCache = new Map();
+const BATCH_REPORTS_CACHE_TTL_MS = 30000;
+
+const safeInvalidateMonitorCache = (batchId = null) => {
+  if (batchId) {
+    const prefix = `${String(batchId)}_`;
+    for (const key of batchReportsCache.keys()) {
+      if (key.startsWith(prefix)) batchReportsCache.delete(key);
+    }
+  } else {
+    batchReportsCache.clear();
+  }
   try {
     const { invalidateMonitorCache } = require('./publicController');
     if (typeof invalidateMonitorCache === 'function') {
@@ -455,11 +468,18 @@ const generateReports = async (req, res) => {
 const getBatchReports = async (req, res) => {
   try {
     const { batchId } = req.params;
-    const { reportType, periodKey, status, page = 1, limit = 200 } = req.query;
+    const { reportType, periodKey, status, limit = 500, refresh } = req.query;
 
     const auth = await verifyBatchAuthorization(req.user, batchId);
     if (!auth.ok) {
       return res.status(auth.status).json({ message: auth.message });
+    }
+
+    const cacheKey = `${batchId}_${reportType || 'all'}_${periodKey || 'all'}_${status || 'all'}`;
+    const bypassCache = refresh === '1' || refresh === 'true';
+    const cached = !bypassCache ? batchReportsCache.get(cacheKey) : null;
+    if (cached && (Date.now() - cached.timestamp) < BATCH_REPORTS_CACHE_TTL_MS) {
+      return res.json(cached.payload);
     }
 
     const match = { batchId: new mongoose.Types.ObjectId(batchId) };
@@ -473,26 +493,33 @@ const getBatchReports = async (req, res) => {
       match.status = status;
     }
 
-    const skip = (Math.max(1, Number(page)) - 1) * Math.min(200, Number(limit));
-
-    // Fetch latest version per student for the matched period
-    const reports = await StudentReport.find(match)
-      .populate('studentId', 'name email rollNumber')
-      .populate('releasedBy', 'name role')
-      .sort({ endDate: -1, version: -1, generatedAt: -1 })
-      .skip(skip)
-      .limit(Math.min(200, Number(limit)))
-      .lean();
-
-    // Deduplicate to keep latest version per (studentId, reportType, periodKey)
-    const latestMap = new Map();
-    reports.forEach(r => {
-      const k = `${r.studentId?._id || r.studentId}_${r.reportType}_${r.periodKey}`;
-      if (!latestMap.has(k)) latestMap.set(k, r);
+    // Server-side dedup + projection strips massive task/chart arrays for fast list loads
+    const summaryDocs = await fetchLatestReportSummaries({
+      match,
+      limit: Math.min(500, Math.max(1, Number(limit) || 500))
     });
-    const uniqueReports = Array.from(latestMap.values());
 
-    // Compute batch analytics from the loaded reports
+    const userIds = new Set();
+    summaryDocs.forEach(r => {
+      if (r.studentId) userIds.add(String(r.studentId));
+      if (r.releasedBy) userIds.add(String(r.releasedBy));
+    });
+
+    const userMap = new Map();
+    if (userIds.size > 0) {
+      const users = await User.find({ _id: { $in: Array.from(userIds) } })
+        .select('name email rollNumber role')
+        .lean();
+      users.forEach(u => userMap.set(String(u._id), u));
+    }
+
+    const uniqueReports = summaryDocs.map(r => ({
+      ...r,
+      studentId: r.studentId ? (userMap.get(String(r.studentId)) || r.studentId) : null,
+      releasedBy: r.releasedBy ? (userMap.get(String(r.releasedBy)) || r.releasedBy) : null
+    }));
+
+    // Compute batch analytics from the loaded summary reports
     const n = uniqueReports.length;
     const avg = (arr) => n > 0 ? Number((arr.reduce((a, b) => a + b, 0) / n).toFixed(1)) : 0;
     const graded = uniqueReports.filter(r => r.dataSnapshot?.grades?.evaluatedAvailable);
@@ -537,11 +564,14 @@ const getBatchReports = async (req, res) => {
         }))
     };
 
-    res.json({
+    const payload = {
       batch: auth.batch,
       reports: uniqueReports,
       batchAnalytics
-    });
+    };
+    batchReportsCache.set(cacheKey, { payload, timestamp: Date.now() });
+
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

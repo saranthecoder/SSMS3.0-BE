@@ -135,6 +135,8 @@ const studentReportSchema = new mongoose.Schema({
 
 studentReportSchema.index({ studentId: 1, batchId: 1, reportType: 1, periodKey: 1, version: -1 });
 studentReportSchema.index({ batchId: 1, reportType: 1, periodKey: 1, status: 1 });
+studentReportSchema.index({ batchId: 1, reportType: 1, endDate: -1, version: -1, generatedAt: -1 });
+studentReportSchema.index({ status: 1, endDate: -1, version: -1, generatedAt: -1 });
 studentReportSchema.index({ studentId: 1, status: 1, releasedAt: -1 });
 studentReportSchema.index({ status: 1, generatedAt: -1 });
 

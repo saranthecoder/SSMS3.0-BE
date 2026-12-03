@@ -15,6 +15,7 @@ const MonitorAccess = require('../models/MonitorAccess');
 const StudentAccessLog = require('../models/StudentAccessLog');
 const SyllabusTrack = require('../models/SyllabusTrack');
 const StudentReport = require('../models/StudentReport');
+const { fetchLatestReportSummaries } = require('../services/reportAnalyticsService');
 
 // @desc    Verify student by roll number and get all performance data
 // @route   GET /api/public/verify/:rollNumber
@@ -129,7 +130,7 @@ const verifyStudent = async (req, res) => {
 // In-memory cache & in-flight deduplication for monitor dashboard stats by PIN/Scope
 const monitorCacheMap = new Map();
 const inFlightMonitorMap = new Map();
-const MONITOR_CACHE_TTL_MS = 15000; // 15 seconds fresh cache for near-realtime updates
+const MONITOR_CACHE_TTL_MS = 30000; // 30 seconds fresh cache for snappy UI loads
 const MONITOR_STALE_TTL_MS = 1800000; // 30 minutes stale-while-revalidate window
 
 const invalidateMonitorCache = () => {
@@ -413,14 +414,13 @@ const buildMonitorPayload = async (pin, cacheKey) => {
         .limit(250)
         .lean(),
 
-      StudentReport.find({
-        status: { $ne: 'revoked' },
-        ...(isRestrictedScope ? { batchId: { $in: allowedBatchIds } } : {})
+      fetchLatestReportSummaries({
+        match: {
+          status: { $ne: 'revoked' },
+          ...(isRestrictedScope ? { batchId: { $in: allowedBatchIds.filter(id => mongoose.Types.ObjectId.isValid(id)).map(id => new mongoose.Types.ObjectId(id)) } } : {})
+        },
+        limit: 1000
       })
-        .select('studentId batchId reportType periodKey startDate endDate version status generatedAt releasedAt viewedByStudentAt mentorFeedback dataSnapshot scoringWeights dataCompleteness')
-        .sort({ endDate: -1, version: -1, generatedAt: -1 })
-        .limit(1500)
-        .lean()
     ]);
 
     // Build fast O(1) lookup maps in memory to replace 10+ redundant Atlas populate queries
@@ -915,21 +915,12 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       batchId: hydrateBatch(s.batchId)
     }));
 
-    // Deduplicate to latest version per (studentId, batchId, reportType, periodKey)
-    const reportLatestMap = new Map();
-    (allStudentReports || []).forEach(r => {
-      const sKey = (r.studentId?._id || r.studentId || '').toString();
-      const bKey = (r.batchId?._id || r.batchId || '').toString();
-      const k = `${sKey}_${bKey}_${r.reportType}_${r.periodKey}`;
-      if (!reportLatestMap.has(k)) {
-        reportLatestMap.set(k, {
-          ...r,
-          studentId: hydrateStudent(r.studentId),
-          batchId: hydrateBatch(r.batchId)
-        });
-      }
-    });
-    const effectiveReports = Array.from(reportLatestMap.values());
+    // Hydrate student & batch summary references on already server-deduplicated reports
+    const effectiveReports = (allStudentReports || []).map(r => ({
+      ...r,
+      studentId: hydrateStudent(r.studentId),
+      batchId: hydrateBatch(r.batchId)
+    }));
 
     const payload = {
       stats: {
@@ -1119,9 +1110,54 @@ const getAllocatedResources = async (req, res) => {
   }
 };
 
+// @desc    Get full details of a single performance report for Monitoring Center (PIN-scoped)
+// @route   GET /api/public/reports/:id
+// @access  Public (Requires Monitor PIN)
+const getPublicReportById = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid report ID' });
+    }
+
+    const pin = (req.query.pin || req.headers['x-monitor-pin'] || '').trim().toUpperCase();
+    let isGlobal = true;
+    let allowedBatchIds = [];
+    if (pin && pin !== 'SA123') {
+      const accessRecord = await MonitorAccess.findOne({ pin, isActive: true }).lean();
+      if (accessRecord) {
+        isGlobal = Boolean(accessRecord.isGlobal);
+        allowedBatchIds = (accessRecord.allowedBatches || []).map(b => b.toString());
+      }
+    }
+
+    const report = await StudentReport.findById(req.params.id)
+      .populate('studentId', 'name email rollNumber')
+      .populate('batchId', 'batchName')
+      .populate('generatedBy', 'name role')
+      .populate('releasedBy', 'name role')
+      .lean();
+
+    if (!report || report.status === 'revoked') {
+      return res.status(404).json({ message: 'Report not found' });
+    }
+
+    if (!isGlobal && allowedBatchIds.length > 0) {
+      const repBatchId = (report.batchId?._id || report.batchId || '').toString();
+      if (!allowedBatchIds.includes(repBatchId)) {
+        return res.status(403).json({ message: 'Access denied for this batch report' });
+      }
+    }
+
+    res.json(report);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
 module.exports = {
   verifyStudent,
   getMonitorDashboardData,
+  getPublicReportById,
   prewarmMonitorDashboard,
   invalidateMonitorCache,
   getAllocatedResources

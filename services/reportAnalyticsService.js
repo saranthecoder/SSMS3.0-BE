@@ -1089,6 +1089,57 @@ const computeBatchPerformanceReports = async ({
   return { batch, studentReports, batchSummary };
 };
 
+const REPORT_LIST_UNSET_FIELDS = [
+  'feedbackAuditLog',
+  'scoringWeights',
+  'dataCompleteness',
+  'dataSnapshot.tasks.details',
+  'dataSnapshot.tasks.categoryPerformance',
+  'dataSnapshot.grades.trendSeries',
+  'dataSnapshot.grades.distribution',
+  'dataSnapshot.attendance.calendar',
+  'dataSnapshot.attendance.weeklyTrend',
+  'dataSnapshot.attendance.monthlyTrend',
+  'dataSnapshot.workingHours.dailyTrend',
+  'dataSnapshot.workingHours.weeklyTrend',
+  'dataSnapshot.workingHours.monthlyTrend',
+  'dataSnapshot.leetcode.dailyActivity',
+  'dataSnapshot.leetcode.weeklyActivity',
+  'dataSnapshot.consistency.breakdown',
+  'dataSnapshot.strengths',
+  'dataSnapshot.improvementAreas'
+];
+
+/**
+ * Fetch latest report version per (studentId, batchId, reportType, periodKey) via MongoDB aggregation,
+ * stripping heavy chart/detail sub-arrays so batch and monitoring tables load in milliseconds.
+ */
+const fetchLatestReportSummaries = async ({ match = {}, limit = 0 }) => {
+  const StudentReport = require('../models/StudentReport');
+  const pipeline = [
+    { $match: match },
+    { $sort: { endDate: -1, version: -1, generatedAt: -1 } },
+    {
+      $group: {
+        _id: {
+          studentId: '$studentId',
+          batchId: '$batchId',
+          reportType: '$reportType',
+          periodKey: '$periodKey'
+        },
+        doc: { $first: '$$ROOT' }
+      }
+    },
+    { $replaceRoot: { newRoot: '$doc' } },
+    { $unset: REPORT_LIST_UNSET_FIELDS },
+    { $sort: { endDate: -1, version: -1, generatedAt: -1 } }
+  ];
+  if (limit > 0) {
+    pipeline.push({ $limit: limit });
+  }
+  return StudentReport.aggregate(pipeline).allowDiskUse(true);
+};
+
 module.exports = {
   DEFAULT_WEIGHTS,
   toISTDateStr,
@@ -1099,5 +1150,6 @@ module.exports = {
   calculateLeetcodeMetrics,
   calculateNormalizedScore,
   deriveInsights,
-  computeBatchPerformanceReports
+  computeBatchPerformanceReports,
+  fetchLatestReportSummaries
 };
