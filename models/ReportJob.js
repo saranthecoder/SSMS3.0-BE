@@ -44,6 +44,27 @@ const reportJobSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  createdCount: {
+    type: Number,
+    default: 0
+  },
+  reusedCount: {
+    type: Number,
+    default: 0
+  },
+  currentStudentName: {
+    type: String,
+    default: ''
+  },
+  currentStudentRoll: {
+    type: String,
+    default: ''
+  },
+  recentEntries: [{
+    name: { type: String, default: '' },
+    rollNumber: { type: String, default: '' },
+    action: { type: String, default: '' }
+  }],
   requestedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',

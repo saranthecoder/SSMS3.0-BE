@@ -197,9 +197,10 @@ const getStudentAnalytics = async (req, res) => {
     }
 
     const isMini = req.query.mini === 'true';
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
     const cacheKey = `${studentId}_${isMini ? 'mini' : 'full'}`;
     const now = Date.now();
-    if (studentAnalyticsCache[cacheKey] && (now - studentAnalyticsCache[cacheKey].timestamp) < STUDENT_ANALYTICS_CACHE_TTL_MS) {
+    if (!bypassCache && studentAnalyticsCache[cacheKey] && (now - studentAnalyticsCache[cacheKey].timestamp) < STUDENT_ANALYTICS_CACHE_TTL_MS) {
       return res.json(studentAnalyticsCache[cacheKey].data);
     }
 

@@ -14,6 +14,7 @@ const Leave = require('../models/Leave');
 const MonitorAccess = require('../models/MonitorAccess');
 const StudentAccessLog = require('../models/StudentAccessLog');
 const SyllabusTrack = require('../models/SyllabusTrack');
+const StudentReport = require('../models/StudentReport');
 
 // @desc    Verify student by roll number and get all performance data
 // @route   GET /api/public/verify/:rollNumber
@@ -131,6 +132,10 @@ const inFlightMonitorMap = new Map();
 const MONITOR_CACHE_TTL_MS = 15000; // 15 seconds fresh cache for near-realtime updates
 const MONITOR_STALE_TTL_MS = 1800000; // 30 minutes stale-while-revalidate window
 
+const invalidateMonitorCache = () => {
+  monitorCacheMap.clear();
+};
+
 const getISTDateStr = (date = new Date()) => {
   const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
   const year = istTime.getFullYear();
@@ -233,7 +238,8 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       allEnrollments,
       allLeaves,
       allAccessLogs,
-      allSyllabus
+      allSyllabus,
+      allStudentReports
     ] = await Promise.all([
       User.find({ role: 'student' })
         .select('name email rollNumber phone profileImage batchId batch github linkedin portfolio leetcode hackerrank leetcodeStreak maxLeetcodeStreak totalLeetcodeSubmissions isRestricted isBlocked isSuspended suspendedUntil blockReason coins level xp points league createdAt')
@@ -405,6 +411,15 @@ const buildMonitorPayload = async (pin, cacheKey) => {
         .populate('mentorId', 'name email')
         .sort({ date: -1, createdAt: -1 })
         .limit(250)
+        .lean(),
+
+      StudentReport.find({
+        status: { $ne: 'revoked' },
+        ...(isRestrictedScope ? { batchId: { $in: allowedBatchIds } } : {})
+      })
+        .select('studentId batchId reportType periodKey startDate endDate version status generatedAt releasedAt viewedByStudentAt mentorFeedback dataSnapshot scoringWeights dataCompleteness')
+        .sort({ endDate: -1, version: -1, generatedAt: -1 })
+        .limit(1500)
         .lean()
     ]);
 
@@ -900,6 +915,22 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       batchId: hydrateBatch(s.batchId)
     }));
 
+    // Deduplicate to latest version per (studentId, batchId, reportType, periodKey)
+    const reportLatestMap = new Map();
+    (allStudentReports || []).forEach(r => {
+      const sKey = (r.studentId?._id || r.studentId || '').toString();
+      const bKey = (r.batchId?._id || r.batchId || '').toString();
+      const k = `${sKey}_${bKey}_${r.reportType}_${r.periodKey}`;
+      if (!reportLatestMap.has(k)) {
+        reportLatestMap.set(k, {
+          ...r,
+          studentId: hydrateStudent(r.studentId),
+          batchId: hydrateBatch(r.batchId)
+        });
+      }
+    });
+    const effectiveReports = Array.from(reportLatestMap.values());
+
     const payload = {
       stats: {
         totalStudents: effectiveStudents.length,
@@ -933,7 +964,8 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       enrollments: effectiveEnrollments,
       leaves: enrichedLeaves,
       accessLogs: effectiveAccessLogs,
-      syllabusTracks: effectiveSyllabus
+      syllabusTracks: effectiveSyllabus,
+      reports: effectiveReports
     };
 
     monitorCacheMap.set(cacheKey, { payload, timestamp: Date.now() });
@@ -1091,5 +1123,6 @@ module.exports = {
   verifyStudent,
   getMonitorDashboardData,
   prewarmMonitorDashboard,
+  invalidateMonitorCache,
   getAllocatedResources
 };

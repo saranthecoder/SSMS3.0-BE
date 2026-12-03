@@ -1378,6 +1378,22 @@ const updateAttendanceRecord = async (req, res) => {
       require('./analyticsController').invalidateStudentAnalyticsCache(record.studentId);
     } catch {}
 
+    try {
+      const { emitToUser, emitToBatch } = require('../sockets/socketHandlers');
+      const Enrollment = require('../models/Enrollment');
+      const socketPayload = {
+        studentId: record.studentId.toString(),
+        dateStr: record.dateStr,
+        status: record.status,
+        manualOverride: Boolean(record.manualOverride)
+      };
+      emitToUser(record.studentId.toString(), 'attendance_updated', socketPayload);
+      const enrollments = await Enrollment.find({ studentId: record.studentId, status: 'approved' }).select('batchId').lean();
+      enrollments.forEach(en => {
+        if (en.batchId) emitToBatch(en.batchId.toString(), 'attendance_updated', socketPayload);
+      });
+    } catch {}
+
     res.json({ success: true, message: 'Attendance updated successfully', record });
   } catch (error) {
     res.status(500).json({ message: error.message });

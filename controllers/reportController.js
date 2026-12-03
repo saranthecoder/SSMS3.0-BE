@@ -13,6 +13,15 @@ const {
   computeBatchPerformanceReports
 } = require('../services/reportAnalyticsService');
 
+const safeInvalidateMonitorCache = () => {
+  try {
+    const { invalidateMonitorCache } = require('./publicController');
+    if (typeof invalidateMonitorCache === 'function') {
+      invalidateMonitorCache();
+    }
+  } catch {}
+};
+
 const INSTANCE_ID = `${os.hostname()}_${process.pid}`;
 
 const verifyBatchAuthorization = async (user, batchId) => {
@@ -142,7 +151,8 @@ const generateReports = async (req, res) => {
     month,
     weekStart,
     studentIds,
-    regenerate = false
+    regenerate = false,
+    asyncJob = false
   } = req.body;
 
   if (!['weekly', 'monthly', 'cumulative'].includes(reportType)) {
@@ -177,6 +187,7 @@ const generateReports = async (req, res) => {
   const expiresAt = new Date(now.getTime() + 120000); // 2 min distributed lease
 
   let lockAcquired = false;
+  let handoffToAsyncWorker = false;
   try {
     let lock = null;
     try {
@@ -242,6 +253,137 @@ const generateReports = async (req, res) => {
       }
     }
 
+    if (asyncJob) {
+      handoffToAsyncWorker = true;
+      res.status(202).json({
+        success: true,
+        async: true,
+        jobId: job._id,
+        period,
+        totalStudents: studentReports.length
+      });
+
+      // Run progressive student-by-student persistence in background on this worker
+      (async () => {
+        try {
+          let createdCount = 0;
+          let reusedCount = 0;
+          const recentEntries = [];
+          const total = studentReports.length;
+          const dbUpdateInterval = total > 120 ? 3 : 1;
+
+          for (let i = 0; i < total; i++) {
+            const sr = studentReports[i];
+            const sid = String(sr.student._id);
+            const latest = latestByStudent.get(sid);
+            const studentName = sr.student.name || 'Student';
+            const studentRoll = sr.student.rollNumber || '';
+            let action = 'generated';
+
+            if (latest && !regenerate) {
+              reusedCount++;
+              action = 'existing';
+            } else {
+              const nextVersion = latest ? latest.version + 1 : 1;
+              await StudentReport.create({
+                studentId: sr.student._id,
+                batchId,
+                reportType,
+                periodKey: period.periodKey,
+                startDate: sr.effectiveStart,
+                endDate: sr.effectiveEnd,
+                joiningDate: sr.joiningDate,
+                status: 'generated',
+                version: nextVersion,
+                dataSnapshot: sr.snapshot,
+                scoringWeights: weights,
+                dataCompleteness: sr.dataCompleteness,
+                mentorFeedback: latest?.mentorFeedback || {},
+                generatedBy: req.user._id,
+                generatedAt: new Date()
+              });
+              createdCount++;
+            }
+
+            recentEntries.unshift({ name: studentName, rollNumber: studentRoll, action });
+            if (recentEntries.length > 6) recentEntries.length = 6;
+
+            try {
+              socketHandlers.emitToUser(req.user._id.toString(), 'report-gen-progress', {
+                jobId: job._id.toString(),
+                status: 'processing',
+                totalStudents: total,
+                processedStudents: i + 1,
+                createdCount,
+                reusedCount,
+                currentStudentName: studentName,
+                currentStudentRoll: studentRoll,
+                recentEntries
+              });
+            } catch {}
+
+            if ((i + 1) % dbUpdateInterval === 0 || i + 1 === total) {
+              await ReportJob.updateOne(
+                { _id: job._id },
+                {
+                  $set: {
+                    processedStudents: i + 1,
+                    createdCount,
+                    reusedCount,
+                    currentStudentName: studentName,
+                    currentStudentRoll: studentRoll,
+                    recentEntries
+                  }
+                }
+              );
+            }
+          }
+
+          await ReportJob.updateOne(
+            { _id: job._id },
+            {
+              $set: {
+                processedStudents: total,
+                createdCount,
+                reusedCount,
+                status: 'completed',
+                completedAt: new Date()
+              }
+            }
+          );
+
+          safeInvalidateMonitorCache();
+
+          try {
+            socketHandlers.emitToUser(req.user._id.toString(), 'report-gen-progress', {
+              jobId: job._id.toString(),
+              status: 'completed',
+              totalStudents: total,
+              processedStudents: total,
+              createdCount,
+              reusedCount
+            });
+          } catch {}
+        } catch (bgErr) {
+          console.error('Async report generation failed:', bgErr);
+          await ReportJob.updateOne(
+            { _id: job._id },
+            { $set: { status: 'failed', error: bgErr.message || 'Generation failed', completedAt: new Date() } }
+          ).catch(() => {});
+          try {
+            socketHandlers.emitToUser(req.user._id.toString(), 'report-gen-progress', {
+              jobId: job._id.toString(),
+              status: 'failed',
+              error: bgErr.message || 'Generation failed'
+            });
+          } catch {}
+        } finally {
+          await JobLock.deleteOne({ _id: lockName, lockedBy: INSTANCE_ID }).catch(() => {});
+        }
+      })();
+      return;
+    }
+
     const reusedReports = [];
     const docsToInsert = [];
 
@@ -281,9 +423,13 @@ const generateReports = async (req, res) => {
     const createdReports = [...reusedReports, ...insertedReports];
 
     job.processedStudents = studentReports.length;
+    job.createdCount = insertedReports.length;
+    job.reusedCount = reusedReports.length;
     job.status = 'completed';
     job.completedAt = new Date();
     await job.save();
+
+    safeInvalidateMonitorCache();
 
     res.status(201).json({
       success: true,
@@ -297,7 +443,7 @@ const generateReports = async (req, res) => {
     console.error('Error generating performance reports:', err);
     res.status(err.statusCode || 500).json({ message: err.message });
   } finally {
-    if (lockAcquired) {
+    if (lockAcquired && !handoffToAsyncWorker) {
       await JobLock.deleteOne({ _id: lockName, lockedBy: INSTANCE_ID }).catch(() => {});
     }
   }
@@ -455,6 +601,7 @@ const updateReportFeedback = async (req, res) => {
     }
 
     await report.save();
+    safeInvalidateMonitorCache();
     res.json({ success: true, report });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -511,19 +658,40 @@ const releaseReports = async (req, res) => {
     }
 
     if (toReleaseIds.length > 0) {
-      await StudentReport.updateMany(
-        { _id: { $in: toReleaseIds } },
-        [
-          {
-            $set: {
-              status: 'released',
-              releasedAt: { $ifNull: ['$releasedAt', nowRelease] },
-              releasedBy: req.user._id,
-              notificationSent: true
+      await StudentReport.bulkWrite([
+        {
+          updateMany: {
+            filter: {
+              _id: { $in: toReleaseIds },
+              $or: [{ releasedAt: null }, { releasedAt: { $exists: false } }]
+            },
+            update: {
+              $set: {
+                status: 'released',
+                releasedAt: nowRelease,
+                releasedBy: req.user._id,
+                notificationSent: true
+              }
             }
           }
-        ]
-      );
+        },
+        {
+          updateMany: {
+            filter: {
+              _id: { $in: toReleaseIds },
+              releasedAt: { $ne: null }
+            },
+            update: {
+              $set: {
+                status: 'released',
+                releasedBy: req.user._id,
+                notificationSent: true
+              }
+            }
+          }
+        }
+      ]);
+      safeInvalidateMonitorCache();
     }
 
     res.json({
@@ -550,6 +718,7 @@ const revokeReport = async (req, res) => {
     report.revokedAt = new Date();
     report.revokeReason = req.body.reason || 'Revoked by administrator';
     await report.save();
+    safeInvalidateMonitorCache();
 
     res.json({ success: true, report });
   } catch (err) {
