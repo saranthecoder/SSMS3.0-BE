@@ -6,6 +6,11 @@ const mockDriveSchema = new mongoose.Schema({
     required: [true, 'Please add a mock drive title'],
     trim: true
   },
+  testType: {
+    type: String,
+    trim: true,
+    default: 'Mock Drive'
+  },
   batchId: {
     type: mongoose.Schema.ObjectId,
     ref: 'Batch',
@@ -15,6 +20,10 @@ const mockDriveSchema = new mongoose.Schema({
     type: Number,
     default: 749
   },
+  roundHeaders: [{
+    name: { type: String, trim: true },
+    maxMarks: { type: Number, default: 0 }
+  }],
   date: {
     type: Date,
     default: Date.now

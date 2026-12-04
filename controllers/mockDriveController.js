@@ -3,6 +3,7 @@ const MockDriveScore = require('../models/MockDriveScore');
 const Enrollment = require('../models/Enrollment');
 const User = require('../models/User');
 const xlsx = require('xlsx');
+const { matchMockDriveRows, parseMockDriveRow } = require('../utils/mockDriveParser');
 
 const https = require('https');
 const http = require('http');
@@ -68,86 +69,6 @@ const fetchCsvFromUrl = (url, maxRedirects = 5) => {
   });
 };
 
-// Helper to parse row fields case-insensitively and flexibly
-const parseExcelRow = (row) => {
-  let studentName = '';
-  let studentEmail = '';
-  let rollNumber = '';
-  let mcq = null;
-  let aptitude = null;
-  let coding = 0;
-  let techHr = 0;
-  let hr = 0;
-  let totalMarks = null;
-  let percentage = null;
-  let grade = '';
-  const roundScores = [];
-
-  Object.keys(row).forEach(key => {
-    const k = key.toLowerCase().trim();
-    const value = row[key];
-    if (value === undefined || value === null || String(value).trim() === '') return;
-
-    if (k.includes('roll') || k.includes('usn') || k.includes('reg') || k.includes('student id')) {
-      rollNumber = String(value).trim();
-    } else if (k.includes('email')) {
-      studentEmail = String(value).trim();
-    } else if (k.includes('name')) {
-      studentName = String(value).trim();
-    } else if (k.includes('total') || k.includes('aggregate')) {
-      totalMarks = Number(value) || 0;
-    } else if (k.includes('percent') || k.includes('%')) {
-      percentage = Number(value) || 0;
-    } else if (k.includes('grade') || k.includes('status') || k.includes('result')) {
-      grade = String(value).trim();
-    } else {
-      // Parse round numeric scores dynamically
-      const numVal = Number(value);
-      if (!isNaN(numVal) && !k.includes('sl') && !k.includes('s.no') && !k.includes('sno') && !k.includes('id')) {
-        let roundMaxMarks = 0;
-        const maxMatch = key.match(/\((\d+)\s*marks?\)/i) || key.match(/\((\d+)\)/);
-        if (maxMatch && maxMatch[1]) {
-          roundMaxMarks = Number(maxMatch[1]);
-        }
-
-        roundScores.push({
-          name: key.trim(),
-          score: numVal,
-          maxMarks: roundMaxMarks
-        });
-
-        // Assign legacy fields for fallback
-        if (k.includes('apt')) aptitude = numVal;
-        else if (k.includes('mcq')) mcq = numVal;
-        else if (k.includes('coding') || k.includes('code')) coding = numVal;
-        else if (k.includes('tech hr') || k.includes('techhr') || k.includes('technical')) techHr = numVal;
-        else if (k.includes('hr') && !k.includes('tech')) hr = numVal;
-      }
-    }
-  });
-
-  if (totalMarks === null) {
-    if (roundScores.length > 0) {
-      totalMarks = roundScores.reduce((sum, r) => sum + (Number(r.score) || 0), 0);
-    } else {
-      totalMarks = (aptitude || 0) + (mcq || 0) + coding + techHr + hr;
-    }
-  }
-
-  if (percentage === null || percentage === 0) {
-    let maxFromRounds = roundScores.reduce((sum, r) => sum + (Number(r.maxMarks) || 0), 0);
-    if (maxFromRounds > 0 && totalMarks > 0) {
-      percentage = Math.round((totalMarks / maxFromRounds) * 10000) / 100;
-    }
-  }
-
-  if (!grade) {
-    grade = totalMarks > 0 ? 'Pass' : 'Fail';
-  }
-
-  return { studentName, studentEmail, rollNumber, mcq, aptitude, coding, techHr, hr, roundScores, totalMarks, percentage, grade };
-};
-
 // @desc    Parse uploaded Excel sheet and match students in the batch
 // @route   POST /api/mock-drives/parse-excel
 // @access  Private/Admin/Mentor
@@ -157,17 +78,15 @@ const parseMockDriveExcel = async (req, res) => {
     if (!batchId) return res.status(400).json({ message: 'Batch ID is required' });
     if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
 
-    // 1. Fetch all enrolled students in the batch
     const enrollments = await Enrollment.find({ batchId, status: 'approved' }).populate('studentId', 'name email rollNumber');
     const students = enrollments.map(e => e.studentId).filter(s => s !== null);
 
-    // 2. Read spreadsheet
     const wb = xlsx.read(req.file.buffer, { type: 'buffer' });
-    
     let ws = null;
     let rawData = [];
 
     for (const sheetName of wb.SheetNames) {
+      if (sheetName.toLowerCase().includes('guide')) continue;
       const tempWs = wb.Sheets[sheetName];
       const tempRawData = xlsx.utils.sheet_to_json(tempWs);
       if (tempRawData.length > 0) {
@@ -175,7 +94,10 @@ const parseMockDriveExcel = async (req, res) => {
         const hasEmail = headers.some(h => h.includes('email'));
         const hasName = headers.some(h => h.includes('name'));
         const hasRoll = headers.some(h => h.includes('roll') || h.includes('usn') || h.includes('reg'));
-        const hasScoreFields = headers.some(h => h.includes('apt') || h.includes('mcq') || h.includes('coding') || h.includes('total') || h.includes('round') || h.includes('mark'));
+        const sampleParsed = tempRawData.slice(0, 5).map(parseMockDriveRow);
+        const hasScoreFields =
+          headers.some(h => h.includes('apt') || h.includes('mcq') || h.includes('coding') || h.includes('total') || h.includes('round') || h.includes('mark') || h.includes('hr') || h.includes('score')) ||
+          sampleParsed.some(p => (p.roundScores && p.roundScores.length > 0) || p.totalMarks > 0);
 
         if ((hasEmail || hasName || hasRoll) && hasScoreFields) {
           ws = tempWs;
@@ -192,93 +114,14 @@ const parseMockDriveExcel = async (req, res) => {
 
     if (rawData.length === 0) return res.status(400).json({ message: 'Excel file is empty' });
 
-    // Extract dynamic max marks from spreadsheet headers
-    const headers = Object.keys(rawData[0] || {});
-    let parsedMaxMarks = 749;
-    let roundMaxMarksSum = 0;
-
-    for (const header of headers) {
-      const hLower = header.toLowerCase();
-      if (hLower.includes('total') || hLower.includes('aggregate')) {
-        const match = header.match(/for\s+(\d+)/i) || header.match(/\((\d+)\s*marks?\)/i) || header.match(/\((\d+)\)/);
-        if (match && match[1]) {
-          parsedMaxMarks = Number(match[1]);
-          break;
-        }
-      }
-      const roundMatch = header.match(/\((\d+)\s*marks?\)/i) || header.match(/\((\d+)\)/);
-      if (roundMatch && roundMatch[1]) {
-        roundMaxMarksSum += Number(roundMatch[1]);
-      }
-    }
-
-    if (roundMaxMarksSum > 0 && parsedMaxMarks === 749) {
-      parsedMaxMarks = roundMaxMarksSum;
-    }
-
-    // 3. Process rows and match by Roll Number first
-    const parsedRows = [];
-    const matchedStudentIds = new Set();
-
-    rawData.forEach((row, index) => {
-      const parsedData = parseExcelRow(row);
-      if (!parsedData.studentEmail && !parsedData.studentName && !parsedData.rollNumber) return;
-
-      let matchedStudent = null;
-      const cleanRoll = (parsedData.rollNumber || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const normalizedEmail = (parsedData.studentEmail || '').toLowerCase().trim();
-      const rollFromEmail = normalizedEmail.split('@')[0].replace(/[^a-z0-9]/g, '');
-
-      // Priority 1: Match by exact / cleaned rollNumber (USN)
-      if (cleanRoll) {
-        matchedStudent = students.find(s => s.rollNumber && s.rollNumber.toLowerCase().replace(/[^a-z0-9]/g, '') === cleanRoll);
-      }
-
-      // Priority 2: Match by email prefix
-      if (!matchedStudent && rollFromEmail) {
-        matchedStudent = students.find(s => s.rollNumber && s.rollNumber.toLowerCase().replace(/[^a-z0-9]/g, '') === rollFromEmail);
-      }
-
-      // Priority 3: Match by student email
-      if (!matchedStudent && normalizedEmail) {
-        matchedStudent = students.find(s => s.email && s.email.toLowerCase().trim() === normalizedEmail);
-      }
-
-      // Priority 4: Match by studentName
-      if (!matchedStudent && parsedData.studentName) {
-        const normalizeName = (val) => val ? val.toLowerCase().replace(/\s+/g, ' ').trim() : '';
-        const normSearch = normalizeName(parsedData.studentName);
-        matchedStudent = students.find(s => normalizeName(s.name) === normSearch);
-      }
-
-      if (matchedStudent) {
-        matchedStudentIds.add(matchedStudent._id.toString());
-      }
-
-      parsedRows.push({
-        id: index,
-        rowData: parsedData,
-        matchedStudent: matchedStudent ? {
-          _id: matchedStudent._id,
-          name: matchedStudent.name,
-          email: matchedStudent.email,
-          rollNumber: matchedStudent.rollNumber
-        } : null
-      });
-    });
-
-    const unmatchedStudents = students.filter(s => !matchedStudentIds.has(s._id.toString())).map(s => ({
-      _id: s._id,
-      name: s.name,
-      email: s.email,
-      rollNumber: s.rollNumber
-    }));
+    const { parsedRows, unmatchedStudents, maxMarks, roundHeaders } = matchMockDriveRows(rawData, students);
 
     res.json({
       message: 'Excel parsed successfully',
       rows: parsedRows,
       unmatchedStudents,
-      maxMarks: parsedMaxMarks
+      maxMarks,
+      roundHeaders
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -306,87 +149,17 @@ const parseMockDriveGoogleSheet = async (req, res) => {
       return res.status(400).json({ message: 'Google Sheet appears to be empty or unreadable' });
     }
 
-    const headers = Object.keys(rawData[0] || {});
-    let parsedMaxMarks = 749;
-    let roundMaxMarksSum = 0;
-
-    for (const header of headers) {
-      const hLower = header.toLowerCase();
-      if (hLower.includes('total') || hLower.includes('aggregate')) {
-        const match = header.match(/for\s+(\d+)/i) || header.match(/\((\d+)\s*marks?\)/i) || header.match(/\((\d+)\)/);
-        if (match && match[1]) {
-          parsedMaxMarks = Number(match[1]);
-          break;
-        }
-      }
-      const roundMatch = header.match(/\((\d+)\s*marks?\)/i) || header.match(/\((\d+)\)/);
-      if (roundMatch && roundMatch[1]) {
-        roundMaxMarksSum += Number(roundMatch[1]);
-      }
-    }
-
-    if (roundMaxMarksSum > 0 && parsedMaxMarks === 749) {
-      parsedMaxMarks = roundMaxMarksSum;
-    }
-
     const enrollments = await Enrollment.find({ batchId, status: 'approved' }).populate('studentId', 'name email rollNumber');
     const students = enrollments.map(e => e.studentId).filter(s => s !== null);
 
-    const parsedRows = [];
-    const matchedStudentIds = new Set();
-
-    rawData.forEach((row, index) => {
-      const parsedData = parseExcelRow(row);
-      if (!parsedData.studentEmail && !parsedData.studentName && !parsedData.rollNumber) return;
-
-      let matchedStudent = null;
-      const cleanRoll = (parsedData.rollNumber || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const normalizedEmail = (parsedData.studentEmail || '').toLowerCase().trim();
-      const rollFromEmail = normalizedEmail.split('@')[0].replace(/[^a-z0-9]/g, '');
-
-      if (cleanRoll) {
-        matchedStudent = students.find(s => s.rollNumber && s.rollNumber.toLowerCase().replace(/[^a-z0-9]/g, '') === cleanRoll);
-      }
-      if (!matchedStudent && rollFromEmail) {
-        matchedStudent = students.find(s => s.rollNumber && s.rollNumber.toLowerCase().replace(/[^a-z0-9]/g, '') === rollFromEmail);
-      }
-      if (!matchedStudent && normalizedEmail) {
-        matchedStudent = students.find(s => s.email && s.email.toLowerCase().trim() === normalizedEmail);
-      }
-      if (!matchedStudent && parsedData.studentName) {
-        const normalizeName = (val) => val ? val.toLowerCase().replace(/\s+/g, ' ').trim() : '';
-        const normSearch = normalizeName(parsedData.studentName);
-        matchedStudent = students.find(s => normalizeName(s.name) === normSearch);
-      }
-
-      if (matchedStudent) {
-        matchedStudentIds.add(matchedStudent._id.toString());
-      }
-
-      parsedRows.push({
-        id: index,
-        rowData: parsedData,
-        matchedStudent: matchedStudent ? {
-          _id: matchedStudent._id,
-          name: matchedStudent.name,
-          email: matchedStudent.email,
-          rollNumber: matchedStudent.rollNumber
-        } : null
-      });
-    });
-
-    const unmatchedStudents = students.filter(s => !matchedStudentIds.has(s._id.toString())).map(s => ({
-      _id: s._id,
-      name: s.name,
-      email: s.email,
-      rollNumber: s.rollNumber
-    }));
+    const { parsedRows, unmatchedStudents, maxMarks, roundHeaders } = matchMockDriveRows(rawData, students);
 
     res.json({
       message: 'Google Sheet parsed successfully',
       rows: parsedRows,
       unmatchedStudents,
-      maxMarks: parsedMaxMarks
+      maxMarks,
+      roundHeaders
     });
   } catch (error) {
     console.error('Error parsing Google Sheet:', error);
@@ -399,7 +172,7 @@ const parseMockDriveGoogleSheet = async (req, res) => {
 // @access  Private/Admin
 const saveMockDrive = async (req, res) => {
   try {
-    const { title, batchId, maxMarks = 749, scores } = req.body;
+    const { title, testType = 'Mock Drive', batchId, maxMarks = 749, roundHeaders = [], scores } = req.body;
     if (!title) return res.status(400).json({ message: 'Title is required' });
     if (!batchId) return res.status(400).json({ message: 'Batch ID is required' });
     if (!scores || !Array.isArray(scores)) return res.status(400).json({ message: 'Scores list is required' });
@@ -407,8 +180,10 @@ const saveMockDrive = async (req, res) => {
     // 1. Create Mock Drive entry
     const mockDrive = await MockDrive.create({
       title,
+      testType,
       batchId,
       maxMarks,
+      roundHeaders: Array.isArray(roundHeaders) ? roundHeaders : [],
       createdBy: req.user._id
     });
 
@@ -426,44 +201,49 @@ const saveMockDrive = async (req, res) => {
         const studentIdStr = item.studentId.toString();
         matchedStudentIds.add(studentIdStr);
 
+        const totalMarksNum = Number(item.rowData.totalMarks) || 0;
         const calcPct = (item.rowData.percentage && Number(item.rowData.percentage) > 0)
           ? Number(item.rowData.percentage)
-          : (maxMarks > 0 ? Math.round(((Number(item.rowData.totalMarks) || 0) / maxMarks) * 10000) / 100 : 0);
+          : (maxMarks > 0 ? Math.round((totalMarksNum / maxMarks) * 10000) / 100 : 0);
+        const isAttended = item.rowData.attended !== undefined ? Boolean(item.rowData.attended) : true;
 
         const scoreRecord = await MockDriveScore.create({
           mockDriveId: mockDrive._id,
           studentId: item.studentId,
           aptitude: item.rowData.aptitude,
           mcq: item.rowData.mcq,
-          coding: item.rowData.coding,
-          techHr: item.rowData.techHr,
-          hr: item.rowData.hr,
+          coding: item.rowData.coding || 0,
+          techHr: item.rowData.techHr || 0,
+          hr: item.rowData.hr || 0,
           roundScores: item.rowData.roundScores || [],
-          totalMarks: item.rowData.totalMarks,
+          totalMarks: totalMarksNum,
           percentage: calcPct,
-          grade: item.rowData.grade,
-          attended: true
+          grade: item.rowData.grade || (isAttended ? (totalMarksNum > 0 ? 'Pass' : 'Fail') : 'Absent'),
+          attended: isAttended
         });
         savedScores.push(scoreRecord);
 
-        // Gamification rewards for mock drive results
-        try {
-          const User = require('../models/User');
-          const studentUser = await User.findById(item.studentId);
-          if (studentUser) {
-            const totalMarks = Number(item.rowData.totalMarks);
-            let letterGrade = (item.rowData.grade || '').toString().trim().toUpperCase();
+        // Gamification rewards for attended test results (scaled by percentage so any maxMarks test scores fairly)
+        if (isAttended) {
+          try {
+            const User = require('../models/User');
+            const studentUser = await User.findById(item.studentId);
+            if (studentUser) {
+              let letterGrade = (item.rowData.grade || '').toString().trim().toUpperCase();
+              const knownGrades = ['S+', 'S', 'A+', 'A', 'B', 'C', 'D'];
 
-            if (!isNaN(totalMarks) && totalMarks > 0) {
-              if (totalMarks >= 950) letterGrade = 'S+';
-              else if (totalMarks >= 900) letterGrade = 'S';
-              else if (totalMarks >= 850) letterGrade = 'A+';
-              else if (totalMarks >= 800) letterGrade = 'A';
-              else if (totalMarks >= 700) letterGrade = 'B';
-              else if (totalMarks >= 600) letterGrade = 'C';
-              else if (totalMarks >= 500) letterGrade = 'D';
-              else letterGrade = 'PARTICIPATION';
-            }
+              if (!knownGrades.includes(letterGrade) && calcPct > 0) {
+                if (calcPct >= 95) letterGrade = 'S+';
+                else if (calcPct >= 90) letterGrade = 'S';
+                else if (calcPct >= 85) letterGrade = 'A+';
+                else if (calcPct >= 80) letterGrade = 'A';
+                else if (calcPct >= 70) letterGrade = 'B';
+                else if (calcPct >= 60) letterGrade = 'C';
+                else if (calcPct >= 50) letterGrade = 'D';
+                else letterGrade = 'PARTICIPATION';
+              } else if (!letterGrade) {
+                letterGrade = 'PARTICIPATION';
+              }
 
             let coinsReward = 100;
             let pointsReward = 300;
@@ -507,9 +287,10 @@ const saveMockDrive = async (req, res) => {
               xpChange: actualXP.actual || 0,
               reason: `Mock drive grade: ${letterGrade}`
             });
+            }
+          } catch (rewErr) {
+            console.error('Error awarding mock drive coins:', rewErr);
           }
-        } catch (rewErr) {
-          console.error('Error awarding mock drive coins:', rewErr);
         }
       }
     }
@@ -536,8 +317,10 @@ const saveMockDrive = async (req, res) => {
 
     try {
       const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+      const { invalidateMonitorCache } = require('./publicController');
       invalidateStudentAnalyticsCache();
       invalidateLeaderboardCache(batchId);
+      if (typeof invalidateMonitorCache === 'function') invalidateMonitorCache();
     } catch {}
 
     res.status(201).json({
@@ -610,8 +393,10 @@ const deleteMockDrive = async (req, res) => {
 
     try {
       const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+      const { invalidateMonitorCache } = require('./publicController');
       invalidateStudentAnalyticsCache();
       invalidateLeaderboardCache(mockDrive.batchId);
+      if (typeof invalidateMonitorCache === 'function') invalidateMonitorCache();
     } catch {}
 
     res.json({ message: 'Mock drive and score reports deleted successfully' });
@@ -649,8 +434,10 @@ const updateStudentScoreManually = async (req, res) => {
     await scoreRecord.save();
     try {
       const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+      const { invalidateMonitorCache } = require('./publicController');
       invalidateStudentAnalyticsCache(studentId);
       invalidateLeaderboardCache();
+      if (typeof invalidateMonitorCache === 'function') invalidateMonitorCache();
     } catch {}
     res.json({ message: 'Score record updated successfully', scoreRecord });
   } catch (error) {
@@ -677,11 +464,12 @@ const getMockDriveScores = async (req, res) => {
 // @access  Private/Admin
 const updateMockDrive = async (req, res) => {
   try {
-    const { title, maxMarks, date } = req.body;
+    const { title, testType, maxMarks, date } = req.body;
     const mockDrive = await MockDrive.findById(req.params.id);
     if (!mockDrive) return res.status(404).json({ message: 'Mock drive not found' });
 
     mockDrive.title = title !== undefined ? title : mockDrive.title;
+    if (testType !== undefined) mockDrive.testType = testType;
     mockDrive.maxMarks = maxMarks !== undefined ? Number(maxMarks) : mockDrive.maxMarks;
     mockDrive.date = date !== undefined ? date : mockDrive.date;
 

@@ -63,7 +63,7 @@ const verifyStudent = async (req, res) => {
 
     // 3b. Fetch Mock Drives
     const mockScores = await MockDriveScore.find({ studentId: user._id })
-      .populate('mockDriveId', 'title maxMarks date')
+      .populate('mockDriveId', 'title testType maxMarks roundHeaders date')
       .sort('-createdAt')
       .lean();
 
@@ -392,7 +392,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       LeetcodeSubmission.aggregate(leetcodeAggPipeline),
 
       MockDriveScore.find()
-        .populate('mockDriveId', 'title maxMarks date')
+        .populate('mockDriveId', 'title testType maxMarks roundHeaders date')
         .lean(),
 
       Enrollment.find()
