@@ -110,7 +110,8 @@ const isTaskVisibleToStudent = ({
     const activeMem = activeMembershipMap.get(`${batchIdStr}:${currentClusterIdStr}`);
     if (activeMem && activeMem.shiftReason === 'shifted' && activeMem.joinedAt) {
       const taskCreatedTime = new Date(task.scheduledAt || task.createdAt || 0).getTime();
-      const taskDueTime = task.dueDate ? new Date(task.dueDate).getTime() : 0;
+      const rawDue = task.dueDate || task.deadline;
+      const taskDueTime = rawDue ? new Date(rawDue).getTime() : 0;
       const shiftTime = new Date(activeMem.joinedAt).getTime();
       if (taskCreatedTime < shiftTime - 60000 && taskDueTime < shiftTime) {
         return false;

@@ -458,7 +458,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       Batch.find().populate('mentorId', 'name email profileImage phone').lean(),
 
       Leetcode.find()
-        .select('title problemLink deadline difficulty batchId scheduledAt createdAt')
+        .select('title problemLink deadline difficulty batchId clusterId clusterNameSnapshot scheduledAt createdAt')
         .lean(),
 
       // Aggregated submission counts per LeetCode problem instead of transferring 3000+ raw rows
@@ -693,11 +693,18 @@ const buildMonitorPayload = async (pin, cacheKey) => {
     const effectiveLeetcodeProblems = (isRestrictedScope
       ? leetcodeProblems.filter(lp => !lp.batchId || allowedBatchSet.has((lp.batchId._id || lp.batchId).toString()))
       : leetcodeProblems
-    ).map(lp => ({
-      ...lp,
-      batchId: hydrateBatch(lp.batchId),
-      submissionCount: leetcodeSubCountMap.get(lp._id.toString()) || 0
-    }));
+    ).map(lp => {
+      const cIdStr = lp.clusterId ? lp.clusterId.toString() : null;
+      const cMeta = cIdStr ? clusterMetaById.get(cIdStr) : null;
+      return {
+        ...lp,
+        batchId: hydrateBatch(lp.batchId),
+        clusterId: cIdStr,
+        clusterName: cMeta?.name || lp.clusterNameSnapshot || '',
+        clusterColor: cMeta?.color || 'indigo',
+        submissionCount: leetcodeSubCountMap.get(lp._id.toString()) || 0
+      };
+    });
 
     const effectiveLeetcodeSubmissions = [];
 

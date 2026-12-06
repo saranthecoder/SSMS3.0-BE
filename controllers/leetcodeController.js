@@ -1,6 +1,33 @@
+const mongoose = require('mongoose');
 const Leetcode = require('../models/Leetcode');
 const LeetcodeSubmission = require('../models/LeetcodeSubmission');
 const User = require('../models/User');
+const Cluster = require('../models/Cluster');
+const Enrollment = require('../models/Enrollment');
+const ClusterMembership = require('../models/ClusterMembership');
+const { filterTasksForStudentClusters, normalizeIdStr } = require('../utils/clusterHelper');
+
+const resolveClusterAssignment = async (batchId, rawClusterId) => {
+  if (!rawClusterId || rawClusterId === 'all' || rawClusterId === 'batch') {
+    return { clusterId: null, clusterNameSnapshot: '' };
+  }
+  if (!mongoose.Types.ObjectId.isValid(rawClusterId)) {
+    const err = new Error('Invalid clusterId.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const cl = await Cluster.findOne({ _id: rawClusterId, batchId, isDeleted: false }).select('_id name').lean();
+  if (!cl) {
+    const err = new Error('Selected cluster was not found in this batch.');
+    err.statusCode = 404;
+    throw err;
+  }
+  return { clusterId: cl._id, clusterNameSnapshot: cl.name };
+};
+
+const invalidateLeetcodeActiveCache = () => {
+  activeProblemsCache.clear();
+};
 
 const normalizeUrl = (url) => {
   if (!url) return '';
@@ -12,26 +39,39 @@ const normalizeUrl = (url) => {
   return cleaned;
 };
 
-// @desc    Allocate a leetcode problem to a batch
+// @desc    Allocate a leetcode problem to a batch or specific cluster
 // @route   POST /api/leetcode
 // @access  Private/Admin
 const allocateProblem = async (req, res) => {
   try {
-    const { title, problemLink, batchId, scheduledAt } = req.body;
-    
-    // Check for duplicate links or titles in the same batch
-    const existingProblems = await Leetcode.find({ batchId });
+    const { title, problemLink, batchId, scheduledAt, clusterId: rawClusterId } = req.body;
+    const { clusterId: resolvedClusterId, clusterNameSnapshot } = await resolveClusterAssignment(batchId, rawClusterId);
+
+    // Check duplicates within the same target scope (entire batch or this specific cluster)
+    const dupQuery = resolvedClusterId
+      ? { batchId, $or: [{ clusterId: resolvedClusterId }, { clusterId: null }] }
+      : { batchId, clusterId: null };
+    const existingProblems = await Leetcode.find(dupQuery);
+
     if (problemLink) {
       const normalizedNewLink = normalizeUrl(problemLink);
       const hasDuplicateLink = existingProblems.some(p => normalizeUrl(p.problemLink) === normalizedNewLink);
       if (hasDuplicateLink) {
-        return res.status(400).json({ message: 'This LeetCode problem link has already been assigned to this batch.' });
+        return res.status(400).json({
+          message: resolvedClusterId
+            ? `This LeetCode problem link is already assigned to ${clusterNameSnapshot || 'this cluster'} or the entire batch.`
+            : 'This LeetCode problem link has already been assigned to the entire batch.'
+        });
       }
     }
     if (title) {
       const hasDuplicateTitle = existingProblems.some(p => p.title.trim().toLowerCase() === title.trim().toLowerCase());
       if (hasDuplicateTitle) {
-        return res.status(400).json({ message: 'A LeetCode problem with this title has already been assigned to this batch.' });
+        return res.status(400).json({
+          message: resolvedClusterId
+            ? `A LeetCode problem with this title is already assigned to ${clusterNameSnapshot || 'this cluster'} or the entire batch.`
+            : 'A LeetCode problem with this title has already been assigned to the entire batch.'
+        });
       }
     }
 
@@ -43,13 +83,18 @@ const allocateProblem = async (req, res) => {
       title,
       problemLink,
       batchId,
+      clusterId: resolvedClusterId,
+      clusterNameSnapshot,
       deadline,
       scheduledAt: scheduledAt || null
     });
 
+    await problem.populate('clusterId', 'name color isDeleted');
+    invalidateLeetcodeActiveCache();
+
     res.status(201).json(problem);
   } catch (error) {
-    res.status(400).json({ message: error.message });
+    res.status(error.statusCode || 400).json({ message: error.message });
   }
 };
 
@@ -75,21 +120,34 @@ const getActiveProblems = async (req, res) => {
       activeProblems = await Leetcode.find({
         batchId: { $in: batchIds },
         deadline: { $gt: new Date() }
-      }).sort({ createdAt: -1 }).lean();
+      })
+        .populate('clusterId', 'name color isDeleted')
+        .sort({ createdAt: -1 })
+        .lean();
       activeProblemsCache.set(batchKey, { data: activeProblems, timestamp: now });
     }
 
-    // Also get user's submissions for these problems to know if they already submitted
+    // Fetch student's submissions, approved cluster enrollments & shift memberships in parallel
     const problemIds = activeProblems.map(p => p._id);
-    const submissions = await LeetcodeSubmission.find({
-      studentId: req.user._id,
-      problemId: { $in: problemIds }
-    }).lean();
+    const [submissions, enrollments, memberships] = await Promise.all([
+      LeetcodeSubmission.find({
+        studentId: req.user._id,
+        problemId: { $in: problemIds }
+      }).lean(),
+      Enrollment.find({ studentId: req.user._id, status: 'approved' }).select('batchId clusterId').lean(),
+      ClusterMembership.find({ studentId: req.user._id }).select('batchId clusterId joinedAt leftAt shiftReason').lean()
+    ]);
 
     const submittedProblemIds = submissions.map(s => s.problemId.toString());
+    const visibleActiveProblems = filterTasksForStudentClusters({
+      tasks: activeProblems,
+      enrollments,
+      memberships,
+      submittedTaskIds: submittedProblemIds
+    });
 
     // Map to include status and lock/obfuscation metadata
-    const result = activeProblems.map(p => {
+    const result = visibleActiveProblems.map(p => {
       const isLocked = p.scheduledAt && new Date(p.scheduledAt) > new Date();
       return {
         ...p,
@@ -211,15 +269,37 @@ const submitSolution = async (req, res) => {
   }
 };
 
-// @desc    Get all past problems for a batch
+// @desc    Get all past problems for a batch (optionally filtered by clusterId)
 // @route   GET /api/leetcode/batch/:batchId
 // @access  Private
 const getBatchProblems = async (req, res) => {
   try {
     let query = { batchId: req.params.batchId };
-    const problems = await Leetcode.find(query).sort({ createdAt: -1 }).lean();
+    if (req.query.clusterId && req.query.clusterId !== 'all') {
+      if (req.query.clusterId === 'batch' || req.query.clusterId === 'unassigned') {
+        query.clusterId = null;
+      } else {
+        query.clusterId = req.query.clusterId;
+      }
+    }
+
+    let problems = await Leetcode.find(query)
+      .populate('clusterId', 'name color isDeleted')
+      .sort({ createdAt: -1 })
+      .lean();
     
     if (req.user.role !== 'admin' && req.user.role !== 'mentor') {
+      const [enrollments, memberships, subs] = await Promise.all([
+        Enrollment.find({ studentId: req.user._id, batchId: req.params.batchId, status: 'approved' }).select('batchId clusterId').lean(),
+        ClusterMembership.find({ studentId: req.user._id, batchId: req.params.batchId }).select('batchId clusterId joinedAt leftAt shiftReason').lean(),
+        LeetcodeSubmission.find({ studentId: req.user._id, problemId: { $in: problems.map(p => p._id) } }).select('problemId').lean()
+      ]);
+      problems = filterTasksForStudentClusters({
+        tasks: problems,
+        enrollments,
+        memberships,
+        submittedTaskIds: subs.map(s => s.problemId)
+      });
       const processed = problems.map(p => {
         const isLocked = p.scheduledAt && new Date(p.scheduledAt) > new Date();
         return {
@@ -237,25 +317,33 @@ const getBatchProblems = async (req, res) => {
   }
 };
 
-// @desc    Get complete leetcode history for student
+// @desc    Get complete leetcode history for student (cluster-scoped with submitted history preserved)
 // @route   GET /api/leetcode/history
 // @access  Private (Student)
 const getStudentLeetcodeHistory = async (req, res) => {
   try {
-    const Enrollment = require('../models/Enrollment');
-    const enrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' }).lean();
+    const [enrollments, memberships] = await Promise.all([
+      Enrollment.find({ studentId: req.user._id, status: 'approved' }).select('batchId clusterId').lean(),
+      ClusterMembership.find({ studentId: req.user._id }).select('batchId clusterId joinedAt leftAt shiftReason').lean()
+    ]);
     const batchIds = enrollments.map(e => e.batchId);
+    const activeClusterByBatch = new Map(
+      enrollments.map(e => [normalizeIdStr(e.batchId), normalizeIdStr(e.clusterId)])
+    );
 
     // Find all problems for the student's batches (including scheduled ones)
-    const problems = await Leetcode.find({
+    const rawProblems = await Leetcode.find({
       batchId: { $in: batchIds }
-    }).sort({ createdAt: -1 }).lean();
+    })
+      .populate('clusterId', 'name color isDeleted')
+      .sort({ createdAt: -1 })
+      .lean();
 
     // Find all submissions by this student
-    const problemIds = problems.map(p => p._id);
+    const rawProblemIds = rawProblems.map(p => p._id);
     const submissions = await LeetcodeSubmission.find({
       studentId: req.user._id,
-      problemId: { $in: problemIds }
+      problemId: { $in: rawProblemIds }
     }).lean();
 
     const submissionsMap = {};
@@ -263,12 +351,29 @@ const getStudentLeetcodeHistory = async (req, res) => {
       submissionsMap[s.problemId.toString()] = s.solutionLink;
     });
 
+    const problems = filterTasksForStudentClusters({
+      tasks: rawProblems,
+      enrollments,
+      memberships,
+      submittedTaskIds: submissions.map(s => s.problemId)
+    });
+
     const result = problems.map(p => {
       const isLocked = p.scheduledAt && new Date(p.scheduledAt) > new Date();
+      const pBatchStr = normalizeIdStr(p.batchId);
+      const pClusterStr = normalizeIdStr(p.clusterId);
+      const curClusterStr = activeClusterByBatch.get(pBatchStr) || '';
+      const savedFromPreviousCluster = Boolean(
+        pClusterStr &&
+        pClusterStr !== curClusterStr &&
+        submissionsMap[p._id.toString()]
+      );
+
       return {
         ...p,
         isSubmitted: !!submissionsMap[p._id.toString()],
         solutionLink: submissionsMap[p._id.toString()] || null,
+        savedFromPreviousCluster,
         isLocked,
         problemLink: isLocked ? '#' : p.problemLink
       };
@@ -285,35 +390,52 @@ const getStudentLeetcodeHistory = async (req, res) => {
 // @access  Private/Admin
 const updateProblem = async (req, res) => {
   try {
-    const { title, problemLink, scheduledAt } = req.body;
+    const { title, problemLink, scheduledAt, clusterId: rawClusterId } = req.body;
     
     const problem = await Leetcode.findById(req.params.id);
     if (!problem) {
       return res.status(404).json({ message: 'Problem not found' });
     }
 
-    // Check for duplicates if title or problemLink are modified
-    if (problemLink !== undefined || title !== undefined) {
-      const existingProblems = await Leetcode.find({ batchId: problem.batchId, _id: { $ne: problem._id } });
+    let nextClusterId = problem.clusterId;
+    let nextClusterSnapshot = problem.clusterNameSnapshot || '';
+    if (rawClusterId !== undefined) {
+      const resolved = await resolveClusterAssignment(problem.batchId, rawClusterId);
+      nextClusterId = resolved.clusterId;
+      nextClusterSnapshot = resolved.clusterNameSnapshot;
+    }
+
+    // Check for duplicates if title, problemLink, or clusterId are modified
+    if (problemLink !== undefined || title !== undefined || rawClusterId !== undefined) {
+      const checkTitle = title !== undefined ? title : problem.title;
+      const checkLink = problemLink !== undefined ? problemLink : problem.problemLink;
+      const dupQuery = nextClusterId
+        ? { batchId: problem.batchId, _id: { $ne: problem._id }, $or: [{ clusterId: nextClusterId }, { clusterId: null }] }
+        : { batchId: problem.batchId, _id: { $ne: problem._id }, clusterId: null };
+      const existingProblems = await Leetcode.find(dupQuery);
       
-      if (problemLink !== undefined && problemLink !== '') {
-        const normalizedNewLink = normalizeUrl(problemLink);
+      if (checkLink) {
+        const normalizedNewLink = normalizeUrl(checkLink);
         const hasDuplicateLink = existingProblems.some(p => normalizeUrl(p.problemLink) === normalizedNewLink);
         if (hasDuplicateLink) {
-          return res.status(400).json({ message: 'This LeetCode problem link has already been assigned to this batch.' });
+          return res.status(400).json({ message: 'This LeetCode problem link has already been assigned in that scope.' });
         }
       }
       
-      if (title !== undefined && title !== '') {
-        const hasDuplicateTitle = existingProblems.some(p => p.title.trim().toLowerCase() === title.trim().toLowerCase());
+      if (checkTitle) {
+        const hasDuplicateTitle = existingProblems.some(p => p.title.trim().toLowerCase() === checkTitle.trim().toLowerCase());
         if (hasDuplicateTitle) {
-          return res.status(400).json({ message: 'A LeetCode problem with this title has already been assigned to this batch.' });
+          return res.status(400).json({ message: 'A LeetCode problem with this title has already been assigned in that scope.' });
         }
       }
     }
 
     if (title !== undefined) problem.title = title;
     if (problemLink !== undefined) problem.problemLink = problemLink;
+    if (rawClusterId !== undefined) {
+      problem.clusterId = nextClusterId;
+      problem.clusterNameSnapshot = nextClusterSnapshot;
+    }
     
     if (scheduledAt !== undefined) {
       problem.scheduledAt = scheduledAt || null;
@@ -323,9 +445,11 @@ const updateProblem = async (req, res) => {
     }
 
     await problem.save();
+    await problem.populate('clusterId', 'name color isDeleted');
+    invalidateLeetcodeActiveCache();
     res.json(problem);
   } catch (error) {
-    res.status(400).json({ message: error.message });
+    res.status(error.statusCode || 400).json({ message: error.message });
   }
 };
 
@@ -339,6 +463,7 @@ const deleteProblem = async (req, res) => {
       return res.status(404).json({ message: 'Problem not found' });
     }
     await problem.deleteOne();
+    invalidateLeetcodeActiveCache();
     res.json({ message: 'Problem removed' });
   } catch (error) {
     res.status(500).json({ message: error.message });

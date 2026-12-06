@@ -14,6 +14,16 @@ const leetcodeSchema = new mongoose.Schema({
     ref: 'Batch',
     required: true
   },
+  clusterId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Cluster',
+    default: null
+  },
+  clusterNameSnapshot: {
+    type: String,
+    trim: true,
+    default: ''
+  },
   deadline: {
     type: Date,
     required: true
@@ -30,5 +40,6 @@ const leetcodeSchema = new mongoose.Schema({
 });
 
 leetcodeSchema.index({ batchId: 1 });
+leetcodeSchema.index({ batchId: 1, clusterId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Leetcode', leetcodeSchema);

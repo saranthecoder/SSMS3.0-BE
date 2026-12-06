@@ -851,7 +851,7 @@ const computeBatchPerformanceReports = async ({
       .select('_id title batchId clusterId clusterNameSnapshot category scheduledAt createdAt dueDate maxMarks')
       .lean(),
     Leetcode.find({ batchId, createdAt: { $lte: endDt } })
-      .select('_id title problemLink scheduledAt createdAt deadline')
+      .select('_id title problemLink batchId clusterId clusterNameSnapshot scheduledAt createdAt deadline')
       .lean(),
     LeetcodeSubmission.find({ studentId: { $in: studentIds }, createdAt: { $lte: endDt } })
       .select('studentId problemId solutionLink createdAt')
@@ -1013,8 +1013,15 @@ const computeBatchPerformanceReports = async ({
       effectiveEnd: endDate
     });
 
+    const studentScopedLeetcodes = filterTasksForStudentClusters({
+      tasks: leetcodes,
+      enrollments: [enr],
+      memberships: studentMemberships,
+      submittedTaskIds: studentLcSubs.map(s => s.problemId)
+    });
+
     const leetcode = calculateLeetcodeMetrics({
-      assignedProblems: leetcodes,
+      assignedProblems: studentScopedLeetcodes,
       studentSubmissions: studentLcSubs,
       effectiveStart,
       effectiveEnd: endDate

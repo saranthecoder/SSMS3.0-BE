@@ -187,4 +187,32 @@ describe('clusterHelper utilities', () => {
     assert.equal(nextMonth.remainingShiftsThisMonth, 1);
     assert.equal(nextMonth.canSubmitShift, true);
   });
+
+  it('filterTasksForStudentClusters supports deadline-based LeetCode problems across cluster shifts', () => {
+    const shiftTime = new Date('2026-12-05T12:00:00.000Z');
+    const enrollments = [{ batchId: 'batch1', clusterId: 'clusterB' }];
+    const memberships = [
+      { batchId: 'batch1', clusterId: 'clusterB', joinedAt: shiftTime, leftAt: null, shiftReason: 'shifted' }
+    ];
+
+    const leetcodes = [
+      { _id: 'lc_batch', batchId: 'batch1', clusterId: null, createdAt: '2026-12-01T10:00:00Z', deadline: '2026-12-10T10:00:00Z' },
+      { _id: 'lc_old_solved', batchId: 'batch1', clusterId: 'clusterA', createdAt: '2026-12-02T10:00:00Z', deadline: '2026-12-03T10:00:00Z' },
+      { _id: 'lc_old_unsolved', batchId: 'batch1', clusterId: 'clusterA', createdAt: '2026-12-04T10:00:00Z', deadline: '2026-12-07T10:00:00Z' },
+      { _id: 'lc_new_expired', batchId: 'batch1', clusterId: 'clusterB', createdAt: '2026-12-01T10:00:00Z', deadline: '2026-12-04T10:00:00Z' },
+      { _id: 'lc_new_active', batchId: 'batch1', clusterId: 'clusterB', createdAt: '2026-12-06T10:00:00Z', deadline: '2026-12-07T10:00:00Z' }
+    ];
+
+    const visible = filterTasksForStudentClusters({
+      tasks: leetcodes,
+      enrollments,
+      memberships,
+      submittedTaskIds: ['lc_old_solved']
+    });
+
+    assert.deepEqual(
+      visible.map(p => p._id),
+      ['lc_batch', 'lc_old_solved', 'lc_new_active']
+    );
+  });
 });

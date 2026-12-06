@@ -352,7 +352,9 @@ const getBatchTrackerData = async (req, res) => {
       taskQuery.$or = scheduleFilter;
       leetcodeQuery.$or = scheduleFilter;
     } else if (clusterId && clusterId !== 'all') {
-      taskQuery.clusterId = clusterId === 'batch' ? null : clusterId;
+      const targetCId = clusterId === 'batch' ? null : clusterId;
+      taskQuery.clusterId = targetCId;
+      leetcodeQuery.clusterId = targetCId;
     }
 
     const enrollFilter = { batchId, status: 'approved' };
@@ -360,7 +362,7 @@ const getBatchTrackerData = async (req, res) => {
       enrollFilter.clusterId = clusterId === 'unassigned' ? null : clusterId;
     }
 
-    const [enrollments, rawTasks, leetcodeProblems, batchClusters] = await Promise.all([
+    const [enrollments, rawTasks, rawLeetcodeProblems, batchClusters] = await Promise.all([
       Enrollment.find(enrollFilter)
         .populate('studentId', 'name rollNumber email')
         .populate('clusterId', 'name color isDeleted')
@@ -371,7 +373,11 @@ const getBatchTrackerData = async (req, res) => {
         .sort({ dueDate: 1 })
         .select('title category dueDate clusterId clusterNameSnapshot scheduledAt createdAt batchId')
         .lean(),
-      Leetcode.find(leetcodeQuery).sort({ deadline: 1 }).select('title deadline createdAt').lean(),
+      Leetcode.find(leetcodeQuery)
+        .populate('clusterId', 'name color isDeleted')
+        .sort({ deadline: 1 })
+        .select('title deadline createdAt scheduledAt batchId clusterId clusterNameSnapshot')
+        .lean(),
       Cluster.find({ batchId, isDeleted: false }).sort({ createdAt: 1 }).select('name color').lean()
     ]);
 
@@ -388,6 +394,7 @@ const getBatchTrackerData = async (req, res) => {
       });
 
     let tasks = rawTasks;
+    let leetcodeProblems = rawLeetcodeProblems;
     const studentIds = students.map(s => s._id);
     const taskIds = tasks.map(t => t._id);
     const problemIds = leetcodeProblems.map(p => p._id);
@@ -408,11 +415,18 @@ const getBatchTrackerData = async (req, res) => {
     if (req.user.role === 'student') {
       const memberships = await ClusterMembership.find({ studentId: req.user._id, batchId }).lean();
       const mySubs = submissions.filter(s => s.studentId.toString() === req.user._id.toString()).map(s => s.taskId);
+      const myLcSubs = leetcodeSubmissions.filter(s => s.studentId.toString() === req.user._id.toString()).map(s => s.problemId);
       tasks = filterTasksForStudentClusters({
         tasks,
         enrollments,
         memberships,
         submittedTaskIds: mySubs
+      });
+      leetcodeProblems = filterTasksForStudentClusters({
+        tasks: leetcodeProblems,
+        enrollments,
+        memberships,
+        submittedTaskIds: myLcSubs
       });
     }
 
