@@ -2,8 +2,11 @@ const Task = require('../models/Task');
 const User = require('../models/User');
 const Submission = require('../models/Submission');
 const Enrollment = require('../models/Enrollment');
+const Cluster = require('../models/Cluster');
+const ClusterMembership = require('../models/ClusterMembership');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+const { filterTasksForStudentClusters, normalizeIdStr } = require('../utils/clusterHelper');
 
 const parseToUTC = (dateInput) => {
   if (!dateInput) return null;
@@ -30,7 +33,18 @@ const parseToUTC = (dateInput) => {
 // @access  Private/Admin
 const createTask = async (req, res) => {
   try {
-    const { title, description, dueDate, maxMarks, batchId, taskType, fileUrl, linkUrl, category, scheduledAt, requiredLinks } = req.body;
+    const { title, description, dueDate, maxMarks, batchId, clusterId, taskType, fileUrl, linkUrl, category, scheduledAt, requiredLinks } = req.body;
+
+    let resolvedClusterId = null;
+    let clusterNameSnapshot = '';
+    if (clusterId && clusterId !== 'all' && clusterId !== 'batch') {
+      const cluster = await Cluster.findOne({ _id: clusterId, batchId, isDeleted: false }).select('name').lean();
+      if (!cluster) {
+        return res.status(400).json({ message: 'Selected cluster does not exist in this batch.' });
+      }
+      resolvedClusterId = cluster._id;
+      clusterNameSnapshot = cluster.name;
+    }
 
     const task = await Task.create({
       title,
@@ -42,6 +56,8 @@ const createTask = async (req, res) => {
       dueDate: parseToUTC(dueDate),
       maxMarks,
       batchId,
+      clusterId: resolvedClusterId,
+      clusterNameSnapshot,
       createdBy: req.user._id,
       scheduledAt: parseToUTC(scheduledAt),
       requiredLinks: requiredLinks || []
@@ -50,7 +66,7 @@ const createTask = async (req, res) => {
     // Invalidate student analytics cache immediately
     invalidateStudentAnalyticsCache();
 
-    // Instant real-time task assignment notification to enrolled students
+    // Instant real-time task assignment notification to matching enrolled students
     try {
       const taskPayload = {
         taskId: task._id,
@@ -59,18 +75,24 @@ const createTask = async (req, res) => {
         maxMarks: task.maxMarks,
         category: task.category,
         batchId: task.batchId,
+        clusterId: resolvedClusterId,
+        clusterName: clusterNameSnapshot,
         createdBy: req.user?.name || 'Administrator',
         createdAt: task.createdAt
       };
 
-      if (task.batchId) {
-        socketHandlers.emitToBatch(task.batchId.toString(), 'new-task-assigned', taskPayload);
-      } else {
-        socketHandlers.emitToAll('new-task-assigned', taskPayload);
+      const enrollQuery = { status: 'approved' };
+      if (task.batchId) enrollQuery.batchId = task.batchId;
+      if (resolvedClusterId) enrollQuery.clusterId = resolvedClusterId;
+
+      if (!resolvedClusterId) {
+        if (task.batchId) {
+          socketHandlers.emitToBatch(task.batchId.toString(), 'new-task-assigned', taskPayload);
+        } else {
+          socketHandlers.emitToAll('new-task-assigned', taskPayload);
+        }
       }
 
-      // Also directly emit to each active/approved student in the batch
-      const enrollQuery = task.batchId ? { batchId: task.batchId, status: 'approved' } : { status: 'approved' };
       const enrollments = await Enrollment.find(enrollQuery).select('studentId').lean();
       enrollments.forEach(e => {
         if (e.studentId) {
@@ -81,26 +103,31 @@ const createTask = async (req, res) => {
       console.warn('Real-time task notification error:', notifErr.message);
     }
 
-    res.status(201).json(task);
+    const populatedTask = await Task.findById(task._id)
+      .populate('batchId', 'batchName')
+      .populate('clusterId', 'name color isDeleted')
+      .lean();
+    res.status(201).json(populatedTask || task);
   } catch (error) {
     res.status(400).json({ message: error.message });
   }
 };
 
-// @desc    Get all tasks (optionally filter by batchId)
+// @desc    Get all tasks (optionally filter by batchId & clusterId)
 // @route   GET /api/tasks
 // @access  Private
 const getTasks = async (req, res) => {
   try {
-    const { batchId } = req.query;
+    const { batchId, clusterId } = req.query;
     let query = {};
+    let studentEnrollments = [];
 
     if (batchId && batchId !== 'all') {
       query.batchId = batchId;
     } else if (req.user.role === 'mentor') {
       const Batch = require('../models/Batch');
-      const mentorBatches = await Batch.find({ 
-        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }] 
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
       }).select('_id').lean();
       const mentorBatchIds = mentorBatches.map(b => b._id);
       query.$or = [
@@ -108,17 +135,52 @@ const getTasks = async (req, res) => {
         { createdBy: req.user._id }
       ];
     } else if (req.user.role === 'student') {
-      const Enrollment = require('../models/Enrollment');
-      const enrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' }).select('batchId').lean();
-      const myBatchIds = enrollments.map(e => e.batchId);
+      studentEnrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
+        .select('batchId clusterId clusterNameSnapshot clusterAssignedAt')
+        .lean();
+      const myBatchIds = studentEnrollments.map(e => e.batchId);
       query.batchId = { $in: myBatchIds };
     }
 
-    const tasks = await Task.find(query).populate('batchId', 'batchName').sort({ createdAt: -1 }).lean();
+    if (req.user.role !== 'student' && clusterId && clusterId !== 'all') {
+      if (clusterId === 'batch' || clusterId === 'unassigned') {
+        query.clusterId = null;
+      } else {
+        query.clusterId = clusterId;
+      }
+    }
+
+    let tasks = await Task.find(query)
+      .populate('batchId', 'batchName')
+      .populate('clusterId', 'name color isDeleted')
+      .sort({ createdAt: -1 })
+      .lean();
 
     if (req.user.role === 'student') {
+      const [memberships, submissions] = await Promise.all([
+        ClusterMembership.find({ studentId: req.user._id }).select('batchId clusterId joinedAt leftAt shiftReason').lean(),
+        Submission.find({ studentId: req.user._id }).select('taskId').lean()
+      ]);
+
+      const submittedTaskIds = submissions.map(s => s.taskId);
+      tasks = filterTasksForStudentClusters({
+        tasks,
+        enrollments: studentEnrollments,
+        memberships,
+        submittedTaskIds
+      });
+
+      const currentClusterMap = new Map();
+      studentEnrollments.forEach(e => {
+        if (e.batchId) currentClusterMap.set(normalizeIdStr(e.batchId), normalizeIdStr(e.clusterId));
+      });
+
       const processedTasks = tasks.map(task => {
         const isLocked = task.scheduledAt && new Date(task.scheduledAt) > new Date();
+        const taskClusterIdStr = normalizeIdStr(task.clusterId);
+        const curClusterIdStr = currentClusterMap.get(normalizeIdStr(task.batchId)) || '';
+        const savedFromPreviousCluster = Boolean(taskClusterIdStr && taskClusterIdStr !== curClusterIdStr);
+
         if (isLocked) {
           return {
             _id: task._id,
@@ -126,17 +188,20 @@ const getTasks = async (req, res) => {
             dueDate: task.dueDate,
             maxMarks: task.maxMarks,
             batchId: task.batchId,
+            clusterId: task.clusterId || null,
+            clusterNameSnapshot: task.clusterNameSnapshot || '',
+            savedFromPreviousCluster,
             taskType: task.taskType,
             scheduledAt: task.scheduledAt,
             isLocked: true,
-            description: "Locked until scheduled release",
+            description: 'Locked until scheduled release',
             category: task.category,
             fileUrl: null,
             linkUrl: null,
             requiredLinks: []
           };
         }
-        return { ...task, isLocked: false };
+        return { ...task, isLocked: false, savedFromPreviousCluster };
       });
       return res.json(processedTasks);
     }
@@ -200,6 +265,18 @@ const updateTask = async (req, res) => {
     if (updateData.scheduledAt !== undefined) {
       updateData.scheduledAt = parseToUTC(updateData.scheduledAt);
     }
+    if (updateData.clusterId !== undefined) {
+      if (!updateData.clusterId || updateData.clusterId === 'all' || updateData.clusterId === 'batch') {
+        updateData.clusterId = null;
+        updateData.clusterNameSnapshot = '';
+      } else {
+        const cl = await Cluster.findById(updateData.clusterId).select('name').lean();
+        if (!cl) {
+          return res.status(400).json({ message: 'Target cluster not found.' });
+        }
+        updateData.clusterNameSnapshot = cl.name;
+      }
+    }
 
     const task = await Task.findByIdAndUpdate(req.params.id, updateData, {
       new: true,
@@ -242,9 +319,10 @@ const deleteTask = async (req, res) => {
 const getBatchTrackerData = async (req, res) => {
   try {
     const { batchId } = req.params;
-    
+    const { clusterId } = req.query;
+
     const Enrollment = require('../models/Enrollment');
-    
+
     if (req.user.role === 'student') {
       const isEnrolled = await Enrollment.findOne({ studentId: req.user._id, batchId, status: 'approved' });
       if (!isEnrolled) {
@@ -252,15 +330,17 @@ const getBatchTrackerData = async (req, res) => {
       }
     } else if (req.user.role === 'mentor') {
       const Batch = require('../models/Batch');
-      const isMentorBatch = await Batch.findOne({ _id: batchId, mentorId: req.user._id });
+      const isMentorBatch = await Batch.findOne({
+        _id: batchId,
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      });
       if (!isMentorBatch) {
         return res.status(403).json({ message: 'Not authorized to view tracker for this batch.' });
       }
     }
-    
+
     const Leetcode = require('../models/Leetcode');
-    
-    // Concurrently load batch enrollments, tasks and leetcode problem definitions
+
     let taskQuery = { batchId };
     let leetcodeQuery = { batchId };
     if (req.user.role === 'student') {
@@ -271,22 +351,49 @@ const getBatchTrackerData = async (req, res) => {
       ];
       taskQuery.$or = scheduleFilter;
       leetcodeQuery.$or = scheduleFilter;
+    } else if (clusterId && clusterId !== 'all') {
+      taskQuery.clusterId = clusterId === 'batch' ? null : clusterId;
     }
 
-    const [enrollments, tasks, leetcodeProblems] = await Promise.all([
-      Enrollment.find({ batchId, status: 'approved' }).populate('studentId', 'name rollNumber email').select('studentId').lean(),
-      Task.find(taskQuery).sort({ dueDate: 1 }).select('title category dueDate').lean(),
-      Leetcode.find(leetcodeQuery).sort({ deadline: 1 }).select('title deadline createdAt').lean()
+    const enrollFilter = { batchId, status: 'approved' };
+    if (req.user.role !== 'student' && clusterId && clusterId !== 'all' && clusterId !== 'batch') {
+      enrollFilter.clusterId = clusterId === 'unassigned' ? null : clusterId;
+    }
+
+    const [enrollments, rawTasks, leetcodeProblems, batchClusters] = await Promise.all([
+      Enrollment.find(enrollFilter)
+        .populate('studentId', 'name rollNumber email')
+        .populate('clusterId', 'name color isDeleted')
+        .select('studentId clusterId clusterNameSnapshot')
+        .lean(),
+      Task.find(taskQuery)
+        .populate('clusterId', 'name color isDeleted')
+        .sort({ dueDate: 1 })
+        .select('title category dueDate clusterId clusterNameSnapshot scheduledAt createdAt batchId')
+        .lean(),
+      Leetcode.find(leetcodeQuery).sort({ deadline: 1 }).select('title deadline createdAt').lean(),
+      Cluster.find({ batchId, isDeleted: false }).sort({ createdAt: 1 }).select('name color').lean()
     ]);
-    
-    const students = enrollments.map(e => e.studentId).filter(s => s !== null);
+
+    const students = enrollments
+      .filter(e => e.studentId !== null)
+      .map(e => {
+        const cDoc = e.clusterId && typeof e.clusterId === 'object' && !e.clusterId.isDeleted ? e.clusterId : null;
+        return {
+          ...e.studentId,
+          clusterId: cDoc ? cDoc._id.toString() : (normalizeIdStr(e.clusterId) || null),
+          clusterName: cDoc ? cDoc.name : (e.clusterNameSnapshot || ''),
+          clusterColor: cDoc ? cDoc.color : 'indigo'
+        };
+      });
+
+    let tasks = rawTasks;
     const studentIds = students.map(s => s._id);
     const taskIds = tasks.map(t => t._id);
     const problemIds = leetcodeProblems.map(p => p._id);
-    
+
     const LeetcodeSubmission = require('../models/LeetcodeSubmission');
-    
-    // Concurrently load submissions and LeetCode submissions with projection
+
     const [submissions, leetcodeSubmissions] = await Promise.all([
       Submission.find({
         taskId: { $in: taskIds },
@@ -297,8 +404,19 @@ const getBatchTrackerData = async (req, res) => {
         studentId: { $in: studentIds }
       }).select('problemId studentId').lean()
     ]);
-    
-    res.json({ students, tasks, submissions, leetcodeProblems, leetcodeSubmissions });
+
+    if (req.user.role === 'student') {
+      const memberships = await ClusterMembership.find({ studentId: req.user._id, batchId }).lean();
+      const mySubs = submissions.filter(s => s.studentId.toString() === req.user._id.toString()).map(s => s.taskId);
+      tasks = filterTasksForStudentClusters({
+        tasks,
+        enrollments,
+        memberships,
+        submittedTaskIds: mySubs
+      });
+    }
+
+    res.json({ students, tasks, submissions, leetcodeProblems, leetcodeSubmissions, clusters: batchClusters });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -441,7 +559,7 @@ const parseGoogleSheet = async (req, res) => {
 // @access  Private (Mentor/Admin)
 const bulkCreateTasks = async (req, res) => {
   try {
-    const { batchId, tasks: taskItems } = req.body;
+    const { batchId, clusterId: defaultClusterId, tasks: taskItems } = req.body;
     if (!batchId) {
       return res.status(400).json({ message: 'batchId is required.' });
     }
@@ -469,6 +587,14 @@ const bulkCreateTasks = async (req, res) => {
 
     const validCategories = ['CW', 'HW', 'General', 'Project'];
     const validTypes = ['text', 'file', 'link'];
+
+    const batchClusters = await Cluster.find({ batchId, isDeleted: false }).select('_id name').lean();
+    const clusterById = new Map(batchClusters.map(c => [c._id.toString(), c]));
+    const clusterByName = new Map(batchClusters.map(c => [c.name.trim().toLowerCase(), c]));
+
+    const resolvedDefaultCluster = (defaultClusterId && defaultClusterId !== 'all' && defaultClusterId !== 'batch')
+      ? clusterById.get(defaultClusterId.toString()) || null
+      : null;
 
     const docs = [];
     const errors = [];
@@ -514,6 +640,18 @@ const bulkCreateTasks = async (req, res) => {
           .map(label => ({ label, isMandatory: true }));
       }
 
+      let rowCluster = resolvedDefaultCluster;
+      if (item.clusterId && item.clusterId !== 'all' && item.clusterId !== 'batch') {
+        rowCluster = clusterById.get(item.clusterId.toString()) || rowCluster;
+      } else if (item.clusterName && String(item.clusterName).trim()) {
+        const key = String(item.clusterName).trim().toLowerCase();
+        if (key === 'all' || key === 'batch' || key === 'all clusters') {
+          rowCluster = null;
+        } else {
+          rowCluster = clusterByName.get(key) || rowCluster;
+        }
+      }
+
       docs.push({
         title,
         description: (item.description || '').toString().trim(),
@@ -524,6 +662,8 @@ const bulkCreateTasks = async (req, res) => {
         dueDate: parsedDue,
         maxMarks: Number(item.maxMarks) > 0 ? Number(item.maxMarks) : 100,
         batchId,
+        clusterId: rowCluster ? rowCluster._id : null,
+        clusterNameSnapshot: rowCluster ? rowCluster.name : '',
         createdBy: req.user._id,
         scheduledAt: parsedSched,
         requiredLinks: reqLinks
@@ -537,12 +677,14 @@ const bulkCreateTasks = async (req, res) => {
     const createdTasks = await Task.insertMany(docs);
     invalidateStudentAnalyticsCache();
 
-    // Notify students immediately ONLY for tasks that are already unlocked (not future-scheduled)
+    // Notify students immediately ONLY for tasks that are already unlocked (not future-scheduled), scoped per cluster
     const now = new Date();
     const immediateTasks = createdTasks.filter(t => !t.scheduledAt || new Date(t.scheduledAt) <= now);
     if (immediateTasks.length > 0) {
       try {
-        const enrollments = await Enrollment.find({ batchId, status: 'approved' }).select('studentId').lean();
+        const enrollments = await Enrollment.find({ batchId, status: 'approved' }).select('studentId clusterId').lean();
+        const batchWide = immediateTasks.some(t => !t.clusterId);
+        const targetClusterSet = new Set(immediateTasks.map(t => normalizeIdStr(t.clusterId)).filter(Boolean));
         const firstTask = immediateTasks[0];
         const taskPayload = {
           taskId: firstTask._id,
@@ -551,12 +693,18 @@ const bulkCreateTasks = async (req, res) => {
           maxMarks: firstTask.maxMarks,
           category: firstTask.category,
           batchId,
+          clusterId: firstTask.clusterId || null,
           createdBy: req.user?.name || 'Mentor',
           createdAt: firstTask.createdAt
         };
-        socketHandlers.emitToBatch(batchId.toString(), 'new-task-assigned', taskPayload);
+        if (batchWide) {
+          socketHandlers.emitToBatch(batchId.toString(), 'new-task-assigned', taskPayload);
+        }
         enrollments.forEach(e => {
-          if (e.studentId) socketHandlers.emitToUser(e.studentId.toString(), 'new-task-assigned', taskPayload);
+          if (!e.studentId) return;
+          if (batchWide || targetClusterSet.has(normalizeIdStr(e.clusterId))) {
+            socketHandlers.emitToUser(e.studentId.toString(), 'new-task-assigned', taskPayload);
+          }
         });
       } catch (sockErr) {}
     }

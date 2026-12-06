@@ -1,6 +1,8 @@
 const Attendance = require('../models/Attendance');
 const CheckInAccess = require('../models/CheckInAccess');
 const DailyWorkload = require('../models/DailyWorkload');
+const ClusterMembership = require('../models/ClusterMembership');
+const { buildClusterKey, resolveClusterIdForDate, normalizeIdStr } = require('../utils/clusterHelper');
 
 const getISTDateStr = (date = new Date()) => {
   const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
@@ -24,7 +26,13 @@ const getBatchHourLimits = async (studentId, dateStr = null, forcedAccessType = 
 
     let dailyWl = null;
     if (batch && batch._id) {
-      dailyWl = await DailyWorkload.findOne({ batchId: batch._id, dateStr: targetDate }).lean();
+      const cKey = buildClusterKey(access?.clusterId || enrollment?.clusterId);
+      if (cKey !== 'batch') {
+        dailyWl = await DailyWorkload.findOne({ batchId: batch._id, clusterKey: cKey, dateStr: targetDate }).lean();
+      }
+      if (!dailyWl) {
+        dailyWl = await DailyWorkload.findOne({ batchId: batch._id, clusterKey: 'batch', dateStr: targetDate }).lean();
+      }
     }
 
     const mode = forcedAccessType || (access && access.accessType) || 'on-site';
@@ -339,7 +347,9 @@ const checkIn = async (req, res) => {
     const currentTimeStr = `${hours}:${minutes}`;
 
     // Verify against batch allowed times
-    const myEnrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' }).populate('batchId');
+    const myEnrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
+      .populate('batchId')
+      .populate('clusterId', 'name color isDeleted');
     const activeBatches = myEnrollments.map(e => e.batchId).filter(b => b && b.status === 'Active');
 
     let allowedBatchId = null;
@@ -409,9 +419,22 @@ const checkIn = async (req, res) => {
     const minH = access.minHours || access.workHours || (isWfh ? 3 : 2);
     const maxH = access.maxHours || 10;
 
+    const matchedEnrollment = myEnrollments.find(e => e.batchId && access.batchId && e.batchId._id.toString() === access.batchId.toString()) || myEnrollments[0];
+    const activeClusterObj = matchedEnrollment?.clusterId && typeof matchedEnrollment.clusterId === 'object' && !matchedEnrollment.clusterId.isDeleted
+      ? matchedEnrollment.clusterId
+      : null;
+    const resolvedClusterId = activeClusterObj ? activeClusterObj._id : (matchedEnrollment?.clusterId || access.clusterId || null);
+    const resolvedClusterName = activeClusterObj ? activeClusterObj.name : (matchedEnrollment?.clusterNameSnapshot || access.clusterNameSnapshot || '');
+
     let dailyWl = null;
     if (access.batchId) {
-      dailyWl = await DailyWorkload.findOne({ batchId: access.batchId, dateStr }).lean();
+      const cKey = buildClusterKey(resolvedClusterId);
+      if (cKey !== 'batch') {
+        dailyWl = await DailyWorkload.findOne({ batchId: access.batchId, clusterKey: cKey, dateStr }).lean();
+      }
+      if (!dailyWl) {
+        dailyWl = await DailyWorkload.findOne({ batchId: access.batchId, clusterKey: 'batch', dateStr }).lean();
+      }
     }
 
     const resolvedOnsiteMin = access.onsiteMinHours || dailyWl?.onsiteMinHours || (isWfh ? 2 : minH);
@@ -465,6 +488,8 @@ const checkIn = async (req, res) => {
       attendance.minRequiredHours = minH;
       attendance.maxValidHours = maxH;
       attendance.workHours = minH;
+      attendance.clusterId = resolvedClusterId;
+      attendance.clusterNameSnapshot = resolvedClusterName;
       if (attendance.onsiteDurationSeconds === undefined) attendance.onsiteDurationSeconds = 0;
       if (attendance.wfhDurationSeconds === undefined) attendance.wfhDurationSeconds = 0;
       await attendance.save();
@@ -476,6 +501,8 @@ const checkIn = async (req, res) => {
           checkInTime: Date.now(),
           lastCheckInTime: Date.now(),
           accessType: access.accessType || 'on-site',
+          clusterId: resolvedClusterId,
+          clusterNameSnapshot: resolvedClusterName,
           workHours: minH,
           minRequiredHours: minH,
           maxValidHours: maxH,
@@ -680,16 +707,25 @@ const getMyAttendance = async (req, res) => {
 const getAttendanceSummary = async (req, res) => {
   try {
 
-    const { batchId } = req.query;
+    const { batchId, clusterId } = req.query;
     const Enrollment = require('../models/Enrollment');
     const Batch = require('../models/Batch');
+    require('../models/Cluster');
 
     let query = {};
     let batchStartDate = null;
-    
+    let scopedEnrollments = [];
+
     if (batchId && batchId !== 'all') {
-      const enrollments = await Enrollment.find({ batchId, status: 'approved' }).select('studentId').lean();
-      const studentIds = enrollments.map(e => e.studentId);
+      const enrollFilter = { batchId, status: 'approved' };
+      if (clusterId && clusterId !== 'all') {
+        enrollFilter.clusterId = (clusterId === 'unassigned' || clusterId === 'batch') ? null : clusterId;
+      }
+      scopedEnrollments = await Enrollment.find(enrollFilter)
+        .populate('clusterId', 'name color isDeleted')
+        .select('studentId clusterId clusterNameSnapshot')
+        .lean();
+      const studentIds = scopedEnrollments.map(e => e.studentId);
       query = { studentId: { $in: studentIds } };
 
       const batch = await Batch.findById(batchId).lean();
@@ -697,13 +733,20 @@ const getAttendanceSummary = async (req, res) => {
         batchStartDate = batch.startDate;
       }
     } else if (req.user.role === 'mentor') {
-      const mentorBatches = await Batch.find({ 
-        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }] 
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
       }).select('_id startDate').lean();
       const mentorBatchIds = mentorBatches.map(b => b._id);
-      
-      const enrollments = await Enrollment.find({ batchId: { $in: mentorBatchIds }, status: 'approved' }).select('studentId').lean();
-      const studentIds = enrollments.map(e => e.studentId);
+
+      const enrollFilter = { batchId: { $in: mentorBatchIds }, status: 'approved' };
+      if (clusterId && clusterId !== 'all') {
+        enrollFilter.clusterId = (clusterId === 'unassigned' || clusterId === 'batch') ? null : clusterId;
+      }
+      scopedEnrollments = await Enrollment.find(enrollFilter)
+        .populate('clusterId', 'name color isDeleted')
+        .select('studentId clusterId clusterNameSnapshot')
+        .lean();
+      const studentIds = scopedEnrollments.map(e => e.studentId);
       query = { studentId: { $in: studentIds } };
     }
 
@@ -711,34 +754,62 @@ const getAttendanceSummary = async (req, res) => {
       const batchStartStr = new Date(batchStartDate).toISOString().split('T')[0];
       query.dateStr = { $gte: batchStartStr };
     }
-    
+
     const logs = await Attendance.find(query)
-      .select('studentId dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType isActive lastCheckInTime checkInTime checkOutTime isLeave leaveHours status manualOverride workHours minRequiredHours maxValidHours')
+      .select('studentId dateStr clusterId clusterNameSnapshot sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType isActive lastCheckInTime checkInTime checkOutTime isLeave leaveHours status manualOverride workHours minRequiredHours maxValidHours')
       .populate('studentId', 'name email rollNumber')
       .sort({ dateStr: -1, createdAt: -1 })
       .lean();
 
-    // Load authoritative DailyWorkload benchmarks for the batch(es) so every student is evaluated against the batch policy
+    const currentClusterByStudent = new Map();
+    scopedEnrollments.forEach(enr => {
+      if (!enr.studentId) return;
+      const cDoc = enr.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
+      currentClusterByStudent.set(enr.studentId.toString(), {
+        clusterId: cDoc ? cDoc._id.toString() : (normalizeIdStr(enr.clusterId) || null),
+        clusterName: cDoc ? cDoc.name : (enr.clusterNameSnapshot || '')
+      });
+    });
+
     const DailyWorkload = require('../models/DailyWorkload');
     const wlQuery = {};
-    if (batchId) {
+    if (batchId && batchId !== 'all') {
       wlQuery.batchId = batchId;
     } else if (req.user.role === 'mentor') {
-      const mentorBatches = await Batch.find({ mentorId: req.user._id }).select('_id').lean();
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      }).select('_id').lean();
       wlQuery.batchId = { $in: mentorBatches.map(b => b._id) };
     }
     if (query.dateStr) {
       wlQuery.dateStr = query.dateStr;
     }
-    const dailyWorkloads = await DailyWorkload.find(wlQuery).sort({ updatedAt: -1 }).lean();
-    const wlByDate = new Map();
+
+    const logStudentIds = Array.from(new Set(logs.map(l => l.studentId?._id || l.studentId).filter(Boolean)));
+    const [dailyWorkloads, memberships] = await Promise.all([
+      DailyWorkload.find(wlQuery).sort({ updatedAt: -1 }).lean(),
+      logStudentIds.length > 0
+        ? ClusterMembership.find({ studentId: { $in: logStudentIds } }).select('studentId clusterId joinedAt joinedDateStr leftAt leftDateStr').lean()
+        : Promise.resolve([])
+    ]);
+
+    const membershipsByStudent = new Map();
+    memberships.forEach(m => {
+      const sid = normalizeIdStr(m.studentId);
+      if (!sid) return;
+      if (!membershipsByStudent.has(sid)) membershipsByStudent.set(sid, []);
+      membershipsByStudent.get(sid).push(m);
+    });
+
+    const wlByKeyDate = new Map();
     for (const wl of dailyWorkloads) {
-      if (!wlByDate.has(wl.dateStr)) {
-        wlByDate.set(wl.dateStr, wl);
-      }
+      const cKey = wl.clusterKey || buildClusterKey(wl.clusterId);
+      const mapKey = `${cKey}:${wl.dateStr}`;
+      if (!wlByKeyDate.has(mapKey)) wlByKeyDate.set(mapKey, wl);
     }
-    
+
     const summaryList = logs.map(log => {
+      const sId = normalizeIdStr(log.studentId?._id || log.studentId);
       const reconciled = reconcileSplitSeconds(
         log.sessionDurationSeconds || 0,
         log.onsiteDurationSeconds || 0,
@@ -759,7 +830,16 @@ const getAttendanceSummary = async (req, res) => {
         }
       }
 
-      const wl = wlByDate.get(log.dateStr);
+      const curMeta = currentClusterByStudent.get(sId);
+      const logClusterId = normalizeIdStr(log.clusterId)
+        || resolveClusterIdForDate({
+          memberships: membershipsByStudent.get(sId) || [],
+          fallbackClusterId: curMeta?.clusterId || null,
+          dateStr: log.dateStr
+        });
+      const wl = wlByKeyDate.get(`${buildClusterKey(logClusterId)}:${log.dateStr}`)
+        || wlByKeyDate.get(`batch:${log.dateStr}`);
+
       const effOnsiteMin = wl?.onsiteMinHours || log.onsiteMinHours || 2;
       const effOnsiteMax = wl?.onsiteMaxHours || log.onsiteMaxHours || 10;
       const effWfhMin = wl?.wfhMinHours || log.wfhMinHours || 3;
@@ -767,7 +847,6 @@ const getAttendanceSummary = async (req, res) => {
       const effOnsiteAlloc = Boolean(log.onsiteAllocated || wl?.onsiteAllocated || (log.onsiteDurationSeconds > 0));
       const effWfhAlloc = Boolean(log.wfhAllocated || wl?.wfhAllocated || (log.wfhDurationSeconds > 0));
 
-      // Re-compute status against authoritative batch DailyWorkload if present (unless manually overridden by mentor/admin)
       let effStatus = log.status;
       if (wl && !log.manualOverride && !log.isActive && !log.isLeave && log.status !== 'Leave') {
         if (currentOnsite > effOnsiteMax * 3600 || currentWfh > effWfhMax * 3600) {
@@ -778,13 +857,16 @@ const getAttendanceSummary = async (req, res) => {
           effStatus = (onsiteOk && wfhOk && (currentOnsite > 0 || currentWfh > 0)) ? 'Present' : 'Absent';
         }
       }
-      
+
       return {
         _id: log._id,
         studentId: log.studentId?._id,
         name: log.studentId?.name || 'Unknown',
         email: log.studentId?.email,
         rollNumber: log.studentId?.rollNumber,
+        clusterId: curMeta?.clusterId || logClusterId || null,
+        clusterName: curMeta?.clusterName || log.clusterNameSnapshot || '',
+        recordedClusterName: log.clusterNameSnapshot || curMeta?.clusterName || '',
         date: log.dateStr,
         totalSeconds: currentDuration,
         onsiteSeconds: currentOnsite,
@@ -807,7 +889,7 @@ const getAttendanceSummary = async (req, res) => {
         manualOverride: Boolean(log.manualOverride)
       };
     });
-    
+
     res.json(summaryList);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -844,7 +926,7 @@ const getMyAttendanceSummary = async (req, res) => {
     }
 
     const logs = await Attendance.find(query)
-      .select('dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status manualOverride accessType workHours minRequiredHours maxValidHours')
+      .select('dateStr clusterId clusterNameSnapshot sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status manualOverride accessType workHours minRequiredHours maxValidHours')
       .sort({ dateStr: -1, createdAt: -1 })
       .lean();
     
@@ -875,6 +957,8 @@ const getMyAttendanceSummary = async (req, res) => {
       return {
         _id: log._id,
         date: log.dateStr,
+        clusterId: log.clusterId || null,
+        clusterNameSnapshot: log.clusterNameSnapshot || '',
         totalSeconds: currentDuration,
         onsiteSeconds: currentOnsite,
         wfhSeconds: currentWfh,
@@ -1121,62 +1205,96 @@ const getActiveCount = async (req, res) => {
 // @access  Public
 const getPublicAttendanceSummary = async (req, res) => {
   try {
-    const { batchId, date } = req.query;
+    const { batchId, clusterId, date } = req.query;
     const targetDateStr = date || getISTDateStr();
-    
+
     let query = { dateStr: targetDateStr };
     let totalStrength = 0;
     let students = [];
-    
+    let studentClusterMap = new Map();
+
     if (batchId) {
       const Enrollment = require('../models/Enrollment');
-      const enrollments = await Enrollment.find({ batchId, status: 'approved' })
+      require('../models/Cluster');
+      const enrollFilter = { batchId, status: 'approved' };
+      if (clusterId && clusterId !== 'all') {
+        enrollFilter.clusterId = (clusterId === 'unassigned' || clusterId === 'batch') ? null : clusterId;
+      }
+      const enrollments = await Enrollment.find(enrollFilter)
         .populate('studentId', 'name email rollNumber')
+        .populate('clusterId', 'name color isDeleted')
         .lean();
-      
+
+      enrollments.forEach(e => {
+        if (!e.studentId) return;
+        const cDoc = e.clusterId && typeof e.clusterId === 'object' && !e.clusterId.isDeleted ? e.clusterId : null;
+        studentClusterMap.set(String(e.studentId._id), {
+          clusterId: cDoc ? String(cDoc._id) : (normalizeIdStr(e.clusterId) || null),
+          clusterName: cDoc ? cDoc.name : (e.clusterNameSnapshot || '')
+        });
+      });
+
       students = enrollments.map(e => e.studentId).filter(Boolean);
       totalStrength = students.length;
-      
+
       const studentIds = students.map(s => s._id);
       query.studentId = { $in: studentIds };
     } else {
       const User = require('../models/User');
       students = await User.find({ role: 'student' }).select('name email rollNumber').lean();
       totalStrength = students.length;
-      
+
       const studentIds = students.map(s => s._id);
       query.studentId = { $in: studentIds };
     }
-    
+
     const Leave = require('../models/Leave');
     const DailyWorkload = require('../models/DailyWorkload');
 
-    const [logs, accessGrants, leaves, dailyWorkload] = await Promise.all([
+    const [logs, accessGrants, leaves, dailyWorkloads, memberships] = await Promise.all([
       Attendance.find(query)
-        .select('studentId dateStr sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType isActive lastCheckInTime checkInTime checkOutTime isLeave leaveHours status manualOverride workHours minRequiredHours maxValidHours')
+        .select('studentId dateStr clusterId clusterNameSnapshot sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated accessType isActive lastCheckInTime checkInTime checkOutTime isLeave leaveHours status manualOverride workHours minRequiredHours maxValidHours')
         .lean(),
       CheckInAccess.find(batchId ? { batchId, dateStr: targetDateStr } : { dateStr: targetDateStr })
-        .select('studentId dateStr accessType workHours minHours maxHours onsiteAllocated wfhAllocated onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours')
+        .select('studentId dateStr clusterId clusterNameSnapshot accessType workHours minHours maxHours onsiteAllocated wfhAllocated onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours')
         .lean(),
       Leave.find({
         status: 'approved',
         $or: [
           { startDate: targetDateStr },
-          { 
+          {
             leaveType: 'multiple_days',
             startDate: { $lte: targetDateStr },
             endDate: { $gte: targetDateStr }
           }
         ]
       }).lean(),
-      batchId ? DailyWorkload.findOne({ batchId, dateStr: targetDateStr }).lean() : Promise.resolve(null)
+      batchId ? DailyWorkload.find({ batchId, dateStr: targetDateStr }).lean() : Promise.resolve([]),
+      students.length > 0
+        ? ClusterMembership.find({ studentId: { $in: students.map(s => s._id) } })
+            .select('studentId clusterId joinedAt joinedDateStr leftAt leftDateStr')
+            .lean()
+        : Promise.resolve([])
     ]);
-    
+
+    const wlByKey = new Map();
+    dailyWorkloads.forEach(w => {
+      wlByKey.set(w.clusterKey || buildClusterKey(w.clusterId), w);
+    });
+
+    const membershipsByStudent = new Map();
+    memberships.forEach(m => {
+      const sid = normalizeIdStr(m.studentId);
+      if (!sid) return;
+      if (!membershipsByStudent.has(sid)) membershipsByStudent.set(sid, []);
+      membershipsByStudent.get(sid).push(m);
+    });
+
     const logsMap = {};
     logs.forEach(log => {
       logsMap[String(log.studentId)] = log;
     });
-    
+
     const accessMap = {};
     accessGrants.forEach(grant => {
       accessMap[String(grant.studentId)] = grant;
@@ -1186,11 +1304,19 @@ const getPublicAttendanceSummary = async (req, res) => {
     leaves.forEach(l => {
       leavesMap[String(l.studentId)] = l;
     });
-    
+
     const summaryList = students.map(student => {
       const sId = String(student._id);
       const log = logsMap[sId];
       const grant = accessMap[sId];
+      const clusterMeta = studentClusterMap.get(sId);
+      const activeClusterIdForDay = normalizeIdStr(log?.clusterId || grant?.clusterId)
+        || resolveClusterIdForDate({
+          memberships: membershipsByStudent.get(sId) || [],
+          fallbackClusterId: clusterMeta?.clusterId || null,
+          dateStr: targetDateStr
+        });
+      const dailyWorkload = wlByKey.get(buildClusterKey(activeClusterIdForDay)) || wlByKey.get('batch') || null;
       const accessType = grant?.accessType || log?.accessType || 'on-site';
       const workHours = grant?.workHours || grant?.minHours || log?.workHours || null;
       const minHours = grant?.minHours || log?.minRequiredHours || 4;
@@ -1252,6 +1378,8 @@ const getPublicAttendanceSummary = async (req, res) => {
         name: student.name || 'Unknown',
         email: student.email,
         rollNumber: student.rollNumber,
+        clusterId: clusterMeta?.clusterId || activeClusterIdForDay || null,
+        clusterName: clusterMeta?.clusterName || log?.clusterNameSnapshot || '',
         date: targetDateStr,
         totalSeconds: currentDuration,
         onsiteSeconds: currentOnsite,
@@ -1318,6 +1446,8 @@ const updateAttendanceRecord = async (req, res) => {
     let record;
     if (id.startsWith('absent_')) {
       const studentId = id.replace('absent_', '');
+      const Enrollment = require('../models/Enrollment');
+      const enr = await Enrollment.findOne({ studentId, status: 'approved' }).select('clusterId clusterNameSnapshot').lean();
       const now = new Date();
       record = await Attendance.findOneAndUpdate(
         { studentId, dateStr: targetDate },
@@ -1328,6 +1458,8 @@ const updateAttendanceRecord = async (req, res) => {
             wfhDurationSeconds: hasSplitHours ? wfhSec : 0,
             onsiteAllocated: hasSplitHours ? onsiteSec > 0 : totalSec > 0,
             wfhAllocated: hasSplitHours ? wfhSec > 0 : false,
+            clusterId: enr?.clusterId || null,
+            clusterNameSnapshot: enr?.clusterNameSnapshot || '',
             status,
             isLeave: status === 'Leave',
             isActive: !isManualFinalStatus,

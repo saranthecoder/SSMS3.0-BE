@@ -61,6 +61,15 @@ const checkInAccessSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Batch',
     required: true
+  },
+  clusterId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Cluster',
+    default: null
+  },
+  clusterNameSnapshot: {
+    type: String,
+    default: ''
   }
 }, {
   timestamps: true

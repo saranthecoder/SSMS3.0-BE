@@ -99,6 +99,15 @@ const attendanceSchema = new mongoose.Schema({
   manualOverrideBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'
+  },
+  clusterId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Cluster',
+    default: null
+  },
+  clusterNameSnapshot: {
+    type: String,
+    default: ''
   }
 }, {
   timestamps: true

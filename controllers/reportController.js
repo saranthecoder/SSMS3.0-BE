@@ -301,6 +301,8 @@ const generateReports = async (req, res) => {
               await StudentReport.create({
                 studentId: sr.student._id,
                 batchId,
+                clusterId: sr.clusterId || null,
+                clusterNameSnapshot: sr.clusterNameSnapshot || '',
                 reportType,
                 periodKey: period.periodKey,
                 startDate: sr.effectiveStart,
@@ -413,6 +415,8 @@ const generateReports = async (req, res) => {
       docsToInsert.push({
         studentId: sr.student._id,
         batchId,
+        clusterId: sr.clusterId || null,
+        clusterNameSnapshot: sr.clusterNameSnapshot || '',
         reportType,
         periodKey: period.periodKey,
         startDate: sr.effectiveStart,

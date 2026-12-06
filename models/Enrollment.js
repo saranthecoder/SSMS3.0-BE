@@ -15,6 +15,19 @@ const enrollmentSchema = new mongoose.Schema({
     type: String,
     enum: ['pending', 'approved', 'rejected'],
     default: 'pending'
+  },
+  clusterId: {
+    type: mongoose.Schema.ObjectId,
+    ref: 'Cluster',
+    default: null
+  },
+  clusterNameSnapshot: {
+    type: String,
+    default: ''
+  },
+  clusterAssignedAt: {
+    type: Date,
+    default: null
   }
 }, {
   timestamps: true
@@ -23,6 +36,7 @@ const enrollmentSchema = new mongoose.Schema({
 // Prevent duplicate enrollments
 enrollmentSchema.index({ studentId: 1, batchId: 1 }, { unique: true });
 enrollmentSchema.index({ batchId: 1, status: 1 });
+enrollmentSchema.index({ batchId: 1, clusterId: 1, status: 1 });
 enrollmentSchema.index({ studentId: 1, status: 1 });
 
 module.exports = mongoose.model('Enrollment', enrollmentSchema);

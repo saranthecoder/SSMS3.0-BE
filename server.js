@@ -10,9 +10,15 @@ const connectDB = require('./config/db');
 dotenv.config();
 
 // Connect to database
-connectDB().then(() => {
+connectDB().then(async () => {
   const seedTraffic = require('./utils/seedTraffic');
   seedTraffic();
+  try {
+    const DailyWorkload = require('./models/DailyWorkload');
+    await DailyWorkload.ensureClusterIndexes();
+  } catch (err) {
+    console.warn('DailyWorkload index init warning:', err.message);
+  }
 });
 
 const http = require('http');
@@ -149,7 +155,63 @@ const mentorRoutes = require('./routes/mentorRoutes');
 const monitorAccessRoutes = require('./routes/monitorAccessRoutes');
 const syllabusRoutes = require('./routes/syllabusRoutes');
 const reportRoutes = require('./routes/reportRoutes');
+const clusterRoutes = require('./routes/clusterRoutes');
 const path = require('path');
+const fs = require('fs');
+const cloudinary = require('cloudinary').v2;
+
+if (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET) {
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET
+  });
+}
+
+const fetchCloudinaryFileBuffer = async (dbFile, filename) => {
+  if (!dbFile?.cloudinaryUrl) return null;
+
+  try {
+    const cldRes = await fetch(dbFile.cloudinaryUrl);
+    if (cldRes.ok) {
+      return Buffer.from(await cldRes.arrayBuffer());
+    }
+  } catch (err) {
+    // Fallback to signed download URL below
+  }
+
+  // Cloudinary blocks unsigned PDF/ZIP delivery with 401 ACL failure; fetch via signed private_download_url
+  if (
+    dbFile.cloudinaryPublicId &&
+    process.env.CLOUDINARY_CLOUD_NAME &&
+    process.env.CLOUDINARY_API_KEY &&
+    process.env.CLOUDINARY_API_SECRET
+  ) {
+    const ext = path.extname(filename || dbFile.cloudinaryUrl || '').replace('.', '').toLowerCase();
+    const format = ext || (dbFile.contentType === 'application/pdf' ? 'pdf' : '');
+    const preferredOrder = dbFile.cloudinaryUrl.includes('/raw/upload/')
+      ? ['raw', 'image']
+      : ['image', 'raw'];
+
+    for (const resourceType of preferredOrder) {
+      try {
+        const signedDownloadUrl = cloudinary.utils.private_download_url(
+          dbFile.cloudinaryPublicId,
+          format,
+          { resource_type: resourceType, type: 'upload' }
+        );
+        const signedRes = await fetch(signedDownloadUrl);
+        if (signedRes.ok) {
+          return Buffer.from(await signedRes.arrayBuffer());
+        }
+      } catch (err) {
+        // try next resourceType
+      }
+    }
+  }
+
+  return null;
+};
 
 app.use('/api/auth', authRoutes);
 app.use('/api/batches', batchRoutes);
@@ -174,31 +236,34 @@ app.use('/api/mentors', mentorRoutes);
 app.use('/api/monitor-access', monitorAccessRoutes);
 app.use('/api/syllabus', syllabusRoutes);
 app.use('/api/reports', reportRoutes);
+app.use('/api/clusters', clusterRoutes);
 
 // Custom Domain Proxy Route: Serves Cloudinary / MongoDB / Disk files under your domain name
 const Upload = require('./models/Upload');
 const serveUploadedFile = async (req, res) => {
   try {
     const { filename } = req.params;
-    
+    const isPdf = filename.toLowerCase().endsWith('.pdf');
+
     const dbFile = await Upload.findOne({ filename });
     if (dbFile) {
-      res.setHeader('Content-Type', dbFile.contentType || 'image/jpeg');
+      res.setHeader('Content-Type', dbFile.contentType || (isPdf ? 'application/pdf' : 'image/jpeg'));
       res.setHeader('Cache-Control', 'public, max-age=86400');
-
-      // 1. If stored on Cloudinary, proxy the file stream seamlessly under your custom domain
-      if (dbFile.cloudinaryUrl) {
-        const cldRes = await fetch(dbFile.cloudinaryUrl);
-        if (cldRes.ok) {
-          const arrayBuffer = await cldRes.arrayBuffer();
-          const buffer = Buffer.from(arrayBuffer);
-          return res.send(buffer);
-        }
+      if (isPdf || dbFile.contentType === 'application/pdf') {
+        res.setHeader('Content-Disposition', `inline; filename="${filename.replace(/"/g, '')}"`);
       }
 
-      // 2. If stored in MongoDB
-      if (dbFile.data) {
+      // 1. If stored in MongoDB directly, serve immediately
+      if (dbFile.data && dbFile.data.length > 0) {
         return res.send(dbFile.data);
+      }
+
+      // 2. If stored on Cloudinary, proxy via direct or signed download URL fallback
+      if (dbFile.cloudinaryUrl) {
+        const buffer = await fetchCloudinaryFileBuffer(dbFile, filename);
+        if (buffer) {
+          return res.send(buffer);
+        }
       }
     }
 
@@ -210,9 +275,11 @@ const serveUploadedFile = async (req, res) => {
     }
 
     // 4. Not found
-    return res.status(404).send('Cannot GET ' + req.originalUrl);
+    res.removeHeader('Content-Type');
+    return res.status(404).send('File not found: ' + filename);
   } catch (error) {
     console.error('Error serving file:', error);
+    res.removeHeader('Content-Type');
     res.status(500).send('Server Error');
   }
 };
@@ -388,7 +455,7 @@ cron.schedule('* * * * *', async () => {
 
     for (const dw of pendingWorkloads) {
       if (normalizeHHmm(dw.autoWfhTime, '19:00') <= currentISTTime) {
-        await triggerAutoWfhGrant(dw.batchId, dateStr);
+        await triggerAutoWfhGrant(dw.batchId, dateStr, dw.clusterId || null);
       }
     }
 
@@ -400,7 +467,7 @@ cron.schedule('* * * * *', async () => {
 
     for (const dw of pendingOnsiteCheckouts) {
       if (normalizeHHmm(dw.autoOnsiteCheckoutTime, '17:00') <= currentISTTime) {
-        await triggerAutoOnsiteCheckoutAndRevoke(dw.batchId, dateStr);
+        await triggerAutoOnsiteCheckoutAndRevoke(dw.batchId, dateStr, dw.clusterId || null);
       }
     }
   } catch (err) {

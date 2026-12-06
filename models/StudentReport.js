@@ -31,6 +31,15 @@ const studentReportSchema = new mongoose.Schema({
     ref: 'Batch',
     required: true
   },
+  clusterId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Cluster',
+    default: null
+  },
+  clusterNameSnapshot: {
+    type: String,
+    default: ''
+  },
   reportType: {
     type: String,
     enum: ['weekly', 'monthly', 'cumulative'],

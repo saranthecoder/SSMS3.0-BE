@@ -297,21 +297,39 @@ const updateUserProfile = async (req, res) => {
 // @access  Private/Admin
 const getAllStudents = async (req, res) => {
   try {
-    const { batchId, page: pageQuery, limit: limitQuery, paginated } = req.query;
+    const { batchId, clusterId, page: pageQuery, limit: limitQuery, paginated } = req.query;
     
     let query = { role: 'student' };
     const Enrollment = require('../models/Enrollment');
     const Batch = require('../models/Batch');
+    require('../models/Cluster');
     
+    let scopedEnrollments = [];
     if (batchId && batchId !== 'all') {
-      const enrollments = await Enrollment.find({ batchId, status: { $regex: /^approved$/i } }).select('studentId').lean();
-      const studentIds = enrollments.map(e => e.studentId);
+      const enrollFilter = { batchId, status: { $regex: /^approved$/i } };
+      if (clusterId && clusterId !== 'all') {
+        enrollFilter.clusterId = (clusterId === 'unassigned' || clusterId === 'batch') ? null : clusterId;
+      }
+      scopedEnrollments = await Enrollment.find(enrollFilter)
+        .populate('clusterId', 'name color isDeleted')
+        .select('studentId batchId clusterId clusterNameSnapshot clusterAssignedAt')
+        .lean();
+      const studentIds = scopedEnrollments.map(e => e.studentId);
       query._id = { $in: studentIds };
     } else if (req.user && req.user.role === 'mentor') {
-      const mentorBatches = await Batch.find({ mentorId: req.user._id }).select('_id').lean();
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      }).select('_id').lean();
       const batchIds = mentorBatches.map(b => b._id);
-      const enrollments = await Enrollment.find({ batchId: { $in: batchIds }, status: { $regex: /^approved$/i } }).select('studentId').lean();
-      const studentIds = enrollments.map(e => e.studentId);
+      const enrollFilter = { batchId: { $in: batchIds }, status: { $regex: /^approved$/i } };
+      if (clusterId && clusterId !== 'all') {
+        enrollFilter.clusterId = (clusterId === 'unassigned' || clusterId === 'batch') ? null : clusterId;
+      }
+      scopedEnrollments = await Enrollment.find(enrollFilter)
+        .populate('clusterId', 'name color isDeleted')
+        .select('studentId batchId clusterId clusterNameSnapshot clusterAssignedAt')
+        .lean();
+      const studentIds = scopedEnrollments.map(e => e.studentId);
       query._id = { $in: studentIds };
     }
     
@@ -319,12 +337,43 @@ const getAllStudents = async (req, res) => {
     const limit = parseInt(limitQuery, 10);
     const projection = '-password -rewardHistory -secretAchievements -achievementProgress -dailyCoinsCap -dailyXPCap';
 
+    const buildClusterMetaMap = async (studentDocs) => {
+      if (scopedEnrollments.length === 0 && studentDocs.length > 0) {
+        scopedEnrollments = await Enrollment.find({
+          studentId: { $in: studentDocs.map(s => s._id) },
+          status: { $regex: /^approved$/i }
+        })
+          .populate('clusterId', 'name color isDeleted')
+          .select('studentId batchId clusterId clusterNameSnapshot clusterAssignedAt')
+          .lean();
+      }
+      const metaMap = new Map();
+      for (const e of scopedEnrollments) {
+        if (!e.studentId) continue;
+        const sid = e.studentId.toString();
+        const cDoc = e.clusterId && typeof e.clusterId === 'object' && !e.clusterId.isDeleted ? e.clusterId : null;
+        if (!metaMap.has(sid) || cDoc) {
+          metaMap.set(sid, {
+            clusterId: cDoc ? cDoc._id.toString() : (e.clusterId ? e.clusterId.toString() : null),
+            clusterName: cDoc ? cDoc.name : (e.clusterNameSnapshot || ''),
+            clusterColor: cDoc ? cDoc.color : 'indigo',
+            clusterAssignedAt: e.clusterAssignedAt || null
+          });
+        }
+      }
+      return studentDocs.map(st => {
+        const cm = metaMap.get(st._id.toString());
+        return cm ? { ...st, ...cm } : { ...st, clusterId: null, clusterName: '', clusterColor: 'indigo' };
+      });
+    };
+
     if (page > 0 && limit > 0) {
       const skip = (page - 1) * limit;
-      const [students, total] = await Promise.all([
+      const [rawStudents, total] = await Promise.all([
         User.find(query).select(projection).skip(skip).limit(limit).lean(),
         User.countDocuments(query)
       ]);
+      const students = await buildClusterMetaMap(rawStudents);
       res.setHeader('X-Total-Count', total);
       if (paginated === 'true') {
         return res.json({ students, total, page, totalPages: Math.ceil(total / limit) });
@@ -332,7 +381,8 @@ const getAllStudents = async (req, res) => {
       return res.json(students);
     }
     
-    const students = await User.find(query).select(projection).lean();
+    const rawStudents = await User.find(query).select(projection).lean();
+    const students = await buildClusterMetaMap(rawStudents);
     res.setHeader('X-Total-Count', students.length);
     res.json(students);
   } catch (error) {

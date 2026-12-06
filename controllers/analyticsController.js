@@ -8,6 +8,13 @@ const Message = require('../models/Message');
 const Leave = require('../models/Leave');
 const Attendance = require('../models/Attendance');
 const StudentAccessLog = require('../models/StudentAccessLog');
+const ClusterMembership = require('../models/ClusterMembership');
+const {
+  filterTasksForStudentClusters,
+  resolveClusterIdForDate,
+  buildClusterKey,
+  normalizeIdStr
+} = require('../utils/clusterHelper');
 
 const getISTDateStr = (date = new Date()) => {
   const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
@@ -39,6 +46,7 @@ const getLeaderboardData = async (batchId) => {
       // Find all approved students in the batch
   const enrollments = await Enrollment.find({ batchId, status: 'approved' })
     .populate('studentId', 'name profileImage leetcodeStreak equippedAvatar badges currentTitle profileBorder currentTheme currentNamecolor equippedPet equippedEffect coins level')
+    .populate('clusterId', 'name color isDeleted')
     .lean();
   
   // Fetch tasks belonging to this batch
@@ -103,9 +111,13 @@ const getLeaderboardData = async (batchId) => {
     const streakScore = (student.leetcodeStreak || 0) * 10;
     const overallScore = totalTaskScore + totalMockDriveScore + streakScore;
 
+    const cDoc = e.clusterId && typeof e.clusterId === 'object' && !e.clusterId.isDeleted ? e.clusterId : null;
     return {
       studentId: student._id.toString(),
       name: student.name,
+      clusterId: cDoc ? cDoc._id.toString() : (e.clusterId ? e.clusterId.toString() : null),
+      clusterName: cDoc ? cDoc.name : (e.clusterNameSnapshot || ''),
+      clusterColor: cDoc ? (cDoc.color || 'indigo') : 'indigo',
       profileImage: student.profileImage,
       equippedAvatar: student.equippedAvatar,
       badges: student.badges || [],
@@ -205,17 +217,21 @@ const getStudentAnalytics = async (req, res) => {
     }
 
     if (isMini) {
-      // Get all approved batch IDs from memory cache (filter out orphaned null batches)
-      const rawBatchIds = await getApprovedBatchIds(studentId);
+      const miniEnrollments = await Enrollment.find({ studentId, status: 'approved' })
+        .populate('clusterId', 'name color isDeleted')
+        .select('batchId clusterId clusterNameSnapshot clusterAssignedAt')
+        .lean();
+      const rawBatchIds = miniEnrollments.map(e => e.batchId).filter(Boolean);
       const existingBatches = await Batch.find({ _id: { $in: rawBatchIds } }).select('_id').lean();
       const batchIds = existingBatches.map(b => b._id);
 
       const [
-        unlockedTasksList,
+        rawUnlockedTasksList,
         submissions,
         recentMessagesCount,
-        newTasks,
-        leaveUpdates
+        rawNewTasks,
+        leaveUpdates,
+        memberships
       ] = await Promise.all([
         Task.find({
           batchId: { $in: batchIds },
@@ -224,7 +240,7 @@ const getStudentAnalytics = async (req, res) => {
             { scheduledAt: null },
             { scheduledAt: { $lte: new Date() } }
           ]
-        }).select('_id').lean(),
+        }).select('_id batchId clusterId dueDate scheduledAt createdAt').lean(),
         Submission.find({ studentId }).select('_id taskId status createdAt updatedAt').lean(),
         Message.countDocuments({
           createdAt: { $gte: new Date(Date.now() - 7 * 24 * 3600 * 1000) },
@@ -242,9 +258,24 @@ const getStudentAnalytics = async (req, res) => {
             { scheduledAt: null },
             { scheduledAt: { $lte: new Date() } }
           ]
-        }).sort({ createdAt: -1 }).limit(5).select('title createdAt').lean(),
-        Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date startDate endDate leaveType startTime endTime reason status updatedAt').lean()
+        }).sort({ createdAt: -1 }).limit(15).select('_id title batchId clusterId dueDate scheduledAt createdAt').lean(),
+        Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date startDate endDate leaveType startTime endTime reason status updatedAt').lean(),
+        ClusterMembership.find({ studentId }).select('batchId clusterId joinedAt leftAt shiftReason').lean()
       ]);
+
+      const submittedTaskIds = submissions.map(s => s.taskId);
+      const unlockedTasksList = filterTasksForStudentClusters({
+        tasks: rawUnlockedTasksList,
+        enrollments: miniEnrollments,
+        memberships,
+        submittedTaskIds
+      });
+      const newTasks = filterTasksForStudentClusters({
+        tasks: rawNewTasks,
+        enrollments: miniEnrollments,
+        memberships,
+        submittedTaskIds
+      }).slice(0, 5);
 
       const unlockedTaskIdsSet = new Set(unlockedTasksList.map(t => t._id.toString()));
       const completedTaskIdsSet = new Set(
@@ -382,7 +413,10 @@ const getStudentAnalytics = async (req, res) => {
     }
 
     // Get all enrollments for student and filter out orphaned batch references
-    const rawEnrollments = await Enrollment.find({ studentId, status: 'approved' }).populate('batchId').lean();
+    const rawEnrollments = await Enrollment.find({ studentId, status: 'approved' })
+      .populate('batchId')
+      .populate('clusterId', 'name color isDeleted')
+      .lean();
     const enrollments = rawEnrollments.filter(e => e.batchId && e.batchId._id);
     const primaryEnrollment = enrollments.find(e => e.batchId.status === 'Active') || enrollments[0] || null;
     const primaryBatch = primaryEnrollment ? primaryEnrollment.batchId : null;
@@ -390,14 +424,15 @@ const getStudentAnalytics = async (req, res) => {
 
     // Run first batch of queries in parallel
     const [
-      unlockedTasksList,
+      rawUnlockedTasksList,
       submissions,
       recentMessagesList,
       allStudentEnrollments,
       pendingLeavesCount,
       latestLeave,
-      newTasks,
-      leaveUpdates
+      rawNewTasks,
+      leaveUpdates,
+      memberships
     ] = await Promise.all([
       Task.find({
         batchId: { $in: batchIds },
@@ -406,7 +441,7 @@ const getStudentAnalytics = async (req, res) => {
           { scheduledAt: null },
           { scheduledAt: { $lte: new Date() } }
         ]
-      }).select('_id title createdAt').sort({ createdAt: -1 }).lean(),
+      }).select('_id title batchId clusterId dueDate scheduledAt createdAt').sort({ createdAt: -1 }).lean(),
       Submission.find({ studentId }).select('_id taskId status createdAt updatedAt').populate('taskId', 'title maxMarks').lean(),
       Message.find({
         createdAt: { $gte: new Date(Date.now() - 7 * 24 * 3600 * 1000) },
@@ -427,9 +462,24 @@ const getStudentAnalytics = async (req, res) => {
           { scheduledAt: null },
           { scheduledAt: { $lte: new Date() } }
         ]
-      }).sort({ createdAt: -1 }).limit(5).select('title createdAt').lean(),
-      Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date startDate endDate leaveType startTime endTime reason status updatedAt').lean()
+      }).sort({ createdAt: -1 }).limit(15).select('_id title batchId clusterId dueDate scheduledAt createdAt').lean(),
+      Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date startDate endDate leaveType startTime endTime reason status updatedAt').lean(),
+      ClusterMembership.find({ studentId }).select('batchId clusterId joinedAt joinedDateStr leftAt leftDateStr shiftReason').lean()
     ]);
+
+    const submittedTaskIds = submissions.map(s => s.taskId?._id || s.taskId);
+    const unlockedTasksList = filterTasksForStudentClusters({
+      tasks: rawUnlockedTasksList,
+      enrollments,
+      memberships,
+      submittedTaskIds
+    });
+    const newTasks = filterTasksForStudentClusters({
+      tasks: rawNewTasks,
+      enrollments,
+      memberships,
+      submittedTaskIds
+    }).slice(0, 5);
 
     const unlockedTaskIdsSet = new Set(unlockedTasksList.map(t => t._id.toString()));
     const totalTasks = unlockedTasksList.length;
@@ -444,11 +494,17 @@ const getStudentAnalytics = async (req, res) => {
     const recentChats = recentMessagesList.length;
 
     const myBatchesCount = enrollments.length;
-    const activeBatchesList = enrollments.map(e => ({
-      _id: e.batchId._id,
-      batchName: e.batchId.batchName,
-      status: e.batchId.status
-    }));
+    const activeBatchesList = enrollments.map(e => {
+      const cDoc = e.clusterId && typeof e.clusterId === 'object' && !e.clusterId.isDeleted ? e.clusterId : null;
+      return {
+        _id: e.batchId._id,
+        batchName: e.batchId.batchName,
+        status: e.batchId.status,
+        clusterId: cDoc ? cDoc._id : (normalizeIdStr(e.clusterId) || null),
+        clusterName: cDoc ? cDoc.name : (e.clusterNameSnapshot || ''),
+        clusterColor: cDoc ? cDoc.color : 'indigo'
+      };
+    });
     const allStudentBatchIds = allStudentEnrollments.map(e => e.batchId).filter(Boolean);
     const availableBatchesCount = await Batch.countDocuments({
       status: { $in: ['Active', 'Upcoming'] },
@@ -645,10 +701,43 @@ const getStudentAnalytics = async (req, res) => {
         wfhMaxHours: row.wfhMaxHours || 10
       });
     }
+
+    // Group DailyWorkload docs by clusterKey:dateStr so shifted students use historical cluster on each date
+    const wlByKeyDate = new Map();
+    const wlDatesSet = new Set();
     for (const wl of dailyWorkloads) {
-      if (!wl.dateStr || dateMetaMap.get(wl.dateStr)?._fromWorkload) continue;
-      const existing = dateMetaMap.get(wl.dateStr) || {};
-      dateMetaMap.set(wl.dateStr, {
+      if (!wl.dateStr) continue;
+      wlDatesSet.add(wl.dateStr);
+      const cKey = wl.clusterKey || buildClusterKey(wl.clusterId);
+      const mapKey = `${cKey}:${wl.dateStr}`;
+      if (!wlByKeyDate.has(mapKey)) wlByKeyDate.set(mapKey, wl);
+    }
+
+    const primaryClusterDoc = primaryEnrollment?.clusterId && typeof primaryEnrollment.clusterId === 'object' && !primaryEnrollment.clusterId.isDeleted
+      ? primaryEnrollment.clusterId
+      : null;
+    const primaryFallbackClusterId = primaryClusterDoc ? primaryClusterDoc._id : (normalizeIdStr(primaryEnrollment?.clusterId) || null);
+    const primaryBatchMemberships = primaryBatch
+      ? memberships.filter(m => normalizeIdStr(m.batchId) === normalizeIdStr(primaryBatch._id))
+      : [];
+
+    const studentAttDatesSet = new Set(attendanceLogs.map(l => l.dateStr).filter(Boolean));
+    for (const dStr of wlDatesSet) {
+      const dateClusterId = resolveClusterIdForDate({
+        memberships: primaryBatchMemberships,
+        fallbackClusterId: primaryFallbackClusterId,
+        dateStr: dStr
+      });
+      const wl = wlByKeyDate.get(`${buildClusterKey(dateClusterId)}:${dStr}`)
+        || wlByKeyDate.get(`batch:${dStr}`);
+      if (!wl) {
+        if (!studentAttDatesSet.has(dStr)) {
+          dateMetaMap.delete(dStr);
+        }
+        continue;
+      }
+      const existing = dateMetaMap.get(dStr) || {};
+      dateMetaMap.set(dStr, {
         _fromWorkload: true,
         onsiteAllocated: Boolean(wl.onsiteAllocated || existing.onsiteAllocated),
         wfhAllocated: Boolean(wl.wfhAllocated || existing.wfhAllocated),
@@ -683,6 +772,12 @@ const getStudentAnalytics = async (req, res) => {
       todayStr: todayDateStr
     });
 
+    const activeCluster = primaryClusterDoc
+      ? { _id: primaryClusterDoc._id, name: primaryClusterDoc.name, color: primaryClusterDoc.color || 'indigo' }
+      : (primaryEnrollment?.clusterNameSnapshot
+          ? { _id: primaryFallbackClusterId, name: primaryEnrollment.clusterNameSnapshot, color: 'indigo' }
+          : null);
+
     const payload = {
       totalTasks,
       completedTasks,
@@ -698,6 +793,7 @@ const getStudentAnalytics = async (req, res) => {
       myBatchesCount,
       availableBatchesCount,
       activeBatchesList,
+      activeCluster,
       pendingLeavesCount,
       latestLeave,
       rank,
@@ -719,6 +815,10 @@ const getStudentAnalytics = async (req, res) => {
 // In-memory cache for admin dashboard stats
 const adminStatsCache = {};
 const ADMIN_STATS_CACHE_TTL_MS = 30000; // 30 seconds Cache TTL
+
+const invalidateAdminDashboardCache = () => {
+  Object.keys(adminStatsCache).forEach(k => delete adminStatsCache[k]);
+};
 
 const getAdminDashboardStats = async (req, res) => {
   try {
@@ -826,6 +926,12 @@ const getAdminDashboardStats = async (req, res) => {
       attendanceFilter.studentId = { $in: studentIds };
     }
 
+    const ClusterRequest = require('../models/ClusterRequest');
+    const clusterReqScope = {
+      status: 'pending',
+      ...(targetBatchIds ? { batchId: { $in: targetBatchIds } } : {})
+    };
+
     const [
       totalStudents,
       totalBatches,
@@ -838,7 +944,9 @@ const getAdminDashboardStats = async (req, res) => {
       pendingLeaves,
       pendingEnrollmentsCount,
       pendingEnrollments,
-      todayAttendance
+      todayAttendance,
+      pendingClusterRequestsCount,
+      pendingClusterRequests
     ] = await Promise.all([
       User.countDocuments(studentFilter),
       Batch.countDocuments(batchFilter),
@@ -855,7 +963,15 @@ const getAdminDashboardStats = async (req, res) => {
       .populate('studentId', 'name rollNumber profileImage')
       .sort({ lastCheckInTime: -1 })
       .limit(3)
-      .lean()
+      .lean(),
+      ClusterRequest.countDocuments(clusterReqScope),
+      ClusterRequest.find(clusterReqScope)
+        .sort({ createdAt: -1 })
+        .limit(3)
+        .populate('studentId', 'name')
+        .populate('batchId', 'batchName')
+        .select('studentId batchId requestType fromClusterNameSnapshot targetClusterNameSnapshot createdAt')
+        .lean()
     ]);
 
     const pendingReviews = Math.max(0, totalSubmissions - totalGrades);
@@ -967,6 +1083,21 @@ const getAdminDashboardStats = async (req, res) => {
       });
     });
 
+    (pendingClusterRequests || []).forEach(cr => {
+      notifications.push({
+        id: 'cr_' + cr._id,
+        type: 'cluster_request',
+        title: cr.requestType === 'shift' ? 'Cluster Shift Request' : 'Cluster Join Request',
+        message: cr.requestType === 'shift'
+          ? `${cr.studentId?.name || 'A student'} requested shift (${cr.fromClusterNameSnapshot || 'Current'} → ${cr.targetClusterNameSnapshot})`
+          : `${cr.studentId?.name || 'A student'} requested to join ${cr.targetClusterNameSnapshot}`,
+        time: cr.createdAt,
+        clusterRequestId: cr._id,
+        batchId: cr.batchId?._id || cr.batchId,
+        studentName: cr.studentId?.name
+      });
+    });
+
     notifications = Array.from(new Map(notifications.map(n => [n.id, n])).values());
     notifications.sort((a, b) => new Date(b.time) - new Date(a.time));
     notifications = notifications.slice(0, 10);
@@ -1030,6 +1161,7 @@ const getAdminDashboardStats = async (req, res) => {
       notifications,
       pendingLeavesCount: pendingLeaves.length,
       joinRequestsCount: pendingEnrollmentsCount,
+      pendingClusterRequestsCount: pendingClusterRequestsCount || 0,
       todayAttendance,
       recentChats
     };
@@ -1245,5 +1377,6 @@ module.exports = {
   getLeaderboardData,
   isStudentRankOne,
   invalidateStudentAnalyticsCache,
-  invalidateLeaderboardCache
+  invalidateLeaderboardCache,
+  invalidateAdminDashboardCache
 };

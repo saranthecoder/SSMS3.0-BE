@@ -795,6 +795,14 @@ const computeBatchPerformanceReports = async ({
   const Leetcode = require('../models/Leetcode');
   const LeetcodeSubmission = require('../models/LeetcodeSubmission');
   const GamificationEvent = require('../models/GamificationEvent');
+  const ClusterMembership = require('../models/ClusterMembership');
+  require('../models/Cluster');
+  const {
+    buildClusterKey,
+    resolveClusterIdForDate,
+    filterTasksForStudentClusters,
+    normalizeIdStr
+  } = require('../utils/clusterHelper');
 
   const batch = await Batch.findById(batchId).populate('mentorId', 'name email').lean();
   if (!batch) {
@@ -808,6 +816,7 @@ const computeBatchPerformanceReports = async ({
 
   const enrollments = await Enrollment.find(enrollmentQuery)
     .populate('studentId', 'name email rollNumber coins points profileImage')
+    .populate('clusterId', 'name color isDeleted')
     .lean();
 
   const validEnrollments = enrollments.filter(e => e.studentId);
@@ -828,17 +837,18 @@ const computeBatchPerformanceReports = async ({
     tasks,
     leetcodes,
     leetcodeSubs,
-    gamificationEvents
+    gamificationEvents,
+    memberships
   ] = await Promise.all([
-    DailyWorkload.find({ batchId, dateStr: { $lte: endDate } }).select('dateStr onsiteAllocated wfhAllocated').lean(),
+    DailyWorkload.find({ batchId, dateStr: { $lte: endDate } }).select('dateStr clusterId clusterKey onsiteAllocated wfhAllocated').lean(),
     Attendance.find({ studentId: { $in: studentIds }, dateStr: { $gte: startDate, $lte: endDate } })
-      .select('studentId dateStr status checkInTime onsiteDurationSeconds wfhDurationSeconds sessionDurationSeconds accessType')
+      .select('studentId dateStr status checkInTime onsiteDurationSeconds wfhDurationSeconds sessionDurationSeconds accessType clusterId clusterNameSnapshot')
       .lean(),
     Leave.find({ studentId: { $in: studentIds }, status: 'approved', startDate: { $lte: endDate } })
       .select('studentId leaveType startDate endDate')
       .lean(),
     Task.find({ batchId, createdAt: { $lte: endDt } })
-      .select('_id title category scheduledAt createdAt dueDate maxMarks')
+      .select('_id title batchId clusterId clusterNameSnapshot category scheduledAt createdAt dueDate maxMarks')
       .lean(),
     Leetcode.find({ batchId, createdAt: { $lte: endDt } })
       .select('_id title problemLink scheduledAt createdAt deadline')
@@ -849,7 +859,10 @@ const computeBatchPerformanceReports = async ({
     GamificationEvent.find({
       userId: { $in: studentIds },
       createdAt: { $gte: startDt, $lte: endDt }
-    }).select('userId coinsChange xpChange').lean()
+    }).select('userId coinsChange xpChange').lean(),
+    ClusterMembership.find({ batchId, studentId: { $in: studentIds } })
+      .select('batchId studentId clusterId clusterNameSnapshot joinedAt joinedDateStr leftAt leftDateStr shiftReason')
+      .lean()
   ]);
 
   const taskIds = tasks.map(t => t._id);
@@ -871,9 +884,20 @@ const computeBatchPerformanceReports = async ({
     : [];
 
   // Index everything into O(1) Maps
-  const scheduledDatesSet = new Set();
+  const wlByKeyDate = new Map();
+  const allWorkloadDates = new Set();
   workloads.forEach(w => {
-    if (w.onsiteAllocated || w.wfhAllocated) scheduledDatesSet.add(w.dateStr);
+    if (!w.dateStr) return;
+    allWorkloadDates.add(w.dateStr);
+    const cKey = w.clusterKey || buildClusterKey(w.clusterId);
+    wlByKeyDate.set(`${cKey}:${w.dateStr}`, w);
+  });
+
+  const membershipsByStudent = new Map();
+  memberships.forEach(m => {
+    const sid = String(m.studentId);
+    if (!membershipsByStudent.has(sid)) membershipsByStudent.set(sid, []);
+    membershipsByStudent.get(sid).push(m);
   });
 
   const attByStudent = new Map();
@@ -942,10 +966,34 @@ const computeBatchPerformanceReports = async ({
     const studentLeaves = leavesByStudent.get(sid) || [];
     const studentSubMap = subsByStudent.get(sid) || new Map();
     const studentLcSubs = lcSubsByStudent.get(sid) || [];
+    const studentMemberships = membershipsByStudent.get(sid) || [];
+    const curClusterDoc = enr.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
+    const curClusterId = curClusterDoc ? curClusterDoc._id : (normalizeIdStr(enr.clusterId) || null);
+    const curClusterName = curClusterDoc ? curClusterDoc.name : (enr.clusterNameSnapshot || '');
+
+    const studentScheduledDatesSet = new Set();
+    allWorkloadDates.forEach(dStr => {
+      const cId = resolveClusterIdForDate({
+        memberships: studentMemberships,
+        fallbackClusterId: curClusterId,
+        dateStr: dStr
+      });
+      const wl = wlByKeyDate.get(`${buildClusterKey(cId)}:${dStr}`) || wlByKeyDate.get(`batch:${dStr}`);
+      if (wl && (wl.onsiteAllocated || wl.wfhAllocated)) {
+        studentScheduledDatesSet.add(dStr);
+      }
+    });
+
+    const studentScopedTasks = filterTasksForStudentClusters({
+      tasks,
+      enrollments: [enr],
+      memberships: studentMemberships,
+      submittedTaskIds: Array.from(studentSubMap.keys())
+    });
 
     const attendance = calculateAttendanceMetrics({
       attendanceRecords: studentAtt,
-      scheduledDatesSet,
+      scheduledDatesSet: studentScheduledDatesSet,
       approvedLeaves: studentLeaves,
       effectiveStart,
       effectiveEnd: endDate
@@ -958,7 +1006,7 @@ const computeBatchPerformanceReports = async ({
     });
 
     const { tasks: taskMetrics, grades: gradeMetrics } = calculateTaskAndGradeMetrics({
-      tasks,
+      tasks: studentScopedTasks,
       submissionByTaskId: studentSubMap,
       gradeBySubmissionId: gradeBySubId,
       effectiveStart,
@@ -1032,6 +1080,8 @@ const computeBatchPerformanceReports = async ({
         email: st.email,
         rollNumber: st.rollNumber
       },
+      clusterId: curClusterId || null,
+      clusterNameSnapshot: curClusterName || '',
       joiningDate: joiningDateStr,
       effectiveStart,
       effectiveEnd: endDate,
@@ -1042,7 +1092,9 @@ const computeBatchPerformanceReports = async ({
           name: st.name,
           email: st.email,
           rollNumber: st.rollNumber,
-          joiningDate: joiningDateStr
+          joiningDate: joiningDateStr,
+          clusterId: curClusterId || null,
+          clusterName: curClusterName || ''
         },
         batch: {
           _id: batch._id,

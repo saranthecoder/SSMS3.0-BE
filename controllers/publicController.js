@@ -10,6 +10,7 @@ const LeetcodeSubmission = require('../models/LeetcodeSubmission');
 const MockDrive = require('../models/MockDrive');
 const MockDriveScore = require('../models/MockDriveScore');
 const Enrollment = require('../models/Enrollment');
+const Cluster = require('../models/Cluster');
 const Leave = require('../models/Leave');
 const MonitorAccess = require('../models/MonitorAccess');
 const StudentAccessLog = require('../models/StudentAccessLog');
@@ -17,110 +18,180 @@ const SyllabusTrack = require('../models/SyllabusTrack');
 const StudentReport = require('../models/StudentReport');
 const { fetchLatestReportSummaries } = require('../services/reportAnalyticsService');
 
+// Short-lived per-student verify cache + in-flight deduplication
+const verifyStudentCacheMap = new Map();
+const inFlightVerifyMap = new Map();
+const VERIFY_STUDENT_CACHE_TTL_MS = 20000;
+
 // @desc    Verify student by roll number and get all performance data
 // @route   GET /api/public/verify/:rollNumber
 // @access  Public
 const verifyStudent = async (req, res) => {
   try {
     const rollNumber = req.params.rollNumber.trim().toUpperCase();
-    
-    // 1. Find User (Student only)
-    const user = await User.findOne({ rollNumber, role: 'student' }).select('-password');
-    if (!user) {
+    const now = Date.now();
+
+    const cached = verifyStudentCacheMap.get(rollNumber);
+    if (cached && (now - cached.cachedAt) < VERIFY_STUDENT_CACHE_TTL_MS) {
+      return res.status(200).json(cached.payload);
+    }
+
+    if (inFlightVerifyMap.has(rollNumber)) {
+      const result = await inFlightVerifyMap.get(rollNumber);
+      if (!result) {
+        return res.status(404).json({ message: 'Student not found or roll number is invalid.' });
+      }
+      return res.status(200).json(result);
+    }
+
+    const buildPromise = (async () => {
+      // 1. Find User (Student only) with lean projected profile fields
+      const user = await User.findOne({ rollNumber, role: 'student' })
+        .select('name email phone profileImage github linkedin portfolio leetcode hackerrank leetcodeStreak totalLeetcodeSubmissions')
+        .lean();
+
+      if (!user) return null;
+
+      // 2. Fetch Submissions, Mock Drives, Attendance, and Active Enrollment/Cluster in parallel with minimal field projections
+      const [submissions, mockScores, attendanceLogs, activeEnrollment] = await Promise.all([
+        Submission.find({ studentId: user._id, status: 'graded' })
+          .select('taskId submittedAt')
+          .sort({ submittedAt: -1 })
+          .lean(),
+        MockDriveScore.find({ studentId: user._id })
+          .select('mockDriveId totalMarks percentage grade attended roundScores mcq coding techHr hr createdAt')
+          .populate('mockDriveId', 'title testType maxMarks roundHeaders date')
+          .sort('-createdAt')
+          .lean(),
+        Attendance.find({ studentId: user._id })
+          .select('dateStr sessionDurationSeconds')
+          .lean(),
+        Enrollment.findOne({ studentId: user._id, status: 'approved' })
+          .populate('clusterId', 'name color isDeleted')
+          .select('clusterId clusterNameSnapshot batchId')
+          .lean()
+      ]);
+
+      // 3. Fetch Grades and Task metadata in parallel (avoiding large Submission HTML/URL blobs)
+      let gradedTasks = [];
+      if (submissions.length > 0) {
+        const submissionIds = submissions.map(sub => sub._id);
+        const uniqueTaskIds = Array.from(
+          new Set(submissions.map(sub => sub.taskId?.toString()).filter(Boolean))
+        );
+
+        const [grades, tasks] = await Promise.all([
+          Grade.find({ submissionId: { $in: submissionIds } })
+            .select('submissionId marksObtained feedback')
+            .lean(),
+          Task.find({ _id: { $in: uniqueTaskIds } })
+            .select('title maxMarks')
+            .lean()
+        ]);
+
+        const gradeMap = new Map();
+        for (const g of grades) {
+          if (g.submissionId) gradeMap.set(g.submissionId.toString(), g);
+        }
+
+        const taskMap = new Map();
+        for (const t of tasks) {
+          taskMap.set(t._id.toString(), t);
+        }
+
+        for (const sub of submissions) {
+          const grade = gradeMap.get(sub._id.toString());
+          const task = sub.taskId ? taskMap.get(sub.taskId.toString()) : null;
+          if (grade && task) {
+            gradedTasks.push({
+              taskTitle: task.title,
+              maxMarks: task.maxMarks,
+              marksObtained: grade.marksObtained,
+              feedback: grade.feedback,
+              submittedAt: sub.submittedAt
+            });
+          }
+        }
+      }
+
+      // 4. Aggregate Attendance
+      const dailyMap = {};
+      for (const log of attendanceLogs) {
+        const logDate = log.dateStr;
+        if (!dailyMap[logDate]) {
+          dailyMap[logDate] = { totalSeconds: 0 };
+        }
+        dailyMap[logDate].totalSeconds += (log.sessionDurationSeconds || 0);
+      }
+
+      let daysPresent = 0;
+      let daysAbsent = 0;
+      let totalSecondsLogged = 0;
+
+      for (const day of Object.values(dailyMap)) {
+        totalSecondsLogged += day.totalSeconds;
+        const hours = day.totalSeconds / 3600;
+        if (hours >= 8 && hours <= 10) {
+          daysPresent += 1;
+        } else {
+          daysAbsent += 1;
+        }
+      }
+
+      const activeClusterDoc = activeEnrollment?.clusterId && typeof activeEnrollment.clusterId === 'object' && !activeEnrollment.clusterId.isDeleted
+        ? activeEnrollment.clusterId
+        : null;
+
+      const payload = {
+        profile: {
+          name: user.name,
+          email: user.email,
+          phone: user.phone,
+          profileImage: user.profileImage,
+          github: user.github,
+          linkedin: user.linkedin,
+          portfolio: user.portfolio,
+          leetcode: user.leetcode,
+          hackerrank: user.hackerrank,
+          leetcodeStreak: user.leetcodeStreak || 0,
+          totalLeetcodeSubmissions: user.totalLeetcodeSubmissions || 0,
+          clusterId: activeClusterDoc ? activeClusterDoc._id.toString() : (activeEnrollment?.clusterId ? activeEnrollment.clusterId.toString() : null),
+          clusterName: activeClusterDoc ? activeClusterDoc.name : (activeEnrollment?.clusterNameSnapshot || ''),
+          clusterColor: activeClusterDoc ? (activeClusterDoc.color || 'indigo') : 'indigo'
+        },
+        tasks: gradedTasks,
+        quizzes: [],
+        mockDrives: mockScores,
+        attendance: {
+          daysPresent,
+          daysAbsent,
+          totalSecondsLogged,
+          totalHoursLogged: (totalSecondsLogged / 3600).toFixed(2)
+        }
+      };
+
+      // Keep cache bounded
+      if (verifyStudentCacheMap.size >= 250) {
+        const oldestKey = verifyStudentCacheMap.keys().next().value;
+        verifyStudentCacheMap.delete(oldestKey);
+      }
+      verifyStudentCacheMap.set(rollNumber, { payload, cachedAt: Date.now() });
+      return payload;
+    })();
+
+    inFlightVerifyMap.set(rollNumber, buildPromise);
+    let payload;
+    try {
+      payload = await buildPromise;
+    } finally {
+      inFlightVerifyMap.delete(rollNumber);
+    }
+
+    if (!payload) {
       return res.status(404).json({ message: 'Student not found or roll number is invalid.' });
     }
 
-    // 2. Fetch Submissions & Grades
-    const submissions = await Submission.find({ studentId: user._id, status: 'graded' })
-      .populate('taskId', 'title maxMarks')
-      .lean();
-
-    const submissionIds = submissions.map(sub => sub._id);
-    const grades = await Grade.find({ submissionId: { $in: submissionIds } }).lean();
-
-    const gradeMap = {};
-    grades.forEach(grade => {
-      if (grade.submissionId) {
-        gradeMap[grade.submissionId.toString()] = grade;
-      }
-    });
-
-    const gradedTasks = [];
-    for (const sub of submissions) {
-      const grade = gradeMap[sub._id.toString()];
-      if (grade && sub.taskId) {
-        gradedTasks.push({
-          taskTitle: sub.taskId.title,
-          maxMarks: sub.taskId.maxMarks,
-          marksObtained: grade.marksObtained,
-          feedback: grade.feedback,
-          submittedAt: sub.submittedAt
-        });
-      }
-    }
-
-    const quizzes = [];
-
-    // 3b. Fetch Mock Drives
-    const mockScores = await MockDriveScore.find({ studentId: user._id })
-      .populate('mockDriveId', 'title testType maxMarks roundHeaders date')
-      .sort('-createdAt')
-      .lean();
-
-    // 4. Fetch Attendance and Aggregate
-    const attendanceLogs = await Attendance.find({ studentId: user._id }).lean();
-    
-    const dailyMap = {};
-    attendanceLogs.forEach(log => {
-      const logDate = log.dateStr;
-      if (!dailyMap[logDate]) {
-        dailyMap[logDate] = { totalSeconds: 0 };
-      }
-      dailyMap[logDate].totalSeconds += (log.sessionDurationSeconds || 0);
-    });
-
-    let daysPresent = 0;
-    let daysAbsent = 0;
-    let totalSecondsLogged = 0;
-
-    Object.values(dailyMap).forEach(day => {
-      totalSecondsLogged += day.totalSeconds;
-      const hours = day.totalSeconds / 3600;
-      if (hours >= 8 && hours <= 10) {
-        daysPresent += 1;
-      } else {
-        daysAbsent += 1;
-      }
-    });
-
-    const attendanceSummary = {
-      daysPresent,
-      daysAbsent,
-      totalSecondsLogged,
-      totalHoursLogged: (totalSecondsLogged / 3600).toFixed(2)
-    };
-
-    // Return payload
-    res.status(200).json({
-      profile: {
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        profileImage: user.profileImage,
-        github: user.github,
-        linkedin: user.linkedin,
-        portfolio: user.portfolio,
-        leetcode: user.leetcode,
-        hackerrank: user.hackerrank,
-        leetcodeStreak: user.leetcodeStreak || 0,
-        totalLeetcodeSubmissions: user.totalLeetcodeSubmissions || 0
-      },
-      tasks: gradedTasks.sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt)),
-      quizzes: [],
-      mockDrives: mockScores,
-      attendance: attendanceSummary
-    });
-
+    res.status(200).json(payload);
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: 'Server error fetching verification data.' });
@@ -135,6 +206,7 @@ const MONITOR_STALE_TTL_MS = 1800000; // 30 minutes stale-while-revalidate windo
 
 const invalidateMonitorCache = () => {
   monitorCacheMap.clear();
+  verifyStudentCacheMap.clear();
 };
 
 const getISTDateStr = (date = new Date()) => {
@@ -240,7 +312,8 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       allLeaves,
       allAccessLogs,
       allSyllabus,
-      allStudentReports
+      allStudentReports,
+      allClusters
     ] = await Promise.all([
       User.find({ role: 'student' })
         .select('name email rollNumber phone profileImage batchId batch github linkedin portfolio leetcode hackerrank leetcodeStreak maxLeetcodeStreak totalLeetcodeSubmissions isRestricted isBlocked isSuspended suspendedUntil blockReason coins level xp points league createdAt')
@@ -396,7 +469,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
         .lean(),
 
       Enrollment.find()
-        .select('studentId batchId status createdAt')
+        .select('studentId batchId clusterId clusterNameSnapshot status createdAt')
         .lean(),
 
       Leave.find()
@@ -420,7 +493,11 @@ const buildMonitorPayload = async (pin, cacheKey) => {
           ...(isRestrictedScope ? { batchId: { $in: allowedBatchIds.filter(id => mongoose.Types.ObjectId.isValid(id)).map(id => new mongoose.Types.ObjectId(id)) } } : {})
         },
         limit: 1000
-      })
+      }),
+
+      Cluster.find({ isDeleted: false })
+        .select('batchId name color')
+        .lean()
     ]);
 
     // Build fast O(1) lookup maps in memory to replace 10+ redundant Atlas populate queries
@@ -511,13 +588,34 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       }
     });
 
-    // Build student enrollment to batch map (source of truth for student batch assignment)
+    const clusterMetaById = new Map();
+    const effectiveClusters = (allClusters || []).filter(c => {
+      if (!isRestrictedScope) return true;
+      const bId = c.batchId ? c.batchId.toString() : null;
+      return bId && allowedBatchSet.has(bId);
+    });
+    effectiveClusters.forEach(c => {
+      clusterMetaById.set(c._id.toString(), {
+        name: c.name,
+        color: c.color || 'indigo'
+      });
+    });
+
+    // Build student enrollment to batch + cluster map (source of truth for student batch & cluster assignment)
     const studentBatchMap = {};
+    const studentClusterMap = {};
     allEnrollments.forEach(e => {
       if (e.status === 'approved' && e.studentId && e.batchId) {
         const sId = (e.studentId._id || e.studentId).toString();
         const bId = (e.batchId._id || e.batchId).toString();
+        const cIdStr = e.clusterId ? e.clusterId.toString() : null;
+        const cMeta = cIdStr ? clusterMetaById.get(cIdStr) : null;
         studentBatchMap[sId] = bId;
+        studentClusterMap[sId] = {
+          clusterId: cIdStr,
+          clusterName: cMeta?.name || e.clusterNameSnapshot || '',
+          clusterColor: cMeta?.color || 'indigo'
+        };
       }
     });
 
@@ -725,6 +823,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
     const studentData = effectiveStudents.map(student => {
       const sId = student._id.toString();
       const batchId = studentBatchMap[sId] || null;
+      const clusterMeta = studentClusterMap[sId] || { clusterId: null, clusterName: '', clusterColor: 'indigo' };
       const att = attendanceMap[sId] || { totalSeconds: 0, daysPresentCount: 0 };
       const isActive = activeStudentSet.has(sId);
       const subStats = studentSubStatsMap.get(sId) || {
@@ -744,6 +843,9 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       return {
         ...student,
         batchId,
+        clusterId: clusterMeta.clusterId,
+        clusterName: clusterMeta.clusterName,
+        clusterColor: clusterMeta.clusterColor,
         totalSeconds: att.totalSeconds,
         daysPresent: att.daysPresentCount,
         isActive,
@@ -948,6 +1050,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       submissions: enrichedSubmissions,
       tasks: effectiveTasks,
       batches: batchSummaries,
+      clusters: effectiveClusters,
       activityTimeline: activityTimeline.slice(0, 200),
       leetcodeProblems: effectiveLeetcodeProblems,
       leetcodeSubmissions: effectiveLeetcodeSubmissions,

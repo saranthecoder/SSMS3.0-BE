@@ -40,6 +40,15 @@ const taskSchema = new mongoose.Schema({
     ref: 'Batch',
     required: true
   },
+  clusterId: {
+    type: mongoose.Schema.ObjectId,
+    ref: 'Cluster',
+    default: null
+  },
+  clusterNameSnapshot: {
+    type: String,
+    default: ''
+  },
   createdBy: {
     type: mongoose.Schema.ObjectId,
     ref: 'User',
@@ -57,6 +66,7 @@ const taskSchema = new mongoose.Schema({
 });
 
 taskSchema.index({ batchId: 1, createdAt: -1 });
+taskSchema.index({ batchId: 1, clusterId: 1, createdAt: -1 });
 taskSchema.index({ batchId: 1, scheduledAt: 1 });
 taskSchema.index({ createdAt: -1 });
 

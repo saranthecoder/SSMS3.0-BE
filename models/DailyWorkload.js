@@ -6,6 +6,15 @@ const dailyWorkloadSchema = new mongoose.Schema({
     ref: 'Batch',
     required: true
   },
+  clusterId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Cluster',
+    default: null
+  },
+  clusterKey: {
+    type: String,
+    default: 'batch'
+  },
   dateStr: {
     type: String, // format YYYY-MM-DD
     required: true
@@ -78,7 +87,30 @@ const dailyWorkloadSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// One daily workload record per batch per day
-dailyWorkloadSchema.index({ batchId: 1, dateStr: 1 }, { unique: true });
+// One daily workload record per batch (+ optional cluster) per day
+dailyWorkloadSchema.index({ batchId: 1, clusterKey: 1, dateStr: 1 }, { unique: true });
+dailyWorkloadSchema.index({ batchId: 1, dateStr: 1 });
+
+let _indexSyncDone = false;
+dailyWorkloadSchema.statics.ensureClusterIndexes = async function () {
+  if (_indexSyncDone) return;
+  try {
+    await this.updateMany(
+      { $or: [{ clusterKey: { $exists: false } }, { clusterKey: null }, { clusterKey: '' }] },
+      { $set: { clusterKey: 'batch', clusterId: null } }
+    );
+    const indexes = await this.collection.indexes();
+    const legacy = indexes.find(
+      idx => idx.name === 'batchId_1_dateStr_1' || (idx.unique && idx.key?.batchId === 1 && idx.key?.dateStr === 1 && !idx.key?.clusterKey)
+    );
+    if (legacy) {
+      await this.collection.dropIndex(legacy.name);
+    }
+    await this.createIndexes();
+    _indexSyncDone = true;
+  } catch (err) {
+    console.warn('DailyWorkload index sync warning:', err.message);
+  }
+};
 
 module.exports = mongoose.model('DailyWorkload', dailyWorkloadSchema);
