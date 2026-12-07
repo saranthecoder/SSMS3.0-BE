@@ -466,8 +466,8 @@ const checkIn = async (req, res) => {
       }
       if (isWfh) {
         attendance.wfhAllocated = true;
-        attendance.wfhMinHours = minH;
-        attendance.wfhMaxHours = maxH;
+        attendance.wfhMinHours = access.wfhMinHours || dailyWl?.wfhMinHours || minH;
+        attendance.wfhMaxHours = access.wfhMaxHours || dailyWl?.wfhMaxHours || maxH;
         if (!attendance.onsiteMinHours || attendance.onsiteMinHours === 4) {
           attendance.onsiteMinHours = resolvedOnsiteMin;
         }
@@ -476,8 +476,8 @@ const checkIn = async (req, res) => {
         }
       } else {
         attendance.onsiteAllocated = true;
-        attendance.onsiteMinHours = minH;
-        attendance.onsiteMaxHours = maxH;
+        attendance.onsiteMinHours = access.onsiteMinHours || dailyWl?.onsiteMinHours || minH;
+        attendance.onsiteMaxHours = access.onsiteMaxHours || dailyWl?.onsiteMaxHours || maxH;
         if (!attendance.wfhMinHours || attendance.wfhMinHours === 4) {
           attendance.wfhMinHours = resolvedWfhMin;
         }
@@ -831,12 +831,11 @@ const getAttendanceSummary = async (req, res) => {
       }
 
       const curMeta = currentClusterByStudent.get(sId);
-      const logClusterId = normalizeIdStr(log.clusterId)
-        || resolveClusterIdForDate({
-          memberships: membershipsByStudent.get(sId) || [],
-          fallbackClusterId: curMeta?.clusterId || null,
-          dateStr: log.dateStr
-        });
+      const logClusterId = resolveClusterIdForDate({
+        memberships: membershipsByStudent.get(sId) || [],
+        fallbackClusterId: curMeta?.clusterId || log.clusterId || null,
+        dateStr: log.dateStr
+      }) || normalizeIdStr(log.clusterId);
       const wl = wlByKeyDate.get(`${buildClusterKey(logClusterId)}:${log.dateStr}`)
         || wlByKeyDate.get(`batch:${log.dateStr}`);
 
@@ -844,8 +843,12 @@ const getAttendanceSummary = async (req, res) => {
       const effOnsiteMax = wl?.onsiteMaxHours || log.onsiteMaxHours || 10;
       const effWfhMin = wl?.wfhMinHours || log.wfhMinHours || 3;
       const effWfhMax = wl?.wfhMaxHours || log.wfhMaxHours || 10;
-      const effOnsiteAlloc = Boolean(log.onsiteAllocated || wl?.onsiteAllocated || (log.onsiteDurationSeconds > 0));
-      const effWfhAlloc = Boolean(log.wfhAllocated || wl?.wfhAllocated || (log.wfhDurationSeconds > 0));
+      const effOnsiteAlloc = wl
+        ? Boolean(wl.onsiteAllocated || (log.onsiteDurationSeconds || 0) > 0)
+        : Boolean(log.onsiteAllocated || (log.onsiteDurationSeconds || 0) > 0);
+      const effWfhAlloc = wl
+        ? Boolean(wl.wfhAllocated || (log.wfhDurationSeconds || 0) > 0)
+        : Boolean(log.wfhAllocated || (log.wfhDurationSeconds || 0) > 0);
 
       let effStatus = log.status;
       if (wl && !log.manualOverride && !log.isActive && !log.isLeave && log.status !== 'Leave') {
@@ -864,7 +867,7 @@ const getAttendanceSummary = async (req, res) => {
         name: log.studentId?.name || 'Unknown',
         email: log.studentId?.email,
         rollNumber: log.studentId?.rollNumber,
-        clusterId: curMeta?.clusterId || logClusterId || null,
+        clusterId: logClusterId || curMeta?.clusterId || null,
         clusterName: curMeta?.clusterName || log.clusterNameSnapshot || '',
         recordedClusterName: log.clusterNameSnapshot || curMeta?.clusterName || '',
         date: log.dateStr,
@@ -1310,12 +1313,11 @@ const getPublicAttendanceSummary = async (req, res) => {
       const log = logsMap[sId];
       const grant = accessMap[sId];
       const clusterMeta = studentClusterMap.get(sId);
-      const activeClusterIdForDay = normalizeIdStr(log?.clusterId || grant?.clusterId)
-        || resolveClusterIdForDate({
-          memberships: membershipsByStudent.get(sId) || [],
-          fallbackClusterId: clusterMeta?.clusterId || null,
-          dateStr: targetDateStr
-        });
+      const activeClusterIdForDay = resolveClusterIdForDate({
+        memberships: membershipsByStudent.get(sId) || [],
+        fallbackClusterId: clusterMeta?.clusterId || log?.clusterId || grant?.clusterId || null,
+        dateStr: targetDateStr
+      }) || normalizeIdStr(log?.clusterId || grant?.clusterId);
       const dailyWorkload = wlByKey.get(buildClusterKey(activeClusterIdForDay)) || wlByKey.get('batch') || null;
       const accessType = grant?.accessType || log?.accessType || 'on-site';
       const workHours = grant?.workHours || grant?.minHours || log?.workHours || null;
@@ -1343,13 +1345,17 @@ const getPublicAttendanceSummary = async (req, res) => {
         }
       }
 
-      const onsiteMinHours = log?.onsiteMinHours || grant?.onsiteMinHours || dailyWorkload?.onsiteMinHours || 4;
-      const onsiteMaxHours = log?.onsiteMaxHours || grant?.onsiteMaxHours || dailyWorkload?.onsiteMaxHours || 10;
-      const wfhMinHours = log?.wfhMinHours || grant?.wfhMinHours || dailyWorkload?.wfhMinHours || 4;
-      const wfhMaxHours = log?.wfhMaxHours || grant?.wfhMaxHours || dailyWorkload?.wfhMaxHours || 10;
+      const onsiteMinHours = dailyWorkload?.onsiteMinHours || grant?.onsiteMinHours || log?.onsiteMinHours || 4;
+      const onsiteMaxHours = dailyWorkload?.onsiteMaxHours || grant?.onsiteMaxHours || log?.onsiteMaxHours || 10;
+      const wfhMinHours = dailyWorkload?.wfhMinHours || grant?.wfhMinHours || log?.wfhMinHours || 4;
+      const wfhMaxHours = dailyWorkload?.wfhMaxHours || grant?.wfhMaxHours || log?.wfhMaxHours || 10;
 
-      const onsiteAllocated = Boolean(log?.onsiteAllocated || grant?.onsiteAllocated || dailyWorkload?.onsiteAllocated || currentOnsite > 0 || accessType === 'on-site');
-      const wfhAllocated = Boolean(log?.wfhAllocated || grant?.wfhAllocated || dailyWorkload?.wfhAllocated || currentWfh > 0 || accessType === 'wfh');
+      const onsiteAllocated = dailyWorkload
+        ? Boolean(dailyWorkload.onsiteAllocated || currentOnsite > 0 || grant?.onsiteAllocated || accessType === 'on-site')
+        : Boolean(log?.onsiteAllocated || grant?.onsiteAllocated || currentOnsite > 0 || accessType === 'on-site');
+      const wfhAllocated = dailyWorkload
+        ? Boolean(dailyWorkload.wfhAllocated || currentWfh > 0 || grant?.wfhAllocated || accessType === 'wfh')
+        : Boolean(log?.wfhAllocated || grant?.wfhAllocated || currentWfh > 0 || accessType === 'wfh');
 
       const onsiteMet = !onsiteAllocated || currentOnsite >= (onsiteMinHours * 3600);
       const wfhMet = !wfhAllocated || currentWfh >= (wfhMinHours * 3600);

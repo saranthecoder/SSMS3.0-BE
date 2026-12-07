@@ -69,8 +69,12 @@ const evaluateBatchDayStatus = (record, dateMeta = {}, nowMs = Date.now()) => {
   const effOnsiteAlloc = onsiteAlloc || (!wfhAlloc && record.accessType !== 'wfh');
   const effWfhAlloc = wfhAlloc || (!onsiteAlloc && record.accessType === 'wfh');
 
-  const onsiteMin = Math.max(record.onsiteMinHours || 0, dateMeta.onsiteMinHours || 0) || 2;
-  const wfhMin = Math.max(record.wfhMinHours || 0, dateMeta.wfhMinHours || 0) || 3;
+  const onsiteMin = dateMeta._fromWorkload
+    ? (dateMeta.onsiteMinHours || record.onsiteMinHours || 2)
+    : (record.onsiteMinHours || dateMeta.onsiteMinHours || 2);
+  const wfhMin = dateMeta._fromWorkload
+    ? (dateMeta.wfhMinHours || record.wfhMinHours || 3)
+    : (record.wfhMinHours || dateMeta.wfhMinHours || 3);
   const onsiteMax = record.onsiteMaxHours || dateMeta.onsiteMaxHours || record.maxValidHours || 10;
   const wfhMax = record.wfhMaxHours || dateMeta.wfhMaxHours || record.maxValidHours || 10;
 

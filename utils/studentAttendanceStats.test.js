@@ -150,4 +150,24 @@ describe('studentAttendanceStats helper parity with AttendanceTracker', () => {
     };
     assert.equal(evaluateBatchDayStatus(rec, dateMeta), 'Present');
   });
+
+  it('prefers cluster record WFH target (1h) over non-workload fallback aggregate (3h)', () => {
+    const rec = {
+      status: 'Present',
+      isActive: false,
+      onsiteDurationSeconds: 20816,
+      wfhDurationSeconds: 7962,
+      onsiteMinHours: 5,
+      wfhMinHours: 1,
+      onsiteAllocated: true,
+      wfhAllocated: true
+    };
+    const fallbackAggMeta = {
+      onsiteAllocated: true,
+      wfhAllocated: true,
+      onsiteMinHours: 5,
+      wfhMinHours: 3
+    };
+    assert.equal(evaluateBatchDayStatus(rec, fallbackAggMeta), 'Present');
+  });
 });

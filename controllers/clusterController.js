@@ -211,6 +211,31 @@ const syncStudentClusterAssignments = async ({
       { $set: checkInUpdate }
     );
 
+    if (targetDw) {
+      await Promise.all([
+        CheckInAccess.updateMany(
+          { studentId: { $in: affectedStudentIds }, batchId, dateStr: todayStr, accessType: 'on-site' },
+          {
+            $set: {
+              workHours: targetDw.onsiteMinHours,
+              minHours: targetDw.onsiteMinHours,
+              maxHours: targetDw.onsiteMaxHours
+            }
+          }
+        ),
+        CheckInAccess.updateMany(
+          { studentId: { $in: affectedStudentIds }, batchId, dateStr: todayStr, accessType: 'wfh' },
+          {
+            $set: {
+              workHours: targetDw.wfhMinHours,
+              minHours: targetDw.wfhMinHours,
+              maxHours: targetDw.wfhMaxHours
+            }
+          }
+        )
+      ]);
+    }
+
     // Move activatedStudentIds from old cluster DailyWorkload(s) today to prevent cross-cluster auto-WFH
     if (oldClusterIds.size > 0) {
       await DailyWorkload.updateMany(
@@ -219,16 +244,16 @@ const syncStudentClusterAssignments = async ({
       );
     }
 
-    // Update today's in-progress Attendance thresholds while keeping already accumulated seconds intact
-    if (targetDw) {
-      const { evaluateAttendanceRecord } = require('./attendanceController');
-      const todayAtts = await Attendance.find({
-        studentId: { $in: affectedStudentIds },
-        dateStr: todayStr
-      });
-      for (const att of todayAtts) {
-        att.clusterId = targetClusterId;
-        att.clusterNameSnapshot = targetName;
+    // Always sync today's Attendance cluster metadata, and re-evaluate thresholds if targetDw exists
+    const { evaluateAttendanceRecord } = require('./attendanceController');
+    const todayAtts = await Attendance.find({
+      studentId: { $in: affectedStudentIds },
+      dateStr: todayStr
+    });
+    for (const att of todayAtts) {
+      att.clusterId = targetClusterId;
+      att.clusterNameSnapshot = targetName;
+      if (targetDw) {
         att.onsiteAllocated = Boolean(targetDw.onsiteAllocated || (att.onsiteDurationSeconds || 0) > 0);
         att.onsiteMinHours = targetDw.onsiteMinHours;
         att.onsiteMaxHours = targetDw.onsiteMaxHours;
@@ -238,8 +263,8 @@ const syncStudentClusterAssignments = async ({
         if (!att.isActive && !att.manualOverride) {
           evaluateAttendanceRecord(att, 0);
         }
-        await att.save();
       }
+      await att.save();
     }
   } catch (syncErr) {
     console.warn('Sync CheckInAccess/Attendance on cluster shift warning:', syncErr.message);
