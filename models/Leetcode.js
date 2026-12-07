@@ -28,6 +28,10 @@ const leetcodeSchema = new mongoose.Schema({
     type: Date,
     required: true
   },
+  rewardDeadline: {
+    type: Date,
+    default: null
+  },
   processed: {
     type: Boolean,
     default: false

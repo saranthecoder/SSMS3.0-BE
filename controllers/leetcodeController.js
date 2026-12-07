@@ -6,6 +6,7 @@ const Cluster = require('../models/Cluster');
 const Enrollment = require('../models/Enrollment');
 const ClusterMembership = require('../models/ClusterMembership');
 const { filterTasksForStudentClusters, normalizeIdStr } = require('../utils/clusterHelper');
+const { computeLeetcodeDeadlines, evaluateLeetcodeSubmissionWindow } = require('../utils/leetcodeDeadlines');
 
 const resolveClusterAssignment = async (batchId, rawClusterId) => {
   if (!rawClusterId || rawClusterId === 'all' || rawClusterId === 'batch') {
@@ -44,7 +45,7 @@ const normalizeUrl = (url) => {
 // @access  Private/Admin
 const allocateProblem = async (req, res) => {
   try {
-    const { title, problemLink, batchId, scheduledAt, clusterId: rawClusterId } = req.body;
+    const { title, problemLink, batchId, scheduledAt, rewardDeadline: rawRewardDeadline, clusterId: rawClusterId } = req.body;
     const { clusterId: resolvedClusterId, clusterNameSnapshot } = await resolveClusterAssignment(batchId, rawClusterId);
 
     // Check duplicates within the same target scope (entire batch or this specific cluster)
@@ -75,9 +76,15 @@ const allocateProblem = async (req, res) => {
       }
     }
 
-    // Set deadline to exactly 24 hours from scheduled release time (or from now)
-    const baseTime = scheduledAt ? new Date(scheduledAt) : new Date();
-    const deadline = new Date(baseTime.getTime() + 24 * 60 * 60 * 1000);
+    // Dual deadlines: optional Coins & XP cutoff <= 24h streak/submission close
+    const {
+      scheduledAt: resolvedScheduledAt,
+      deadline,
+      rewardDeadline
+    } = computeLeetcodeDeadlines({
+      scheduledAt,
+      rewardDeadline: rawRewardDeadline
+    });
 
     const problem = await Leetcode.create({
       title,
@@ -86,7 +93,8 @@ const allocateProblem = async (req, res) => {
       clusterId: resolvedClusterId,
       clusterNameSnapshot,
       deadline,
-      scheduledAt: scheduledAt || null
+      rewardDeadline,
+      scheduledAt: resolvedScheduledAt
     });
 
     await problem.populate('clusterId', 'name color isDeleted');
@@ -147,10 +155,14 @@ const getActiveProblems = async (req, res) => {
     });
 
     // Map to include status and lock/obfuscation metadata
+    const nowDate = new Date();
     const result = visibleActiveProblems.map(p => {
-      const isLocked = p.scheduledAt && new Date(p.scheduledAt) > new Date();
+      const isLocked = p.scheduledAt && new Date(p.scheduledAt) > nowDate;
+      const effectiveRewardDeadline = p.rewardDeadline || p.deadline;
       return {
         ...p,
+        rewardDeadline: effectiveRewardDeadline,
+        isRewardOpen: !isLocked && nowDate <= new Date(effectiveRewardDeadline),
         isSubmitted: submittedProblemIds.includes(p._id.toString()),
         isLocked,
         problemLink: isLocked ? '#' : p.problemLink
@@ -176,8 +188,10 @@ const submitSolution = async (req, res) => {
       return res.status(404).json({ message: 'Problem not found' });
     }
 
-    if (new Date() > new Date(problem.deadline)) {
-      return res.status(400).json({ message: 'Deadline has passed for this problem' });
+    const now = new Date();
+    const windowStatus = evaluateLeetcodeSubmissionWindow({ problem, now });
+    if (!windowStatus.canSubmit) {
+      return res.status(400).json({ message: windowStatus.reason });
     }
 
     // Check if already submitted
@@ -189,40 +203,46 @@ const submitSolution = async (req, res) => {
     if (existingSubmission) {
       existingSubmission.solutionLink = solutionLink;
       await existingSubmission.save();
-      return res.json(existingSubmission);
+      return res.json({
+        ...existingSubmission.toObject(),
+        rewardEarned: Boolean(existingSubmission.rewardEligible),
+        coinsEarned: existingSubmission.coinsAwarded || 0,
+        xpEarned: existingSubmission.xpAwarded || 0,
+        rewardDeadline: windowStatus.rewardDeadline,
+        isUpdate: true
+      });
     }
 
     // Create new submission
     const submission = await LeetcodeSubmission.create({
       problemId,
       studentId: req.user._id,
-      solutionLink
+      solutionLink,
+      rewardEligible: windowStatus.rewardEligible,
+      coinsAwarded: 0,
+      xpAwarded: 0
     });
 
     // Increment user streak with every problem solved
     const user = await User.findById(req.user._id);
-    const now = new Date();
-    
+
     user.leetcodeStreak = (user.leetcodeStreak || 0) + 1;
-    user.lastLeetcodeSubmissionDate = now;
 
     // Compute exact total submissions from DB to prevent out-of-sync errors
     const totalSubmissions = await LeetcodeSubmission.countDocuments({ studentId: req.user._id });
     user.totalLeetcodeSubmissions = totalSubmissions;
     user.totalProblemsSolved = totalSubmissions;
 
-    // Coding streak tracking
+    // Coding streak tracking (always updated within 24h submission window)
     const { isSameDay, isYesterday, awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges, checkAndAwardStreakMilestones } = require('../utils/gamification');
     const GamificationEvent = require('../models/GamificationEvent');
 
-    if (!isSameDay(user.lastSolvedDate || user.lastLeetcodeSubmissionDate, now)) {
-      // New day solve — update streaks
-      if (isYesterday(user.lastSolvedDate || user.lastLeetcodeSubmissionDate)) {
+    const prevSolvedDate = user.lastSolvedDate || user.lastLeetcodeSubmissionDate;
+    if (!isSameDay(prevSolvedDate, now)) {
+      if (prevSolvedDate && isYesterday(prevSolvedDate)) {
         user.codingStreak = (user.codingStreak || 0) + 1;
-      } else if (!user.lastSolvedDate && !user.lastLeetcodeSubmissionDate) {
-        user.codingStreak = 1;
       } else {
-        user.codingStreak = 1; // Streak broken
+        user.codingStreak = 1;
       }
       if (user.codingStreak > (user.maxCodingStreak || 0)) {
         user.maxCodingStreak = user.codingStreak;
@@ -231,25 +251,34 @@ const submitSolution = async (req, res) => {
     user.lastSolvedDate = now;
     user.lastLeetcodeSubmissionDate = now;
 
-    // Base reward: +40 coins, +100 XP (capped)
-    const coinsGiven = awardCoinsWithCap(user, 40, 'LeetCode solution');
-    const xpResult = awardXPWithCap(user, 100, 'LeetCode solution');
+    // Coins (+40) & XP (+100) only awarded before the Coins & XP deadline
+    let coinsGiven = 0;
+    let xpResult = { actual: 0 };
+    if (windowStatus.rewardEligible) {
+      coinsGiven = awardCoinsWithCap(user, 40, 'LeetCode solution');
+      xpResult = awardXPWithCap(user, 100, 'LeetCode solution');
+    }
 
-    // Check coding streak milestones
+    // Check coding streak milestones & badges
     checkAndAwardStreakMilestones(user);
-
     checkAndAwardBadges(user);
-    await user.save();
 
-    // Audit log
-    await GamificationEvent.create({
-      userId: user._id,
-      eventType: 'coding_reward',
-      coinsChange: coinsGiven,
-      xpChange: xpResult.actual,
-      reason: `Solved LeetCode problem`,
-      metadata: { problemId, codingStreak: user.codingStreak }
-    });
+    submission.coinsAwarded = coinsGiven;
+    submission.xpAwarded = xpResult.actual;
+
+    await Promise.all([user.save(), submission.save()]);
+
+    // Audit log when Coins or XP were earned
+    if (coinsGiven > 0 || xpResult.actual > 0) {
+      await GamificationEvent.create({
+        userId: user._id,
+        eventType: 'coding_reward',
+        coinsChange: coinsGiven,
+        xpChange: xpResult.actual,
+        reason: 'Solved LeetCode problem before reward deadline',
+        metadata: { problemId, codingStreak: user.codingStreak }
+      });
+    }
 
     try {
       const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
@@ -259,9 +288,17 @@ const submitSolution = async (req, res) => {
 
     res.status(201).json({
       submission,
+      rewardEarned: windowStatus.rewardEligible,
+      coinsEarned: coinsGiven,
+      xpEarned: xpResult.actual,
+      rewardDeadline: windowStatus.rewardDeadline,
       user: {
         leetcodeStreak: user.leetcodeStreak,
-        totalLeetcodeSubmissions: user.totalLeetcodeSubmissions
+        codingStreak: user.codingStreak,
+        totalLeetcodeSubmissions: user.totalLeetcodeSubmissions,
+        coins: user.coins,
+        xp: user.xp,
+        level: user.level
       }
     });
   } catch (error) {
@@ -348,7 +385,7 @@ const getStudentLeetcodeHistory = async (req, res) => {
 
     const submissionsMap = {};
     submissions.forEach(s => {
-      submissionsMap[s.problemId.toString()] = s.solutionLink;
+      submissionsMap[s.problemId.toString()] = s;
     });
 
     const problems = filterTasksForStudentClusters({
@@ -358,21 +395,29 @@ const getStudentLeetcodeHistory = async (req, res) => {
       submittedTaskIds: submissions.map(s => s.problemId)
     });
 
+    const now = new Date();
     const result = problems.map(p => {
-      const isLocked = p.scheduledAt && new Date(p.scheduledAt) > new Date();
+      const isLocked = p.scheduledAt && new Date(p.scheduledAt) > now;
+      const effectiveRewardDeadline = p.rewardDeadline || p.deadline;
+      const sub = submissionsMap[p._id.toString()] || null;
       const pBatchStr = normalizeIdStr(p.batchId);
       const pClusterStr = normalizeIdStr(p.clusterId);
       const curClusterStr = activeClusterByBatch.get(pBatchStr) || '';
       const savedFromPreviousCluster = Boolean(
         pClusterStr &&
         pClusterStr !== curClusterStr &&
-        submissionsMap[p._id.toString()]
+        sub
       );
 
       return {
         ...p,
-        isSubmitted: !!submissionsMap[p._id.toString()],
-        solutionLink: submissionsMap[p._id.toString()] || null,
+        rewardDeadline: effectiveRewardDeadline,
+        isRewardOpen: !isLocked && now <= new Date(effectiveRewardDeadline),
+        isSubmitted: Boolean(sub),
+        solutionLink: sub ? sub.solutionLink : null,
+        coinsAwarded: sub ? (sub.coinsAwarded || 0) : 0,
+        xpAwarded: sub ? (sub.xpAwarded || 0) : 0,
+        rewardEligible: sub ? Boolean(sub.rewardEligible) : false,
         savedFromPreviousCluster,
         isLocked,
         problemLink: isLocked ? '#' : p.problemLink
@@ -390,7 +435,7 @@ const getStudentLeetcodeHistory = async (req, res) => {
 // @access  Private/Admin
 const updateProblem = async (req, res) => {
   try {
-    const { title, problemLink, scheduledAt, clusterId: rawClusterId } = req.body;
+    const { title, problemLink, scheduledAt, rewardDeadline: rawRewardDeadline, clusterId: rawClusterId } = req.body;
     
     const problem = await Leetcode.findById(req.params.id);
     if (!problem) {
@@ -437,11 +482,24 @@ const updateProblem = async (req, res) => {
       problem.clusterNameSnapshot = nextClusterSnapshot;
     }
     
-    if (scheduledAt !== undefined) {
-      problem.scheduledAt = scheduledAt || null;
-      // Re-calculate deadline based on scheduled time
-      const baseTime = scheduledAt ? new Date(scheduledAt) : new Date();
-      problem.deadline = new Date(baseTime.getTime() + 24 * 60 * 60 * 1000);
+    if (scheduledAt !== undefined || rawRewardDeadline !== undefined) {
+      const baseNow = scheduledAt !== undefined
+        ? new Date()
+        : (problem.createdAt || new Date(new Date(problem.deadline).getTime() - 24 * 60 * 60 * 1000));
+      const {
+        scheduledAt: resolvedScheduledAt,
+        deadline,
+        rewardDeadline
+      } = computeLeetcodeDeadlines({
+        scheduledAt: scheduledAt !== undefined ? scheduledAt : problem.scheduledAt,
+        rewardDeadline: rawRewardDeadline !== undefined
+          ? rawRewardDeadline
+          : (scheduledAt !== undefined ? null : problem.rewardDeadline),
+        now: baseNow
+      });
+      problem.scheduledAt = resolvedScheduledAt;
+      problem.deadline = deadline;
+      problem.rewardDeadline = rewardDeadline;
     }
 
     await problem.save();

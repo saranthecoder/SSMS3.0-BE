@@ -226,6 +226,30 @@ const evaluateMonthlyShiftEligibility = ({
   };
 };
 
+/**
+ * Attaches accurate approved studentCount values to each cluster doc
+ * using the batch's approved Enrollment list.
+ */
+const attachClusterStudentCounts = (clusters = [], enrollments = []) => {
+  const countMap = new Map();
+  for (const enr of enrollments || []) {
+    if (!enr || !enr.studentId) continue;
+    if (enr.status && enr.status !== 'approved') continue;
+    const cDoc = enr.clusterId && typeof enr.clusterId === 'object' && enr.clusterId.isDeleted ? null : enr.clusterId;
+    const cIdStr = normalizeIdStr(cDoc);
+    if (cIdStr) {
+      countMap.set(cIdStr, (countMap.get(cIdStr) || 0) + 1);
+    }
+  }
+  return (clusters || []).map(c => {
+    const idStr = normalizeIdStr(c?._id || c);
+    return {
+      ...c,
+      studentCount: countMap.get(idStr) || 0
+    };
+  });
+};
+
 module.exports = {
   normalizeIdStr,
   buildClusterKey,
@@ -236,5 +260,6 @@ module.exports = {
   getISTMonthKey,
   getNextISTMonthStartStr,
   evaluateMonthlyShiftEligibility,
+  attachClusterStudentCounts,
   MONTHLY_SHIFT_LIMIT
 };

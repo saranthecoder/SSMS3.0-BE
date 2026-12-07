@@ -9,7 +9,8 @@ const {
   filterTasksForStudentClusters,
   getISTMonthKey,
   getNextISTMonthStartStr,
-  evaluateMonthlyShiftEligibility
+  evaluateMonthlyShiftEligibility,
+  attachClusterStudentCounts
 } = require('./clusterHelper');
 
 describe('clusterHelper utilities', () => {
@@ -213,6 +214,31 @@ describe('clusterHelper utilities', () => {
     assert.deepEqual(
       visible.map(p => p._id),
       ['lc_batch', 'lc_old_solved', 'lc_new_active']
+    );
+  });
+
+  it('attachClusterStudentCounts attaches approved enrollment counts per cluster including populated clusterId docs', () => {
+    const clusters = [
+      { _id: 'clA', name: 'Cluster A' },
+      { _id: 'clB', name: 'Cluster B' },
+      { _id: 'clEmpty', name: 'Cluster Empty' }
+    ];
+    const enrollments = [
+      { studentId: 's1', status: 'approved', clusterId: { _id: 'clA', name: 'Cluster A', isDeleted: false } },
+      { studentId: 's2', status: 'approved', clusterId: 'clA' },
+      { studentId: 's3', status: 'pending', clusterId: 'clA' },
+      { studentId: 's4', status: 'approved', clusterId: { _id: 'clB', name: 'Cluster B', isDeleted: false } },
+      { studentId: 's5', status: 'approved', clusterId: null }
+    ];
+
+    const enriched = attachClusterStudentCounts(clusters, enrollments);
+    assert.deepEqual(
+      enriched.map(c => ({ id: c._id, studentCount: c.studentCount })),
+      [
+        { id: 'clA', studentCount: 2 },
+        { id: 'clB', studentCount: 1 },
+        { id: 'clEmpty', studentCount: 0 }
+      ]
     );
   });
 });

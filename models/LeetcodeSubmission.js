@@ -14,6 +14,18 @@ const leetcodeSubmissionSchema = new mongoose.Schema({
   solutionLink: {
     type: String,
     required: true
+  },
+  coinsAwarded: {
+    type: Number,
+    default: 0
+  },
+  xpAwarded: {
+    type: Number,
+    default: 0
+  },
+  rewardEligible: {
+    type: Boolean,
+    default: true
   }
 }, {
   timestamps: true

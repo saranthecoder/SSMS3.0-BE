@@ -11,7 +11,7 @@ const {
   getISTTimeStr,
   resolveAutoScheduleTargetIds
 } = require('../utils/autoWfhScheduler');
-const { buildClusterKey, normalizeIdStr } = require('../utils/clusterHelper');
+const { buildClusterKey, normalizeIdStr, attachClusterStudentCounts } = require('../utils/clusterHelper');
 
 const resolveClusterSnapshotMap = async (batchId, studentIds = []) => {
   const Enrollment = require('../models/Enrollment');
@@ -766,12 +766,14 @@ const getTodayAccess = async (req, res) => {
       };
     });
 
+    const enrichedClusters = attachClusterStudentCounts(batchClusters, batchEnrollments);
+
     res.status(200).json({
       grants: enrichedGrants,
       leaves,
       dailyWorkload,
       dailyWorkloadsByCluster,
-      clusters: batchClusters,
+      clusters: enrichedClusters,
       attendances,
       eligibilityByStudent,
       eligibilitySummary

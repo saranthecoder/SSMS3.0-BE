@@ -458,7 +458,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       Batch.find().populate('mentorId', 'name email profileImage phone').lean(),
 
       Leetcode.find()
-        .select('title problemLink deadline difficulty batchId clusterId clusterNameSnapshot scheduledAt createdAt')
+        .select('title problemLink deadline rewardDeadline difficulty batchId clusterId clusterNameSnapshot scheduledAt createdAt')
         .lean(),
 
       // Aggregated submission counts per LeetCode problem instead of transferring 3000+ raw rows
@@ -698,6 +698,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       const cMeta = cIdStr ? clusterMetaById.get(cIdStr) : null;
       return {
         ...lp,
+        rewardDeadline: lp.rewardDeadline || lp.deadline,
         batchId: hydrateBatch(lp.batchId),
         clusterId: cIdStr,
         clusterName: cMeta?.name || lp.clusterNameSnapshot || '',

@@ -414,7 +414,11 @@ cron.schedule('0 * * * *', async () => {
     });
 
     for (const problem of expiredProblems) {
-      const enrollments = await Enrollment.find({ batchId: problem.batchId, status: 'approved' });
+      const enrollQuery = { batchId: problem.batchId, status: 'approved' };
+      if (problem.clusterId) {
+        enrollQuery.clusterId = problem.clusterId;
+      }
+      const enrollments = await Enrollment.find(enrollQuery);
       for (const enrollment of enrollments) {
         const studentId = enrollment.studentId;
         const submission = await LeetcodeSubmission.findOne({
