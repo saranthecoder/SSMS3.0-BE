@@ -1,3 +1,5 @@
+const { normalizeIdStr, filterTasksForStudentClusters } = require('./clusterHelper');
+
 const getISTDateStr = (date = new Date()) => {
   const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
   const year = istTime.getFullYear();
@@ -20,36 +22,70 @@ const getISTDayStartUTC = (date = new Date()) => {
 
 /**
  * Computes per-student check-in eligibility for:
- * 1) Completing all tasks from all previous classes (tasks released before today IST)
+ * 1) Completing all tasks from all previous classes (tasks released before today IST, scoped per student's cluster)
  * 2) Being Present yesterday (IST previous day Attendance status === 'Present')
+ *
+ * When `prevTasks` and `enrollments` are provided, each student's previous task denominator
+ * reflects only tasks visible to their cluster (whole-batch tasks + their cluster tasks + submitted history).
+ * Falls back to flat `prevTaskIds` when `prevTasks` / `enrollments` are omitted.
  */
 const evaluateBatchEligibility = ({
   studentIds = [],
   prevTaskIds = [],
+  prevTasks = null,
+  enrollments = null,
+  memberships = null,
   submissions = [],
   yesterdayAttendances = []
 }) => {
-  const normalizedPrevTaskIds = new Set(prevTaskIds.map(id => id.toString()));
+  const hasClusterAwareInputs = Array.isArray(prevTasks) && Array.isArray(enrollments);
+  const allPrevTasksList = hasClusterAwareInputs ? prevTasks : [];
+  const normalizedPrevTaskIds = new Set(
+    hasClusterAwareInputs
+      ? allPrevTasksList.map(t => normalizeIdStr(t._id)).filter(Boolean)
+      : prevTaskIds.map(id => normalizeIdStr(id)).filter(Boolean)
+  );
   const totalPrevTasks = normalizedPrevTaskIds.size;
 
   const completedTasksByStudent = new Map();
   submissions.forEach(sub => {
     if (!sub || !sub.studentId || !sub.taskId) return;
     if (sub.status && !['submitted', 'graded'].includes(sub.status)) return;
-    const tId = (sub.taskId._id || sub.taskId).toString();
-    if (!normalizedPrevTaskIds.has(tId)) return;
-    const sId = (sub.studentId._id || sub.studentId).toString();
+    const tId = normalizeIdStr(sub.taskId._id || sub.taskId);
+    if (!tId || !normalizedPrevTaskIds.has(tId)) return;
+    const sId = normalizeIdStr(sub.studentId._id || sub.studentId);
+    if (!sId) return;
     if (!completedTasksByStudent.has(sId)) {
       completedTasksByStudent.set(sId, new Set());
     }
     completedTasksByStudent.get(sId).add(tId);
   });
 
+  const enrollmentsByStudent = new Map();
+  if (hasClusterAwareInputs) {
+    for (const enr of enrollments) {
+      const sId = normalizeIdStr(enr?.studentId);
+      if (!sId) continue;
+      if (!enrollmentsByStudent.has(sId)) enrollmentsByStudent.set(sId, []);
+      enrollmentsByStudent.get(sId).push(enr);
+    }
+  }
+
+  const membershipsByStudent = new Map();
+  if (Array.isArray(memberships)) {
+    for (const mem of memberships) {
+      const sId = normalizeIdStr(mem?.studentId);
+      if (!sId) continue;
+      if (!membershipsByStudent.has(sId)) membershipsByStudent.set(sId, []);
+      membershipsByStudent.get(sId).push(mem);
+    }
+  }
+
   const yesterdayByStudent = new Map();
   yesterdayAttendances.forEach(att => {
     if (!att || !att.studentId) return;
-    const sId = (att.studentId._id || att.studentId).toString();
-    yesterdayByStudent.set(sId, att.status || 'No Record');
+    const sId = normalizeIdStr(att.studentId._id || att.studentId);
+    if (sId) yesterdayByStudent.set(sId, att.status || 'No Record');
   });
 
   const eligibilityByStudent = {};
@@ -58,9 +94,30 @@ const evaluateBatchEligibility = ({
   let bothSatisfiedCount = 0;
 
   studentIds.forEach(rawId => {
-    const sId = rawId.toString();
-    const completedPrevTasksCount = completedTasksByStudent.get(sId)?.size || 0;
-    const completedAllPrevTasks = totalPrevTasks === 0 ? true : completedPrevTasksCount >= totalPrevTasks;
+    const sId = normalizeIdStr(rawId);
+    if (!sId) return;
+    const submittedSet = completedTasksByStudent.get(sId) || new Set();
+
+    let studentTotalPrevTasks = totalPrevTasks;
+    let completedPrevTasksCount = submittedSet.size;
+
+    if (hasClusterAwareInputs) {
+      const sEnrollments = enrollmentsByStudent.get(sId) || [];
+      const sMemberships = membershipsByStudent.get(sId) || [];
+      const submittedTaskIds = Array.from(submittedSet);
+      const visiblePrevTasks = filterTasksForStudentClusters({
+        tasks: allPrevTasksList,
+        enrollments: sEnrollments,
+        memberships: sMemberships,
+        submittedTaskIds
+      });
+      studentTotalPrevTasks = visiblePrevTasks.length;
+      completedPrevTasksCount = visiblePrevTasks.filter(t => submittedSet.has(normalizeIdStr(t._id))).length;
+    }
+
+    const completedAllPrevTasks = studentTotalPrevTasks === 0
+      ? true
+      : completedPrevTasksCount >= studentTotalPrevTasks;
     const yesterdayStatus = yesterdayByStudent.get(sId) || 'No Record';
     const presentYesterday = yesterdayStatus === 'Present';
 
@@ -70,7 +127,7 @@ const evaluateBatchEligibility = ({
 
     eligibilityByStudent[sId] = {
       completedPrevTasksCount,
-      totalPrevTasks,
+      totalPrevTasks: studentTotalPrevTasks,
       completedAllPrevTasks,
       presentYesterday,
       yesterdayStatus

@@ -76,3 +76,70 @@ test('evaluateBatchEligibility & selectEligibleStudentIds support single and com
     []
   );
 });
+
+test('evaluateBatchEligibility scopes previous task totals and completion per student cluster', () => {
+  const batchId = 'batch1';
+  const cA = 'clusterA';
+  const cB = 'clusterB';
+
+  const stuA = 'studentA';
+  const stuB = 'studentB';
+  const stuUnassigned = 'studentUnassigned';
+
+  const prevTasks = [
+    { _id: 'tShared', batchId, clusterId: null, createdAt: '2026-12-01T00:00:00Z' },
+    { _id: 'tClusterA1', batchId, clusterId: cA, createdAt: '2026-12-02T00:00:00Z' },
+    { _id: 'tClusterA2', batchId, clusterId: cA, createdAt: '2026-12-03T00:00:00Z' },
+    { _id: 'tClusterB1', batchId, clusterId: cB, createdAt: '2026-12-02T00:00:00Z' }
+  ];
+
+  const enrollments = [
+    { studentId: stuA, batchId, clusterId: cA },
+    { studentId: stuB, batchId, clusterId: cB },
+    { studentId: stuUnassigned, batchId, clusterId: null }
+  ];
+
+  const submissions = [
+    // Cluster A student submitted all 3 of their tasks (1 shared + 2 Cluster A)
+    { studentId: stuA, taskId: 'tShared', status: 'submitted' },
+    { studentId: stuA, taskId: 'tClusterA1', status: 'graded' },
+    { studentId: stuA, taskId: 'tClusterA2', status: 'submitted' },
+    // Cluster B student submitted all 2 of their tasks (1 shared + 1 Cluster B)
+    { studentId: stuB, taskId: 'tShared', status: 'submitted' },
+    { studentId: stuB, taskId: 'tClusterB1', status: 'submitted' },
+    // Unassigned student only submitted shared task? Not yet -> 0/1
+  ];
+
+  const { eligibilityByStudent, summary } = evaluateBatchEligibility({
+    studentIds: [stuA, stuB, stuUnassigned],
+    prevTasks,
+    enrollments,
+    memberships: [],
+    submissions,
+    yesterdayAttendances: [
+      { studentId: stuA, status: 'Present' },
+      { studentId: stuB, status: 'Present' },
+      { studentId: stuUnassigned, status: 'Absent' }
+    ]
+  });
+
+  // Cluster A has 3 total tasks (not 4), Cluster B has 2 total tasks (not 4), Unassigned has 1
+  assert.strictEqual(eligibilityByStudent[stuA].totalPrevTasks, 3);
+  assert.strictEqual(eligibilityByStudent[stuA].completedPrevTasksCount, 3);
+  assert.strictEqual(eligibilityByStudent[stuA].completedAllPrevTasks, true);
+
+  assert.strictEqual(eligibilityByStudent[stuB].totalPrevTasks, 2);
+  assert.strictEqual(eligibilityByStudent[stuB].completedPrevTasksCount, 2);
+  assert.strictEqual(eligibilityByStudent[stuB].completedAllPrevTasks, true);
+
+  assert.strictEqual(eligibilityByStudent[stuUnassigned].totalPrevTasks, 1);
+  assert.strictEqual(eligibilityByStudent[stuUnassigned].completedPrevTasksCount, 0);
+  assert.strictEqual(eligibilityByStudent[stuUnassigned].completedAllPrevTasks, false);
+
+  assert.deepStrictEqual(summary, {
+    totalPrevTasks: 4,
+    completedAllPrevTasksCount: 2,
+    presentYesterdayCount: 2,
+    bothSatisfiedCount: 2
+  });
+});

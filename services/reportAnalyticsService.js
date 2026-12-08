@@ -630,6 +630,111 @@ const calculateLeetcodeMetrics = ({
 };
 
 /**
+ * Computes Mock Drive marks, attendance, round breakdowns, and percentage within [effectiveStart, effectiveEnd].
+ */
+const calculateMockDriveMetrics = ({
+  mockDrives = [],
+  scoreByDriveId = new Map(),
+  effectiveStart,
+  effectiveEnd
+}) => {
+  const periodDrives = (mockDrives || [])
+    .filter(md => {
+      const mdDateStr = md?.date ? toISTDateStr(md.date) : (md?.createdAt ? toISTDateStr(md.createdAt) : '');
+      return mdDateStr && mdDateStr >= effectiveStart && mdDateStr <= effectiveEnd;
+    })
+    .sort((a, b) => new Date(a.date || a.createdAt || 0) - new Date(b.date || b.createdAt || 0));
+
+  const details = [];
+  let attendedCount = 0;
+  let absentCount = 0;
+  let totalMarksObtained = 0;
+  let totalMaxMarks = 0;
+  let periodTotalMaxMarks = 0;
+  const attendedPercentages = [];
+
+  for (const md of periodDrives) {
+    const driveIdStr = String(md._id);
+    const mdDateStr = md.date ? toISTDateStr(md.date) : toISTDateStr(md.createdAt);
+    const maxMarks = Number(md.maxMarks) || 0;
+    periodTotalMaxMarks += maxMarks;
+
+    const score = scoreByDriveId.get(driveIdStr);
+    const hasEntry = Boolean(score);
+    const attended = hasEntry ? (score.attended !== false) : false;
+    const marksObtained = attended ? Number((Number(score.totalMarks || 0)).toFixed(1)) : 0;
+
+    let pct = null;
+    if (attended) {
+      attendedCount++;
+      totalMarksObtained += marksObtained;
+      totalMaxMarks += maxMarks;
+      if (score.percentage !== undefined && score.percentage !== null && Number(score.percentage) > 0) {
+        pct = Number(Number(score.percentage).toFixed(1));
+      } else if (maxMarks > 0) {
+        pct = Number(((marksObtained / maxMarks) * 100).toFixed(1));
+      } else {
+        pct = 0;
+      }
+      attendedPercentages.push(pct);
+    } else {
+      absentCount++;
+    }
+
+    let roundScores = [];
+    if (Array.isArray(score?.roundScores) && score.roundScores.length > 0) {
+      roundScores = score.roundScores.map(rs => ({
+        name: rs.name,
+        score: Number(rs.score || 0),
+        maxMarks: Number(rs.maxMarks || 0)
+      }));
+    } else if (attended) {
+      const legacyRounds = [
+        { name: 'Aptitude', score: score.aptitude },
+        { name: 'MCQ', score: score.mcq },
+        { name: 'Coding', score: score.coding },
+        { name: 'Tech HR', score: score.techHr },
+        { name: 'HR', score: score.hr }
+      ].filter(r => r.score !== null && r.score !== undefined && Number(r.score) > 0);
+      roundScores = legacyRounds.map(r => ({ name: r.name, score: Number(r.score), maxMarks: 0 }));
+    }
+
+    details.push({
+      mockDriveId: driveIdStr,
+      title: md.title || 'Mock Drive',
+      testType: md.testType || 'Mock Drive',
+      date: mdDateStr,
+      attended,
+      marksObtained,
+      maxMarks,
+      percentage: pct,
+      grade: hasEntry ? (score.grade || (attended ? 'Evaluated' : 'Absent')) : 'Absent',
+      roundScores
+    });
+  }
+
+  const roundedObtained = Number(totalMarksObtained.toFixed(1));
+  const roundedMax = Number(totalMaxMarks.toFixed(1));
+  const averagePercentage = attendedCount > 0
+    ? Number((attendedPercentages.reduce((a, b) => a + b, 0) / attendedCount).toFixed(1))
+    : null;
+
+  return {
+    totalDrives: periodDrives.length,
+    attendedCount,
+    absentCount,
+    totalMarksObtained: roundedObtained,
+    totalMaxMarks: roundedMax,
+    periodTotalMaxMarks: Number(periodTotalMaxMarks.toFixed(1)),
+    averagePercentage,
+    highestPercentage: attendedCount > 0 ? Math.max(...attendedPercentages) : null,
+    lowestPercentage: attendedCount > 0 ? Math.min(...attendedPercentages) : null,
+    evaluatedAvailable: attendedCount > 0,
+    details
+  };
+};
+
+/**
  * Transparent normalized consistency score: excludes modules with no data and re-normalizes remaining weights.
  */
 const calculateNormalizedScore = ({
@@ -716,7 +821,7 @@ const calculateNormalizedScore = ({
 /**
  * Derives neutral, data-driven strengths & improvement areas from real metrics.
  */
-const deriveInsights = ({ attendance, tasks, grades, workingHours, leetcode }) => {
+const deriveInsights = ({ attendance, tasks, grades, mockDrives, workingHours, leetcode }) => {
   const strengths = [];
   const improvementAreas = [];
 
@@ -750,6 +855,17 @@ const deriveInsights = ({ attendance, tasks, grades, workingHours, leetcode }) =
     } else if (grades.trendLabel === 'Declining') {
       improvementAreas.push('Recent assessment scores show a downward trend compared to earlier evaluations.');
     }
+  }
+
+  if (mockDrives?.evaluatedAvailable) {
+    if (mockDrives.averagePercentage >= 75) {
+      strengths.push(`Strong mock drive score averaging ${mockDrives.averagePercentage}% (${mockDrives.totalMarksObtained}/${mockDrives.totalMaxMarks} across ${mockDrives.attendedCount} drive(s)).`);
+    } else if (mockDrives.averagePercentage < 50) {
+      improvementAreas.push(`Mock drive average is ${mockDrives.averagePercentage}% (${mockDrives.totalMarksObtained}/${mockDrives.totalMaxMarks}); additional mock test practice is recommended.`);
+    }
+  }
+  if ((mockDrives?.absentCount || 0) > 0) {
+    improvementAreas.push(`Missed ${mockDrives.absentCount} of ${mockDrives.totalDrives} scheduled mock drive(s) in this period.`);
   }
 
   if (workingHours.total.workingDays > 0) {
@@ -796,6 +912,8 @@ const computeBatchPerformanceReports = async ({
   const LeetcodeSubmission = require('../models/LeetcodeSubmission');
   const GamificationEvent = require('../models/GamificationEvent');
   const ClusterMembership = require('../models/ClusterMembership');
+  const MockDrive = require('../models/MockDrive');
+  const MockDriveScore = require('../models/MockDriveScore');
   require('../models/Cluster');
   const {
     buildClusterKey,
@@ -838,7 +956,8 @@ const computeBatchPerformanceReports = async ({
     leetcodes,
     leetcodeSubs,
     gamificationEvents,
-    memberships
+    memberships,
+    mockDrives
   ] = await Promise.all([
     DailyWorkload.find({ batchId, dateStr: { $lte: endDate } }).select('dateStr clusterId clusterKey onsiteAllocated wfhAllocated').lean(),
     Attendance.find({ studentId: { $in: studentIds }, dateStr: { $gte: startDate, $lte: endDate } })
@@ -862,19 +981,33 @@ const computeBatchPerformanceReports = async ({
     }).select('userId coinsChange xpChange').lean(),
     ClusterMembership.find({ batchId, studentId: { $in: studentIds } })
       .select('batchId studentId clusterId clusterNameSnapshot joinedAt joinedDateStr leftAt leftDateStr shiftReason')
+      .lean(),
+    MockDrive.find({ batchId })
+      .select('_id title testType maxMarks roundHeaders date createdAt')
       .lean()
   ]);
 
   const taskIds = tasks.map(t => t._id);
-  const submissions = taskIds.length > 0
-    ? await Submission.find({
-        studentId: { $in: studentIds },
-        taskId: { $in: taskIds },
-        submittedAt: { $lte: endDt }
-      })
-        .select('_id studentId taskId status submittedAt isLate')
-        .lean()
-    : [];
+  const mockDriveIds = mockDrives.map(md => md._id);
+  const [submissions, mockDriveScores] = await Promise.all([
+    taskIds.length > 0
+      ? Submission.find({
+          studentId: { $in: studentIds },
+          taskId: { $in: taskIds },
+          submittedAt: { $lte: endDt }
+        })
+          .select('_id studentId taskId status submittedAt isLate')
+          .lean()
+      : Promise.resolve([]),
+    mockDriveIds.length > 0
+      ? MockDriveScore.find({
+          studentId: { $in: studentIds },
+          mockDriveId: { $in: mockDriveIds }
+        })
+          .select('mockDriveId studentId totalMarks percentage grade attended roundScores aptitude mcq coding techHr hr')
+          .lean()
+      : Promise.resolve([])
+  ]);
 
   const submissionIds = submissions.map(s => s._id);
   const grades = submissionIds.length > 0
@@ -931,6 +1064,13 @@ const computeBatchPerformanceReports = async ({
     lcSubsByStudent.get(sid).push(ls);
   });
 
+  const mockScoresByStudent = new Map();
+  mockDriveScores.forEach(ms => {
+    const sid = String(ms.studentId);
+    if (!mockScoresByStudent.has(sid)) mockScoresByStudent.set(sid, new Map());
+    mockScoresByStudent.get(sid).set(String(ms.mockDriveId), ms);
+  });
+
   const periodPointsByStudent = new Map();
   gamificationEvents.forEach(ev => {
     const sid = String(ev.userId);
@@ -966,6 +1106,7 @@ const computeBatchPerformanceReports = async ({
     const studentLeaves = leavesByStudent.get(sid) || [];
     const studentSubMap = subsByStudent.get(sid) || new Map();
     const studentLcSubs = lcSubsByStudent.get(sid) || [];
+    const studentMockMap = mockScoresByStudent.get(sid) || new Map();
     const studentMemberships = membershipsByStudent.get(sid) || [];
     const curClusterDoc = enr.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
     const curClusterId = curClusterDoc ? curClusterDoc._id : (normalizeIdStr(enr.clusterId) || null);
@@ -1027,6 +1168,13 @@ const computeBatchPerformanceReports = async ({
       effectiveEnd: endDate
     });
 
+    const mockDriveMetrics = calculateMockDriveMetrics({
+      mockDrives,
+      scoreByDriveId: studentMockMap,
+      effectiveStart,
+      effectiveEnd: endDate
+    });
+
     const consistency = calculateNormalizedScore({
       attendancePct: attendance.attendancePercentage,
       hasAttendanceData: attendance.eligibleTrainingDays > 0,
@@ -1046,6 +1194,7 @@ const computeBatchPerformanceReports = async ({
       attendance,
       tasks: taskMetrics,
       grades: gradeMetrics,
+      mockDrives: mockDriveMetrics,
       workingHours,
       leetcode
     });
@@ -1064,6 +1213,7 @@ const computeBatchPerformanceReports = async ({
       missingModules,
       notes: [
         ...(!gradeMetrics.evaluatedAvailable ? ['No graded assessments in this period'] : []),
+        ...(!mockDriveMetrics.evaluatedAvailable ? ['No attended mock drives in this period'] : []),
         'LeetCode difficulty/topic breakdown not available in current schema'
       ]
     };
@@ -1117,6 +1267,7 @@ const computeBatchPerformanceReports = async ({
         workingHours,
         tasks: taskMetrics,
         grades: gradeMetrics,
+        mockDrives: mockDriveMetrics,
         leetcode,
         leaderboard,
         consistency,
@@ -1130,6 +1281,7 @@ const computeBatchPerformanceReports = async ({
   const n = studentReports.length;
   const avg = (arr) => n > 0 ? Number((arr.reduce((a, b) => a + b, 0) / n).toFixed(1)) : 0;
   const gradedReports = studentReports.filter(r => r.snapshot.grades.evaluatedAvailable);
+  const mockDriveReports = studentReports.filter(r => r.snapshot.mockDrives.evaluatedAvailable);
 
   const batchSummary = {
     totalStudents: n,
@@ -1137,6 +1289,9 @@ const computeBatchPerformanceReports = async ({
     avgTaskCompletionPct: avg(studentReports.map(r => r.snapshot.tasks.completionPercentage)),
     avgGradePct: gradedReports.length > 0
       ? Number((gradedReports.reduce((s, r) => s + r.snapshot.grades.averagePercentage, 0) / gradedReports.length).toFixed(1))
+      : null,
+    avgMockDrivePct: mockDriveReports.length > 0
+      ? Number((mockDriveReports.reduce((s, r) => s + r.snapshot.mockDrives.averagePercentage, 0) / mockDriveReports.length).toFixed(1))
       : null,
     avgWorkingHours: avg(studentReports.map(r => r.snapshot.workingHours.total.totalHours)),
     avgOnsiteHours: avg(studentReports.map(r => r.snapshot.workingHours.onsite.totalHours)),
@@ -1156,6 +1311,7 @@ const REPORT_LIST_UNSET_FIELDS = [
   'dataSnapshot.tasks.categoryPerformance',
   'dataSnapshot.grades.trendSeries',
   'dataSnapshot.grades.distribution',
+  'dataSnapshot.mockDrives.details',
   'dataSnapshot.attendance.calendar',
   'dataSnapshot.attendance.weeklyTrend',
   'dataSnapshot.attendance.monthlyTrend',
@@ -1186,9 +1342,11 @@ const fetchLatestReportSummaries = async ({ match = {}, limit = 0 }) => {
           reportType: '$reportType',
           periodKey: '$periodKey'
         },
-        doc: { $first: '$$ROOT' }
+        doc: { $first: '$$ROOT' },
+        versionCount: { $sum: 1 }
       }
     },
+    { $addFields: { 'doc.versionCount': '$versionCount' } },
     { $replaceRoot: { newRoot: '$doc' } },
     { $unset: REPORT_LIST_UNSET_FIELDS },
     { $sort: { endDate: -1, version: -1, generatedAt: -1 } }
@@ -1199,6 +1357,85 @@ const fetchLatestReportSummaries = async ({ match = {}, limit = 0 }) => {
   return StudentReport.aggregate(pipeline).allowDiskUse(true);
 };
 
+/**
+ * Lists distinct saved report periods (preserving all archived cumulative dates/weeks/months and versions)
+ * sorted newest-first so batch views can display the active period cleanly without mixing prior periods.
+ */
+const fetchBatchReportPeriods = async ({ batchId, reportType }) => {
+  const StudentReport = require('../models/StudentReport');
+  const match = { batchId: new mongoose.Types.ObjectId(batchId) };
+  if (reportType && ['weekly', 'monthly', 'cumulative'].includes(reportType)) {
+    match.reportType = reportType;
+  }
+  return StudentReport.aggregate([
+    { $match: match },
+    { $sort: { endDate: -1, version: -1, generatedAt: -1 } },
+    {
+      $group: {
+        _id: {
+          studentId: '$studentId',
+          reportType: '$reportType',
+          periodKey: '$periodKey'
+        },
+        latestStatus: { $first: '$status' },
+        startDate: { $first: '$startDate' },
+        endDate: { $first: '$endDate' },
+        latestVersion: { $max: '$version' },
+        latestGeneratedAt: { $max: '$generatedAt' },
+        versionCount: { $sum: 1 }
+      }
+    },
+    {
+      $group: {
+        _id: {
+          reportType: '$_id.reportType',
+          periodKey: '$_id.periodKey'
+        },
+        startDate: { $first: '$startDate' },
+        endDate: { $first: '$endDate' },
+        studentCount: { $sum: 1 },
+        releasedCount: { $sum: { $cond: [{ $eq: ['$latestStatus', 'released'] }, 1, 0] } },
+        totalVersionsStored: { $sum: '$versionCount' },
+        maxVersion: { $max: '$latestVersion' },
+        latestGeneratedAt: { $max: '$latestGeneratedAt' }
+      }
+    },
+    {
+      $project: {
+        _id: 0,
+        reportType: '$_id.reportType',
+        periodKey: '$_id.periodKey',
+        startDate: 1,
+        endDate: 1,
+        studentCount: 1,
+        releasedCount: 1,
+        totalVersionsStored: 1,
+        maxVersion: 1,
+        latestGeneratedAt: 1
+      }
+    },
+    { $sort: { endDate: -1, latestGeneratedAt: -1, periodKey: -1 } }
+  ]);
+};
+
+/**
+ * Resolves which periodKey should be displayed in batch report views:
+ * - 'all' -> no periodKey filter (show all saved periods)
+ * - explicit periodKey -> filter to that periodKey
+ * - omitted / 'latest' -> auto-select the newest period so old released periods never mix into new ones
+ */
+const resolveBatchPeriodSelection = ({ requestedPeriodKey, availablePeriods = [] }) => {
+  if (requestedPeriodKey === 'all') {
+    return null;
+  }
+  if (requestedPeriodKey && requestedPeriodKey !== 'latest') {
+    return requestedPeriodKey;
+  }
+  return Array.isArray(availablePeriods) && availablePeriods.length > 0
+    ? availablePeriods[0].periodKey
+    : null;
+};
+
 module.exports = {
   DEFAULT_WEIGHTS,
   toISTDateStr,
@@ -1207,8 +1444,11 @@ module.exports = {
   calculateWorkingHoursMetrics,
   calculateTaskAndGradeMetrics,
   calculateLeetcodeMetrics,
+  calculateMockDriveMetrics,
   calculateNormalizedScore,
   deriveInsights,
   computeBatchPerformanceReports,
-  fetchLatestReportSummaries
+  fetchLatestReportSummaries,
+  fetchBatchReportPeriods,
+  resolveBatchPeriodSelection
 };

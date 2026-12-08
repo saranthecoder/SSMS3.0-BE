@@ -7,6 +7,8 @@ const {
   calculateWorkingHoursMetrics,
   calculateTaskAndGradeMetrics,
   calculateLeetcodeMetrics,
+  calculateMockDriveMetrics,
+  resolveBatchPeriodSelection,
   calculateNormalizedScore
 } = require('../services/reportAnalyticsService');
 
@@ -203,4 +205,61 @@ test('resolvePeriodDates rejects reversed weekly ranges and clamps cumulative st
   });
   assert.equal(clampedCum.startDate, '2026-12-02');
   assert.equal(clampedCum.endDate, '2026-12-02');
+});
+
+test('calculateMockDriveMetrics aggregates period mock drive marks, rounds, and absentees cleanly', () => {
+  const mockDrives = [
+    { _id: 'md1', title: 'Mock Drive 1', testType: 'Full Mock', maxMarks: 500, date: new Date('2026-11-18T10:00:00Z') },
+    { _id: 'md2', title: 'Mock Drive 2', testType: 'Coding Mock', maxMarks: 100, date: new Date('2026-11-25T10:00:00Z') },
+    { _id: 'md3', title: 'Outside Period', testType: 'Full Mock', maxMarks: 200, date: new Date('2026-12-05T10:00:00Z') }
+  ];
+  const scoreByDriveId = new Map([
+    [
+      'md1',
+      {
+        mockDriveId: 'md1',
+        totalMarks: 400,
+        percentage: 80,
+        grade: 'A',
+        attended: true,
+        roundScores: [
+          { name: 'Aptitude', score: 150, maxMarks: 200 },
+          { name: 'Coding', score: 250, maxMarks: 300 }
+        ]
+      }
+    ]
+    // md2 has no score entry -> counted as absent for period drive
+  ]);
+
+  const metrics = calculateMockDriveMetrics({
+    mockDrives,
+    scoreByDriveId,
+    effectiveStart: '2026-11-01',
+    effectiveEnd: '2026-11-30'
+  });
+
+  assert.equal(metrics.totalDrives, 2);
+  assert.equal(metrics.attendedCount, 1);
+  assert.equal(metrics.absentCount, 1);
+  assert.equal(metrics.totalMarksObtained, 400);
+  assert.equal(metrics.totalMaxMarks, 500);
+  assert.equal(metrics.periodTotalMaxMarks, 600);
+  assert.equal(metrics.averagePercentage, 80);
+  assert.equal(metrics.evaluatedAvailable, true);
+  assert.equal(metrics.details.length, 2);
+  assert.equal(metrics.details[0].roundScores.length, 2);
+  assert.equal(metrics.details[1].attended, false);
+  assert.equal(metrics.details[1].grade, 'Absent');
+});
+
+test('resolveBatchPeriodSelection defaults to latest saved period without mixing older released cumulative runs', () => {
+  const availablePeriods = [
+    { periodKey: 'cumulative_2026-12-08', studentCount: 49, releasedCount: 0 },
+    { periodKey: 'cumulative_2026-12-02', studentCount: 57, releasedCount: 57 }
+  ];
+
+  assert.equal(resolveBatchPeriodSelection({ requestedPeriodKey: undefined, availablePeriods }), 'cumulative_2026-12-08');
+  assert.equal(resolveBatchPeriodSelection({ requestedPeriodKey: 'latest', availablePeriods }), 'cumulative_2026-12-08');
+  assert.equal(resolveBatchPeriodSelection({ requestedPeriodKey: 'cumulative_2026-12-02', availablePeriods }), 'cumulative_2026-12-02');
+  assert.equal(resolveBatchPeriodSelection({ requestedPeriodKey: 'all', availablePeriods }), null);
 });

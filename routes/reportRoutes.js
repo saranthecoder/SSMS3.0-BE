@@ -5,9 +5,12 @@ const {
   getReportById,
   generateReports,
   getBatchReports,
+  getStudentReportHistory,
   updateReportFeedback,
   releaseReports,
   revokeReport,
+  deleteReport,
+  deleteReportsBulk,
   getReportJobStatus,
   getReportConfig,
   updateReportConfig,
@@ -21,10 +24,13 @@ router.put('/config', protect, admin, updateReportConfig);
 router.get('/admin/overview', protect, admin, getAdminReportsOverview);
 router.post('/generate', protect, mentorOrAdmin, generateReports);
 router.post('/release', protect, mentorOrAdmin, releaseReports);
+router.post('/bulk-delete', protect, mentorOrAdmin, deleteReportsBulk);
 router.get('/jobs/:jobId', protect, mentorOrAdmin, getReportJobStatus);
+router.get('/batch/:batchId/student/:studentId/history', protect, mentorOrAdmin, getStudentReportHistory);
 router.get('/batch/:batchId', protect, mentorOrAdmin, getBatchReports);
 router.put('/:id/feedback', protect, mentorOrAdmin, updateReportFeedback);
 router.post('/:id/revoke', protect, admin, revokeReport);
+router.delete('/:id', protect, mentorOrAdmin, deleteReport);
 router.get('/:id', protect, getReportById);
 
 module.exports = router;

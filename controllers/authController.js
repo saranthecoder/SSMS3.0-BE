@@ -174,6 +174,24 @@ const logoutUser = (req, res) => {
   res.status(200).json({ message: 'Logged out successfully' });
 };
 
+const { getISTDateStr: getSeqISTDateStr, resolveEffectiveWeekAndDay } = require('../utils/taskSequence');
+
+const buildTaskSequenceResponse = (user) => {
+  if (!user || (user.role !== 'mentor' && user.role !== 'admin')) return undefined;
+  const cfg = user.taskSequenceConfig || {};
+  const resolved = resolveEffectiveWeekAndDay(cfg);
+  return {
+    taskSequenceConfig: {
+      anchorWeek: cfg.anchorWeek || 1,
+      anchorDay: cfg.anchorDay || 1,
+      anchorDateStr: cfg.anchorDateStr || resolved.anchorDateStr,
+      daysPerWeek: cfg.daysPerWeek || 6,
+      autoAdvanceDaily: cfg.autoAdvanceDaily !== false
+    },
+    resolvedTaskSequence: resolved
+  };
+};
+
 // @desc    Get user profile
 // @route   GET /api/auth/profile
 // @access  Private
@@ -205,6 +223,7 @@ const getUserProfile = async (req, res) => {
         hackerrank: user.hackerrank,
         leetcodeStreak: user.leetcodeStreak,
         totalLeetcodeSubmissions: totalSubmissions,
+        ...(buildTaskSequenceResponse(user) || {}),
       });
     } else {
       res.status(404).json({ message: 'User not found' });
@@ -264,6 +283,31 @@ const updateUserProfile = async (req, res) => {
         user.password = req.body.password;
       }
 
+      if ((user.role === 'mentor' || user.role === 'admin') && req.body.taskSequenceConfig && typeof req.body.taskSequenceConfig === 'object') {
+        const incoming = req.body.taskSequenceConfig;
+        const dpw = [5, 6, 7].includes(Number(incoming.daysPerWeek))
+          ? Number(incoming.daysPerWeek)
+          : (user.taskSequenceConfig?.daysPerWeek || 6);
+        const rawWeek = parseInt(incoming.anchorWeek, 10);
+        const rawDay = parseInt(incoming.anchorDay, 10);
+        const anchorWeek = (!isNaN(rawWeek) && rawWeek >= 1) ? rawWeek : (user.taskSequenceConfig?.anchorWeek || 1);
+        const anchorDay = (!isNaN(rawDay) && rawDay >= 1) ? Math.min(dpw, rawDay) : Math.min(dpw, user.taskSequenceConfig?.anchorDay || 1);
+        const anchorDateStr = (incoming.anchorDateStr && /^\d{4}-\d{2}-\d{2}$/.test(incoming.anchorDateStr))
+          ? incoming.anchorDateStr
+          : getSeqISTDateStr();
+        const autoAdvanceDaily = incoming.autoAdvanceDaily !== undefined
+          ? Boolean(incoming.autoAdvanceDaily)
+          : (user.taskSequenceConfig?.autoAdvanceDaily !== false);
+
+        user.taskSequenceConfig = {
+          anchorWeek,
+          anchorDay,
+          anchorDateStr,
+          daysPerWeek: dpw,
+          autoAdvanceDaily
+        };
+      }
+
       const updatedUser = await user.save();
 
       res.json({
@@ -283,6 +327,7 @@ const updateUserProfile = async (req, res) => {
         hackerrank: updatedUser.hackerrank,
         leetcodeStreak: updatedUser.leetcodeStreak,
         totalLeetcodeSubmissions: updatedUser.totalLeetcodeSubmissions,
+        ...(buildTaskSequenceResponse(updatedUser) || {}),
       });
     } else {
       res.status(404).json({ message: 'User not found' });

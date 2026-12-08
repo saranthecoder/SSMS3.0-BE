@@ -12,7 +12,9 @@ const {
   toISTDateStr,
   resolvePeriodDates,
   computeBatchPerformanceReports,
-  fetchLatestReportSummaries
+  fetchLatestReportSummaries,
+  fetchBatchReportPeriods,
+  resolveBatchPeriodSelection
 } = require('../services/reportAnalyticsService');
 
 const batchReportsCache = new Map();
@@ -120,7 +122,8 @@ const getReportById = async (req, res) => {
       .populate('studentId', 'name email rollNumber')
       .populate('batchId', 'batchName mentorId mentors')
       .populate('generatedBy', 'name role')
-      .populate('releasedBy', 'name role');
+      .populate('releasedBy', 'name role')
+      .lean();
 
     if (!report) {
       return res.status(404).json({ message: 'Report not found' });
@@ -133,16 +136,48 @@ const getReportById = async (req, res) => {
       if (report.status !== 'released') {
         return res.status(403).json({ message: 'This report has not been released yet' });
       }
-      // Track student view timestamp
+      const updateOps = { $inc: { viewCount: 1 } };
       if (!report.viewedByStudentAt) {
-        report.viewedByStudentAt = new Date();
+        const viewedNow = new Date();
+        report.viewedByStudentAt = viewedNow;
+        updateOps.$set = { viewedByStudentAt: viewedNow };
       }
       report.viewCount = (report.viewCount || 0) + 1;
-      await report.save();
+      await StudentReport.updateOne({ _id: report._id }, updateOps);
     } else if (req.user.role === 'mentor') {
       const auth = await verifyBatchAuthorization(req.user, report.batchId._id || report.batchId);
       if (!auth.ok) {
         return res.status(auth.status).json({ message: auth.message });
+      }
+    }
+
+    // Hydrate cluster name & color (falling back to current enrollment if older snapshot lacked cluster metadata)
+    require('../models/Cluster');
+    const Enrollment = require('../models/Enrollment');
+    const bId = report.batchId?._id || report.batchId;
+    const sId = report.studentId?._id || report.studentId;
+    if (bId && sId) {
+      const enr = await Enrollment.findOne({ batchId: bId, studentId: sId, status: 'approved' })
+        .populate('clusterId', 'name color isDeleted')
+        .select('clusterId clusterNameSnapshot')
+        .lean();
+      const cDoc = enr?.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
+      const fallbackName = cDoc?.name || enr?.clusterNameSnapshot || '';
+      const fallbackId = cDoc?._id || (enr?.clusterId || null);
+      const fallbackColor = cDoc?.color || 'indigo';
+
+      if (!report.clusterNameSnapshot && fallbackName) {
+        report.clusterNameSnapshot = fallbackName;
+      }
+      if (!report.clusterId && fallbackId) {
+        report.clusterId = fallbackId;
+      }
+      report.clusterColor = fallbackColor;
+      if (report.dataSnapshot?.student) {
+        if (!report.dataSnapshot.student.clusterName && (report.clusterNameSnapshot || fallbackName)) {
+          report.dataSnapshot.student.clusterName = report.clusterNameSnapshot || fallbackName;
+        }
+        report.dataSnapshot.student.clusterColor = fallbackColor;
       }
     }
 
@@ -164,6 +199,7 @@ const generateReports = async (req, res) => {
     month,
     weekStart,
     studentIds,
+    clusterId,
     regenerate = false,
     asyncJob = false
   } = req.body;
@@ -225,13 +261,28 @@ const generateReports = async (req, res) => {
     lockAcquired = true;
 
     const weights = await getEffectiveWeights(batchId);
+    let effectiveStudentIdsFilter = Array.isArray(studentIds) && studentIds.length > 0 ? studentIds : null;
+    if (!effectiveStudentIdsFilter && clusterId && clusterId !== 'all') {
+      const Enrollment = require('../models/Enrollment');
+      const enrollClusterFilter = {
+        batchId,
+        status: 'approved',
+        clusterId: clusterId === 'unassigned' ? null : clusterId
+      };
+      const clusterEnrs = await Enrollment.find(enrollClusterFilter).select('studentId').lean();
+      effectiveStudentIdsFilter = clusterEnrs.map(e => e.studentId).filter(Boolean);
+      if (effectiveStudentIdsFilter.length === 0) {
+        return res.status(400).json({ message: 'No approved students found in the selected cluster.' });
+      }
+    }
+
     const { studentReports, batchSummary } = await computeBatchPerformanceReports({
       batchId,
       reportType,
       startDate: period.startDate,
       endDate: period.endDate,
       weights,
-      studentIdsFilter: Array.isArray(studentIds) && studentIds.length > 0 ? studentIds : null
+      studentIdsFilter: effectiveStudentIdsFilter
     });
 
     const job = await ReportJob.create({
@@ -479,19 +530,25 @@ const getBatchReports = async (req, res) => {
       return res.status(auth.status).json({ message: auth.message });
     }
 
-    const cacheKey = `${batchId}_${reportType || 'all'}_${periodKey || 'all'}_${status || 'all'}`;
+    const cacheKey = `${batchId}_${reportType || 'all'}_${periodKey || 'latest'}_${status || 'all'}`;
     const bypassCache = refresh === '1' || refresh === 'true';
     const cached = !bypassCache ? batchReportsCache.get(cacheKey) : null;
     if (cached && (Date.now() - cached.timestamp) < BATCH_REPORTS_CACHE_TTL_MS) {
       return res.json(cached.payload);
     }
 
+    const availablePeriods = await fetchBatchReportPeriods({ batchId, reportType });
+    const effectivePeriodKey = resolveBatchPeriodSelection({
+      requestedPeriodKey: periodKey,
+      availablePeriods
+    });
+
     const match = { batchId: new mongoose.Types.ObjectId(batchId) };
     if (reportType && ['weekly', 'monthly', 'cumulative'].includes(reportType)) {
       match.reportType = reportType;
     }
-    if (periodKey) {
-      match.periodKey = periodKey;
+    if (effectivePeriodKey) {
+      match.periodKey = effectivePeriodKey;
     }
     if (status && ['draft', 'generated', 'in_review', 'released', 'revoked'].includes(status)) {
       match.status = status;
@@ -509,24 +566,52 @@ const getBatchReports = async (req, res) => {
       if (r.releasedBy) userIds.add(String(r.releasedBy));
     });
 
-    const userMap = new Map();
-    if (userIds.size > 0) {
-      const users = await User.find({ _id: { $in: Array.from(userIds) } })
-        .select('name email rollNumber role')
-        .lean();
-      users.forEach(u => userMap.set(String(u._id), u));
-    }
+    require('../models/Cluster');
+    const Enrollment = require('../models/Enrollment');
 
-    const uniqueReports = summaryDocs.map(r => ({
-      ...r,
-      studentId: r.studentId ? (userMap.get(String(r.studentId)) || r.studentId) : null,
-      releasedBy: r.releasedBy ? (userMap.get(String(r.releasedBy)) || r.releasedBy) : null
-    }));
+    const userMap = new Map();
+    const enrollmentClusterMap = new Map();
+    const [users, batchEnrollments] = await Promise.all([
+      userIds.size > 0
+        ? User.find({ _id: { $in: Array.from(userIds) } }).select('name email rollNumber role').lean()
+        : Promise.resolve([]),
+      Enrollment.find({ batchId, status: 'approved' })
+        .populate('clusterId', 'name color isDeleted')
+        .select('studentId clusterId clusterNameSnapshot')
+        .lean()
+    ]);
+    users.forEach(u => userMap.set(String(u._id), u));
+    batchEnrollments.forEach(enr => {
+      if (!enr.studentId) return;
+      const cDoc = enr.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
+      enrollmentClusterMap.set(String(enr.studentId), {
+        clusterId: cDoc ? cDoc._id : (enr.clusterId || null),
+        clusterName: cDoc ? cDoc.name : (enr.clusterNameSnapshot || ''),
+        clusterColor: cDoc ? cDoc.color : 'indigo'
+      });
+    });
+
+    const uniqueReports = summaryDocs.map(r => {
+      const sid = r.studentId ? String(r.studentId) : '';
+      const enrMeta = sid ? enrollmentClusterMap.get(sid) : null;
+      const resolvedClusterName = r.clusterNameSnapshot || r.dataSnapshot?.student?.clusterName || enrMeta?.clusterName || '';
+      const resolvedClusterId = r.clusterId || r.dataSnapshot?.student?.clusterId || enrMeta?.clusterId || null;
+      const resolvedClusterColor = enrMeta?.clusterColor || 'indigo';
+      return {
+        ...r,
+        clusterId: resolvedClusterId,
+        clusterNameSnapshot: resolvedClusterName,
+        clusterColor: resolvedClusterColor,
+        studentId: r.studentId ? (userMap.get(sid) || r.studentId) : null,
+        releasedBy: r.releasedBy ? (userMap.get(String(r.releasedBy)) || r.releasedBy) : null
+      };
+    });
 
     // Compute batch analytics from the loaded summary reports
     const n = uniqueReports.length;
     const avg = (arr) => n > 0 ? Number((arr.reduce((a, b) => a + b, 0) / n).toFixed(1)) : 0;
     const graded = uniqueReports.filter(r => r.dataSnapshot?.grades?.evaluatedAvailable);
+    const mockEvaluated = uniqueReports.filter(r => r.dataSnapshot?.mockDrives?.evaluatedAvailable);
 
     const batchAnalytics = {
       totalReports: n,
@@ -537,6 +622,9 @@ const getBatchReports = async (req, res) => {
       avgTaskCompletionPct: avg(uniqueReports.map(r => r.dataSnapshot?.tasks?.completionPercentage || 0)),
       avgGradePct: graded.length > 0
         ? Number((graded.reduce((s, r) => s + (r.dataSnapshot?.grades?.averagePercentage || 0), 0) / graded.length).toFixed(1))
+        : null,
+      avgMockDrivePct: mockEvaluated.length > 0
+        ? Number((mockEvaluated.reduce((s, r) => s + (r.dataSnapshot?.mockDrives?.averagePercentage || 0), 0) / mockEvaluated.length).toFixed(1))
         : null,
       avgWorkingHours: avg(uniqueReports.map(r => r.dataSnapshot?.workingHours?.total?.totalHours || 0)),
       avgOnsiteHours: avg(uniqueReports.map(r => r.dataSnapshot?.workingHours?.onsite?.totalHours || 0)),
@@ -571,11 +659,51 @@ const getBatchReports = async (req, res) => {
     const payload = {
       batch: auth.batch,
       reports: uniqueReports,
-      batchAnalytics
+      batchAnalytics,
+      effectivePeriodKey,
+      availablePeriods
     };
     batchReportsCache.set(cacheKey, { payload, timestamp: Date.now() });
 
     res.json(payload);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    Get all preserved versions/periods of reports for a single student in a batch
+// @route   GET /api/reports/batch/:batchId/student/:studentId/history
+// @access  Private (Mentor/Admin)
+const getStudentReportHistory = async (req, res) => {
+  try {
+    const { batchId, studentId } = req.params;
+    const { reportType } = req.query;
+
+    const auth = await verifyBatchAuthorization(req.user, batchId);
+    if (!auth.ok) {
+      return res.status(auth.status).json({ message: auth.message });
+    }
+    if (!mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ message: 'Invalid studentId' });
+    }
+
+    const query = {
+      batchId: new mongoose.Types.ObjectId(batchId),
+      studentId: new mongoose.Types.ObjectId(studentId)
+    };
+    if (reportType && ['weekly', 'monthly', 'cumulative'].includes(reportType)) {
+      query.reportType = reportType;
+    }
+
+    const versions = await StudentReport.find(query)
+      .populate('studentId', 'name email rollNumber')
+      .populate('generatedBy', 'name role')
+      .populate('releasedBy', 'name role')
+      .select('-feedbackAuditLog -dataSnapshot.tasks.details -dataSnapshot.mockDrives.details -dataSnapshot.attendance.calendar -dataSnapshot.workingHours.dailyTrend -dataSnapshot.leetcode.dailyActivity')
+      .sort({ endDate: -1, version: -1, generatedAt: -1 })
+      .lean();
+
+    res.json({ versions });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -760,6 +888,109 @@ const revokeReport = async (req, res) => {
   }
 };
 
+const deleteAuthorizedReports = async (user, rawReportIds) => {
+  const uniqueIds = [...new Set(
+    (Array.isArray(rawReportIds) ? rawReportIds : [])
+      .map(id => String(id || '').trim())
+      .filter(id => mongoose.Types.ObjectId.isValid(id))
+  )];
+
+  if (uniqueIds.length === 0) {
+    return { ok: false, status: 400, message: 'No valid report IDs provided.' };
+  }
+
+  const targets = await StudentReport.find({ _id: { $in: uniqueIds } })
+    .select('_id batchId')
+    .lean();
+
+  if (targets.length === 0) {
+    return { ok: false, status: 404, message: 'Report(s) not found.' };
+  }
+
+  // Authorize once per distinct batch so mentors can only delete reports in their assigned batches.
+  const batchIds = [...new Set(targets.map(t => String(t.batchId)).filter(Boolean))];
+  const batchAuthMap = new Map();
+  for (const bId of batchIds) {
+    const auth = await verifyBatchAuthorization(user, bId);
+    batchAuthMap.set(bId, auth);
+  }
+
+  const authorizedDocs = targets.filter(t => batchAuthMap.get(String(t.batchId))?.ok);
+  if (authorizedDocs.length === 0) {
+    const firstDenied = batchIds.map(bId => batchAuthMap.get(bId)).find(a => a && !a.ok);
+    return {
+      ok: false,
+      status: firstDenied?.status || 403,
+      message: firstDenied?.message || 'Not authorized to delete these reports.'
+    };
+  }
+
+  const authorizedIds = authorizedDocs.map(d => d._id);
+  const delRes = await StudentReport.deleteMany({ _id: { $in: authorizedIds } });
+
+  const affectedBatchIds = [...new Set(authorizedDocs.map(d => String(d.batchId)).filter(Boolean))];
+  for (const bId of affectedBatchIds) {
+    safeInvalidateMonitorCache(bId);
+  }
+
+  return {
+    ok: true,
+    deletedCount: delRes.deletedCount ?? authorizedIds.length,
+    deletedIds: authorizedIds.map(id => String(id))
+  };
+};
+
+// @desc    Delete a single performance report
+// @route   DELETE /api/reports/:id
+// @access  Private (Mentor/Admin)
+const deleteReport = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid report ID' });
+    }
+
+    const result = await deleteAuthorizedReports(req.user, [req.params.id]);
+    if (!result.ok) {
+      return res.status(result.status).json({ message: result.message });
+    }
+
+    res.json({
+      success: true,
+      deletedId: result.deletedIds[0],
+      deletedCount: result.deletedCount,
+      message: 'Report deleted successfully.'
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    Delete multiple performance reports
+// @route   POST /api/reports/bulk-delete
+// @access  Private (Mentor/Admin)
+const deleteReportsBulk = async (req, res) => {
+  try {
+    const { reportIds } = req.body || {};
+    if (!Array.isArray(reportIds) || reportIds.length === 0) {
+      return res.status(400).json({ message: 'Provide reportIds to delete.' });
+    }
+
+    const result = await deleteAuthorizedReports(req.user, reportIds);
+    if (!result.ok) {
+      return res.status(result.status).json({ message: result.message });
+    }
+
+    res.json({
+      success: true,
+      deletedCount: result.deletedCount,
+      deletedIds: result.deletedIds,
+      message: `${result.deletedCount} report(s) deleted.`
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
 // @desc    Get report generation job progress
 // @route   GET /api/reports/jobs/:jobId
 // @access  Private (Mentor/Admin)
@@ -870,9 +1101,12 @@ module.exports = {
   getReportById,
   generateReports,
   getBatchReports,
+  getStudentReportHistory,
   updateReportFeedback,
   releaseReports,
   revokeReport,
+  deleteReport,
+  deleteReportsBulk,
   getReportJobStatus,
   getReportConfig,
   updateReportConfig,

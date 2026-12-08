@@ -9,10 +9,12 @@ const {
   getBatchTrackerData,
   toggleTaskSubmission,
   parseGoogleSheet,
-  bulkCreateTasks
+  bulkCreateTasks,
+  getTaskSequenceInfo
 } = require('../controllers/taskController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
+router.get('/sequence-info', protect, mentorOrAdmin, getTaskSequenceInfo);
 router.post('/parse-gsheet', protect, mentorOrAdmin, parseGoogleSheet);
 router.post('/bulk', protect, mentorOrAdmin, bulkCreateTasks);
 

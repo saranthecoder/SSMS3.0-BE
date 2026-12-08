@@ -7,6 +7,12 @@ const ClusterMembership = require('../models/ClusterMembership');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache } = require('./analyticsController');
 const { filterTasksForStudentClusters, normalizeIdStr } = require('../utils/clusterHelper');
+const {
+  resolveEffectiveWeekAndDay,
+  formatClusterCodeSuffix,
+  buildSequentialTaskTitle,
+  computeNextTaskNumbers
+} = require('../utils/taskSequence');
 
 const parseToUTC = (dateInput) => {
   if (!dateInput) return null;
@@ -37,7 +43,7 @@ const createTask = async (req, res) => {
 
     let resolvedClusterId = null;
     let clusterNameSnapshot = '';
-    if (clusterId && clusterId !== 'all' && clusterId !== 'batch') {
+    if (clusterId && !['all', 'batch', 'common'].includes(String(clusterId).toLowerCase())) {
       const cluster = await Cluster.findOne({ _id: clusterId, batchId, isDeleted: false }).select('name').lean();
       if (!cluster) {
         return res.status(400).json({ message: 'Selected cluster does not exist in this batch.' });
@@ -655,11 +661,16 @@ const bulkCreateTasks = async (req, res) => {
       }
 
       let rowCluster = resolvedDefaultCluster;
-      if (item.clusterId && item.clusterId !== 'all' && item.clusterId !== 'batch') {
-        rowCluster = clusterById.get(item.clusterId.toString()) || rowCluster;
+      if (item.clusterId !== undefined && item.clusterId !== null && String(item.clusterId).trim() !== '') {
+        const cid = String(item.clusterId).trim().toLowerCase();
+        if (cid === 'all' || cid === 'batch' || cid === 'common') {
+          rowCluster = null;
+        } else {
+          rowCluster = clusterById.get(item.clusterId.toString()) || rowCluster;
+        }
       } else if (item.clusterName && String(item.clusterName).trim()) {
         const key = String(item.clusterName).trim().toLowerCase();
-        if (key === 'all' || key === 'batch' || key === 'all clusters') {
+        if (key === 'all' || key === 'batch' || key === 'all clusters' || key === 'common') {
           rowCluster = null;
         } else {
           rowCluster = clusterByName.get(key) || rowCluster;
@@ -735,6 +746,102 @@ const bulkCreateTasks = async (req, res) => {
   }
 };
 
+// @desc    Get next sequential task titles & profile-derived Week/Day for a batch
+// @route   GET /api/tasks/sequence-info
+// @access  Private (Mentor/Admin)
+const getTaskSequenceInfo = async (req, res) => {
+  try {
+    const { batchId, week: weekQuery, day: dayQuery, targetDate } = req.query;
+    const Batch = require('../models/Batch');
+
+    let effectiveCfg = req.user?.taskSequenceConfig;
+    let configSource = 'profile';
+
+    if ((!effectiveCfg || !effectiveCfg.anchorDateStr) && batchId) {
+      const batch = await Batch.findById(batchId)
+        .populate('mentorId', 'taskSequenceConfig name')
+        .lean();
+      if (batch?.mentorId?.taskSequenceConfig?.anchorDateStr) {
+        effectiveCfg = batch.mentorId.taskSequenceConfig;
+        configSource = 'batch_mentor';
+      }
+    }
+
+    if (!effectiveCfg || !effectiveCfg.anchorDateStr) {
+      configSource = 'default';
+    }
+
+    const parsedDate = targetDate ? parseToUTC(targetDate) : new Date();
+    const validTargetDate = (parsedDate && !isNaN(parsedDate.getTime())) ? parsedDate : new Date();
+    const resolved = resolveEffectiveWeekAndDay(effectiveCfg || {}, validTargetDate);
+
+    const reqW = parseInt(weekQuery, 10);
+    const reqD = parseInt(dayQuery, 10);
+    const week = (!isNaN(reqW) && reqW >= 1) ? reqW : resolved.week;
+    const day = (!isNaN(reqD) && reqD >= 1) ? reqD : resolved.day;
+
+    let clusters = [];
+    let dayTasks = [];
+    if (batchId) {
+      [clusters, dayTasks] = await Promise.all([
+        Cluster.find({ batchId, isDeleted: false }).select('_id name color').sort({ createdAt: 1 }).lean(),
+        Task.find({
+          batchId,
+          title: new RegExp(`^W${week}D${day}T\\d+`, 'i')
+        }).select('title clusterId clusterNameSnapshot').lean()
+      ]);
+    }
+
+    const { maxByStream, nextNumbers } = computeNextTaskNumbers({
+      tasks: dayTasks,
+      clusters,
+      week,
+      day
+    });
+
+    const clusterSuffixes = { common: '' };
+    const nextTitles = {
+      common: buildSequentialTaskTitle({ week, day, taskNumber: nextNumbers.common || 1, clusterName: '' })
+    };
+
+    for (const c of clusters) {
+      const cid = String(c._id);
+      const suffix = formatClusterCodeSuffix(c.name || '');
+      clusterSuffixes[cid] = suffix;
+      nextTitles[cid] = buildSequentialTaskTitle({
+        week,
+        day,
+        taskNumber: nextNumbers[cid] || 1,
+        clusterName: c.name || ''
+      });
+    }
+
+    res.json({
+      week,
+      day,
+      prefix: `W${week}D${day}`,
+      autoWeek: resolved.week,
+      autoDay: resolved.day,
+      autoPrefix: resolved.prefix,
+      configSource,
+      config: {
+        anchorWeek: resolved.anchorWeek,
+        anchorDay: resolved.anchorDay,
+        anchorDateStr: resolved.anchorDateStr,
+        daysPerWeek: resolved.daysPerWeek,
+        autoAdvanceDaily: resolved.autoAdvanceDaily,
+        dateStr: resolved.dateStr
+      },
+      nextNumbers,
+      maxByStream,
+      clusterSuffixes,
+      nextTitles
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   createTask,
   getTasks,
@@ -744,5 +851,6 @@ module.exports = {
   getBatchTrackerData,
   toggleTaskSubmission,
   parseGoogleSheet,
-  bulkCreateTasks
+  bulkCreateTasks,
+  getTaskSequenceInfo
 };

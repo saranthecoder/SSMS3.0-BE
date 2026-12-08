@@ -130,6 +130,15 @@ const userSchema = new mongoose.Schema({
     date: { type: Date, default: Date.now }
   }],
 
+  // ─── Task Sequence Setup (Mentor / Admin Profile) ───
+  taskSequenceConfig: {
+    anchorWeek: { type: Number, default: 1, min: 1 },
+    anchorDay: { type: Number, default: 1, min: 1, max: 7 },
+    anchorDateStr: { type: String, default: '' }, // YYYY-MM-DD (IST)
+    daysPerWeek: { type: Number, default: 6, enum: [5, 6, 7] },
+    autoAdvanceDaily: { type: Boolean, default: true }
+  },
+
   // ─── Account Access & Suspension Control ───
   isBlocked: { type: Boolean, default: false },
   blockReason: { type: String, default: '' },
