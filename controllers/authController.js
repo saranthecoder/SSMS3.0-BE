@@ -7,6 +7,8 @@ const StudentAccessLog = require('../models/StudentAccessLog');
 const generateToken = require('../utils/generateToken');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateUserCache } = require('../middleware/authMiddleware');
+const { getISTDateStr } = require('../utils/checkinEligibility');
+const { hasActiveTemporaryAccess } = require('../utils/disciplinaryPolicy');
 
 // @desc    Auth user & get token
 // @route   POST /api/auth/login
@@ -42,17 +44,8 @@ const loginUser = async (req, res) => {
     }
 
     if (user && (await user.matchPassword(password))) {
-      // Check block & suspension status for student accounts
+      // Check suspension status for student accounts (disciplinary blocks sign in to the restricted letter-submission portal)
       if (user.role === 'student') {
-        if (user.isBlocked) {
-          return res.status(403).json({
-            message: `Account Blocked: Your access to the student panel has been revoked by a mentor/admin. Reason: ${user.blockReason || 'Disciplinary hold'}`,
-            isBlocked: true,
-            blockReason: user.blockReason,
-            blockedAt: user.blockedAt
-          });
-        }
-
         if (user.isSuspended && user.suspendedUntil) {
           const now = new Date();
           if (new Date(user.suspendedUntil) > now) {
@@ -95,6 +88,18 @@ const loginUser = async (req, res) => {
         hackerrank: user.hackerrank,
         leetcodeStreak: user.leetcodeStreak,
         totalLeetcodeSubmissions: user.totalLeetcodeSubmissions,
+        coins: user.coins || 0,
+        isBlocked: Boolean(user.isBlocked),
+        blockType: user.blockType || '',
+        blockReason: user.blockReason || '',
+        blockedForDateStr: user.blockedForDateStr || '',
+        blockedAt: user.blockedAt || null,
+        hasTempAccessToday: hasActiveTemporaryAccess(user, getISTDateStr()),
+        tempAccessDateStr: user.tempAccessDateStr || '',
+        tempAccessWithoutCheckIn: Boolean(user.tempAccessWithoutCheckIn),
+        tempAccessReason: user.tempAccessReason || '',
+        activeWarningCount: user.activeWarningCount || 0,
+        totalWarningCount: user.totalWarningCount || 0,
       });
     } else {
       res.status(401).json({ message: 'Invalid credentials. Please check your Register Number / Email and password.' });
@@ -223,6 +228,18 @@ const getUserProfile = async (req, res) => {
         hackerrank: user.hackerrank,
         leetcodeStreak: user.leetcodeStreak,
         totalLeetcodeSubmissions: totalSubmissions,
+        coins: user.coins || 0,
+        isBlocked: Boolean(user.isBlocked),
+        blockType: user.blockType || '',
+        blockReason: user.blockReason || '',
+        blockedForDateStr: user.blockedForDateStr || '',
+        blockedAt: user.blockedAt || null,
+        hasTempAccessToday: hasActiveTemporaryAccess(user, getISTDateStr()),
+        tempAccessDateStr: user.tempAccessDateStr || '',
+        tempAccessWithoutCheckIn: Boolean(user.tempAccessWithoutCheckIn),
+        tempAccessReason: user.tempAccessReason || '',
+        activeWarningCount: user.activeWarningCount || 0,
+        totalWarningCount: user.totalWarningCount || 0,
         ...(buildTaskSequenceResponse(user) || {}),
       });
     } else {
@@ -510,7 +527,9 @@ const updateStudentAccessStatus = async (req, res) => {
 
     // If caller is mentor, verify that the student is in one of the mentor's batches
     if (req.user.role === 'mentor') {
-      const mentorBatches = await Batch.find({ mentorId: req.user._id }).select('_id').lean();
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      }).select('_id').lean();
       const batchIds = mentorBatches.map(b => b._id);
       const isEnrolled = await Enrollment.findOne({
         batchId: { $in: batchIds },
@@ -522,7 +541,7 @@ const updateStudentAccessStatus = async (req, res) => {
       }
     }
 
-    const { action, reason, durationHours, customUntil } = req.body;
+    const { action, reason, durationHours, customUntil, dateStr, withoutCheckIn } = req.body;
     const callerName = req.user.name || (req.user.role === 'mentor' ? 'Mentor' : 'Administrator');
 
     // Lookup student's enrolled batch for persistent historical logging
@@ -534,6 +553,8 @@ const updateStudentAccessStatus = async (req, res) => {
 
     if (action === 'block') {
       student.isBlocked = true;
+      student.blockType = 'manual';
+      student.blockedForDateStr = '';
       student.blockReason = (reason || 'Access revoked by mentor').trim();
       student.blockedAt = new Date();
       student.blockedBy = req.user._id;
@@ -543,6 +564,11 @@ const updateStudentAccessStatus = async (req, res) => {
       student.suspensionReason = '';
       student.suspendedAt = null;
       student.suspendedBy = null;
+      student.tempAccessDateStr = '';
+      student.tempAccessWithoutCheckIn = false;
+      student.tempAccessReason = '';
+      student.tempAccessGrantedBy = null;
+      student.tempAccessGrantedAt = null;
       await student.save();
 
       // Persist access log entry
@@ -696,15 +722,31 @@ const updateStudentAccessStatus = async (req, res) => {
       });
     } else if (action === 'restore' || action === 'unblock') {
       student.isBlocked = false;
+      student.blockType = '';
       student.blockReason = '';
+      student.blockedForDateStr = '';
       student.blockedAt = null;
       student.blockedBy = null;
+      student.activeWarningCount = 0;
       student.isSuspended = false;
       student.suspendedUntil = null;
       student.suspensionReason = '';
       student.suspendedAt = null;
       student.suspendedBy = null;
+      student.tempAccessDateStr = '';
+      student.tempAccessWithoutCheckIn = false;
+      student.tempAccessReason = '';
+      student.tempAccessGrantedBy = null;
+      student.tempAccessGrantedAt = null;
       await student.save();
+
+      try {
+        const WarningCard = require('../models/WarningCard');
+        await WarningCard.updateMany(
+          { studentId: student._id, status: 'active' },
+          { status: 'resolved', resolvedAt: new Date() }
+        );
+      } catch {}
 
       // Persist access log entry
       try {
@@ -749,11 +791,149 @@ const updateStudentAccessStatus = async (req, res) => {
           name: student.name,
           isBlocked: false,
           isSuspended: false,
-          suspendedUntil: null
+          suspendedUntil: null,
+          tempAccessDateStr: '',
+          tempAccessWithoutCheckIn: false,
+          hasTempAccessToday: false
+        }
+      });
+    } else if (action === 'temp_access') {
+      const todayDateStr = getISTDateStr();
+      const targetDateStr = (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr).trim()))
+        ? String(dateStr).trim()
+        : todayDateStr;
+      const effWithoutCheckIn = withoutCheckIn !== undefined ? Boolean(withoutCheckIn) : true;
+      const effReason = (reason || 'Emergency leave — temporary 1-day panel access without check-in').trim();
+
+      student.tempAccessDateStr = targetDateStr;
+      student.tempAccessWithoutCheckIn = effWithoutCheckIn;
+      student.tempAccessReason = effReason;
+      student.tempAccessGrantedBy = req.user._id;
+      student.tempAccessGrantedAt = new Date();
+      await student.save();
+
+      try {
+        await StudentAccessLog.create({
+          studentId: student._id,
+          studentName: student.name,
+          studentRollNumber: student.rollNumber || '',
+          studentEmail: student.email || '',
+          batchId,
+          batchName,
+          action: 'temp_access',
+          tempAccessDateStr: targetDateStr,
+          reason: `${effReason} (${targetDateStr}${effWithoutCheckIn ? ' • No Check-In Required' : ''})`,
+          performedBy: req.user._id,
+          performedByName: callerName,
+          performedByRole: req.user.role
+        });
+      } catch (logErr) {
+        console.warn('Failed to save StudentAccessLog on temp_access:', logErr.message);
+      }
+
+      invalidateUserCache(student._id);
+
+      try {
+        socketHandlers.emitToUser(student._id.toString(), 'temp-access-updated', {
+          studentId: student._id,
+          active: targetDateStr === todayDateStr,
+          tempAccessDateStr: targetDateStr,
+          tempAccessWithoutCheckIn: effWithoutCheckIn,
+          reason: effReason,
+          by: callerName,
+          timestamp: new Date()
+        });
+      } catch (err) {
+        console.warn('Socket notification error on temp_access:', err.message);
+      }
+
+      return res.json({
+        success: true,
+        message: `Temporary 1-day panel access (${targetDateStr}${effWithoutCheckIn ? ', no check-in required' : ''}) granted to ${student.name}.`,
+        student: {
+          _id: student._id,
+          name: student.name,
+          isBlocked: Boolean(student.isBlocked),
+          blockReason: student.blockReason || '',
+          isSuspended: Boolean(student.isSuspended),
+          suspendedUntil: student.suspendedUntil || null,
+          tempAccessDateStr: student.tempAccessDateStr,
+          tempAccessWithoutCheckIn: Boolean(student.tempAccessWithoutCheckIn),
+          tempAccessReason: student.tempAccessReason,
+          hasTempAccessToday: hasActiveTemporaryAccess(student, todayDateStr)
+        }
+      });
+    } else if (action === 'revoke_temp_access') {
+      const prevDateStr = student.tempAccessDateStr || '';
+      const todayDateStr = getISTDateStr();
+      student.tempAccessDateStr = '';
+      student.tempAccessWithoutCheckIn = false;
+      student.tempAccessReason = '';
+      student.tempAccessGrantedBy = null;
+      student.tempAccessGrantedAt = null;
+      await student.save();
+
+      try {
+        await StudentAccessLog.create({
+          studentId: student._id,
+          studentName: student.name,
+          studentRollNumber: student.rollNumber || '',
+          studentEmail: student.email || '',
+          batchId,
+          batchName,
+          action: 'temp_access_revoke',
+          tempAccessDateStr: prevDateStr,
+          reason: (reason || `Temporary day access (${prevDateStr || 'today'}) revoked by ${callerName}`).trim(),
+          performedBy: req.user._id,
+          performedByName: callerName,
+          performedByRole: req.user.role
+        });
+      } catch (logErr) {
+        console.warn('Failed to save StudentAccessLog on revoke_temp_access:', logErr.message);
+      }
+
+      invalidateUserCache(student._id);
+
+      try {
+        socketHandlers.emitToUser(student._id.toString(), 'temp-access-updated', {
+          studentId: student._id,
+          active: false,
+          tempAccessDateStr: '',
+          by: callerName,
+          timestamp: new Date()
+        });
+        if (student.isBlocked && prevDateStr === todayDateStr) {
+          socketHandlers.emitToUser(student._id.toString(), 'account-access-restricted', {
+            studentId: student._id,
+            action: 'block',
+            isBlocked: true,
+            reason: student.blockReason || 'Temporary access ended',
+            by: callerName,
+            byName: callerName,
+            timestamp: new Date()
+          });
+        }
+      } catch (err) {
+        console.warn('Socket notification error on revoke_temp_access:', err.message);
+      }
+
+      return res.json({
+        success: true,
+        message: `Temporary panel access revoked for ${student.name}.`,
+        student: {
+          _id: student._id,
+          name: student.name,
+          isBlocked: Boolean(student.isBlocked),
+          blockReason: student.blockReason || '',
+          isSuspended: Boolean(student.isSuspended),
+          tempAccessDateStr: '',
+          tempAccessWithoutCheckIn: false,
+          tempAccessReason: '',
+          hasTempAccessToday: false
         }
       });
     } else {
-      return res.status(400).json({ message: 'Invalid action. Supported actions: block, suspend, restore' });
+      return res.status(400).json({ message: 'Invalid action. Supported actions: block, suspend, restore, temp_access, revoke_temp_access' });
     }
   } catch (error) {
     res.status(500).json({ message: error.message });

@@ -143,3 +143,63 @@ test('evaluateBatchEligibility scopes previous task totals and completion per st
     bothSatisfiedCount: 2
   });
 });
+
+test('evaluateBatchEligibility re-evaluates yesterday logged hours against yesterday cluster workload and detects approved leave & pending tasks', () => {
+  const batchId = 'b1';
+  const cB = 'clusterB';
+  const prevTasks = [
+    { _id: 't1', title: 'W3D2T1', category: 'CW', batchId, clusterId: cB, createdAt: '2026-12-07T00:00:00Z' },
+    { _id: 't2', title: 'W3D2T2', category: 'HW', batchId, clusterId: cB, createdAt: '2026-12-08T00:00:00Z' }
+  ];
+
+  const { eligibilityByStudent } = evaluateBatchEligibility({
+    studentIds: ['stuMetHours', 'stuOnLeave', 'stuAbsentShort'],
+    prevTasks,
+    enrollments: [
+      { studentId: 'stuMetHours', batchId, clusterId: cB },
+      { studentId: 'stuOnLeave', batchId, clusterId: cB },
+      { studentId: 'stuAbsentShort', batchId, clusterId: cB }
+    ],
+    submissions: [
+      { studentId: 'stuMetHours', taskId: 't1', status: 'submitted' }
+    ],
+    yesterdayDateStr: '2026-12-08',
+    yesterdayWorkloadsByCluster: {
+      [cB]: { onsiteAllocated: true, onsiteMinHours: 5, onsiteMaxHours: 10, wfhAllocated: true, wfhMinHours: 2, wfhMaxHours: 10 }
+    },
+    yesterdayAttendances: [
+      // Stored status was stale 'Absent' with old 3h default, but logged 5h30m onsite + 2h15m wfh meets Cluster B (5h + 2h)
+      {
+        studentId: 'stuMetHours',
+        status: 'Absent',
+        onsiteDurationSeconds: 19800,
+        wfhDurationSeconds: 8100,
+        sessionDurationSeconds: 27900
+      },
+      {
+        studentId: 'stuAbsentShort',
+        status: 'Absent',
+        onsiteDurationSeconds: 14400, // 4h (< 5h)
+        wfhDurationSeconds: 3600,     // 1h (< 2h)
+        sessionDurationSeconds: 18000
+      }
+    ],
+    yesterdayLeaves: [
+      { studentId: 'stuOnLeave', status: 'approved', reason: 'Medical checkup' }
+    ]
+  });
+
+  assert.strictEqual(eligibilityByStudent.stuMetHours.presentYesterday, true);
+  assert.strictEqual(eligibilityByStudent.stuMetHours.yesterdayStatus, 'Present');
+  assert.strictEqual(eligibilityByStudent.stuMetHours.yesterdayDetails.onsiteSeconds, 19800);
+  assert.strictEqual(eligibilityByStudent.stuMetHours.yesterdayDetails.wfhSeconds, 8100);
+  assert.strictEqual(eligibilityByStudent.stuMetHours.pendingPrevTasks.length, 1);
+  assert.strictEqual(eligibilityByStudent.stuMetHours.pendingPrevTasks[0].title, 'W3D2T2');
+
+  assert.strictEqual(eligibilityByStudent.stuOnLeave.yesterdayStatus, 'Leave');
+  assert.strictEqual(eligibilityByStudent.stuOnLeave.yesterdayDetails.onApprovedLeave, true);
+  assert.strictEqual(eligibilityByStudent.stuOnLeave.presentYesterday, false);
+
+  assert.strictEqual(eligibilityByStudent.stuAbsentShort.yesterdayStatus, 'Absent');
+  assert.strictEqual(eligibilityByStudent.stuAbsentShort.presentYesterday, false);
+});

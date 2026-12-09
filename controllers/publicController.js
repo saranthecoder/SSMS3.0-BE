@@ -17,6 +17,10 @@ const StudentAccessLog = require('../models/StudentAccessLog');
 const SyllabusTrack = require('../models/SyllabusTrack');
 const StudentReport = require('../models/StudentReport');
 const Note = require('../models/Note');
+const WarningCard = require('../models/WarningCard');
+const DisciplinaryAppeal = require('../models/DisciplinaryAppeal');
+const DisciplinaryPolicy = require('../models/DisciplinaryPolicy');
+const { buildDefaultPolicyTemplate } = require('../utils/disciplinaryPolicy');
 const { fetchLatestReportSummaries } = require('../services/reportAnalyticsService');
 
 // Short-lived per-student verify cache + in-flight deduplication
@@ -314,12 +318,15 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       allEnrollments,
       allLeaves,
       allAccessLogs,
+      allWarningCards,
+      allDisciplinaryAppeals,
+      allDisciplinaryPolicies,
       allSyllabus,
       allStudentReports,
       allClusters
     ] = await Promise.all([
       User.find({ role: 'student' })
-        .select('name email rollNumber phone profileImage batchId batch github linkedin portfolio leetcode hackerrank leetcodeStreak maxLeetcodeStreak totalLeetcodeSubmissions isRestricted isBlocked isSuspended suspendedUntil blockReason coins level xp points league createdAt')
+        .select('name email rollNumber phone profileImage batchId batch github linkedin portfolio leetcode hackerrank leetcodeStreak maxLeetcodeStreak totalLeetcodeSubmissions isRestricted isBlocked blockType blockReason blockedForDateStr blockedAt activeWarningCount totalWarningCount isSuspended suspendedUntil coins level xp points league createdAt')
         .lean(),
       
       Attendance.find({ isActive: true })
@@ -483,6 +490,18 @@ const buildMonitorPayload = async (pin, cacheKey) => {
         .sort({ createdAt: -1 })
         .limit(200)
         .lean(),
+
+      WarningCard.find()
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .lean(),
+
+      DisciplinaryAppeal.find()
+        .sort({ createdAt: -1 })
+        .limit(200)
+        .lean(),
+
+      DisciplinaryPolicy.find().lean(),
 
       SyllabusTrack.find()
         .populate('mentorId', 'name email')
@@ -743,6 +762,31 @@ const buildMonitorPayload = async (pin, cacheKey) => {
         })
       : allAccessLogs;
 
+    const effectiveWarningCards = isRestrictedScope
+      ? (allWarningCards || []).filter(w => {
+          const sId = (w.studentId?._id || w.studentId)?.toString();
+          const bId = (w.batchId?._id || w.batchId)?.toString();
+          return (sId && scopedStudentIdSet.has(sId)) || (bId && allowedBatchSet.has(bId));
+        })
+      : (allWarningCards || []);
+
+    const effectiveDisciplinaryAppeals = isRestrictedScope
+      ? (allDisciplinaryAppeals || []).filter(a => {
+          const sId = (a.studentId?._id || a.studentId)?.toString();
+          const bId = (a.batchId?._id || a.batchId)?.toString();
+          return (sId && scopedStudentIdSet.has(sId)) || (bId && allowedBatchSet.has(bId));
+        })
+      : (allDisciplinaryAppeals || []);
+
+    const policyByScope = new Map((allDisciplinaryPolicies || []).map(p => [p.scopeKey, p]));
+    let activeDisciplinaryPolicy = null;
+    if (isRestrictedScope && allowedBatchIds.length === 1) {
+      activeDisciplinaryPolicy = policyByScope.get(`batch_${allowedBatchIds[0]}`) || null;
+    }
+    if (!activeDisciplinaryPolicy) {
+      activeDisciplinaryPolicy = policyByScope.get('global') || buildDefaultPolicyTemplate();
+    }
+
     // Enrich submissions with student batch, task info, and grades
     const enrichedSubmissions = effectiveSubmissions.map(sub => {
       const sId = sub.studentId?._id ? sub.studentId._id.toString() : sub.studentId?.toString();
@@ -960,12 +1004,16 @@ const buildMonitorPayload = async (pin, cacheKey) => {
 
     // Add recent access changes to timeline
     effectiveAccessLogs.slice(0, 25).forEach(log => {
+      const actionVerb =
+        log.action === 'warning'
+          ? `received Warning Card (-${log.coinsDeducted || 0} coins)`
+          : `access was ${log.action === 'block' ? 'blocked' : log.action === 'suspend' ? 'suspended' : 'restored'}`;
       activityTimeline.push({
         type: log.action === 'restore' ? 'access-restore' : 'access-restrict',
         studentName: log.studentName || 'Student',
         rollNumber: log.studentRollNumber || '',
         timestamp: log.createdAt,
-        description: `${log.studentName} access was ${log.action === 'block' ? 'blocked' : log.action === 'suspend' ? 'suspended' : 'restored'} by ${log.performedByName}${log.reason ? ` (${log.reason})` : ''}`
+        description: `${log.studentName} ${actionVerb} by ${log.performedByName}${log.reason ? ` (${log.reason})` : ''}`
       });
     });
 
@@ -1069,6 +1117,9 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       enrollments: effectiveEnrollments,
       leaves: enrichedLeaves,
       accessLogs: effectiveAccessLogs,
+      warningCards: effectiveWarningCards,
+      disciplinaryAppeals: effectiveDisciplinaryAppeals,
+      disciplinaryPolicy: activeDisciplinaryPolicy,
       syllabusTracks: effectiveSyllabus,
       reports: effectiveReports
     };

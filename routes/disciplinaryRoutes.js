@@ -1,0 +1,32 @@
+const express = require('express');
+const router = express.Router();
+const {
+  getDisciplinaryRules,
+  updateDisciplinaryRules,
+  resetDisciplinaryRules,
+  getMyDisciplinaryStatus,
+  submitDisciplinaryLetter,
+  issueWarningCard,
+  getDisciplinaryOverview,
+  reviewDisciplinaryAppeal,
+  previewAbsenceCheck,
+  triggerAbsenceCheck,
+  unblockStudentsBulk
+} = require('../controllers/disciplinaryController');
+const { protect, mentorOrAdmin } = require('../middleware/authMiddleware');
+
+router.get('/rules', protect, getDisciplinaryRules);
+router.put('/rules', protect, mentorOrAdmin, updateDisciplinaryRules);
+router.post('/rules/reset', protect, mentorOrAdmin, resetDisciplinaryRules);
+
+router.get('/my-status', protect, getMyDisciplinaryStatus);
+router.post('/submit-letter', protect, submitDisciplinaryLetter);
+
+router.post('/warnings', protect, mentorOrAdmin, issueWarningCard);
+router.get('/overview', protect, mentorOrAdmin, getDisciplinaryOverview);
+router.put('/appeals/:id/review', protect, mentorOrAdmin, reviewDisciplinaryAppeal);
+router.post('/audit-absences/preview', protect, mentorOrAdmin, previewAbsenceCheck);
+router.post('/run-absence-check', protect, mentorOrAdmin, triggerAbsenceCheck);
+router.post('/unblock-students', protect, mentorOrAdmin, unblockStudentsBulk);
+
+module.exports = router;

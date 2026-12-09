@@ -378,6 +378,12 @@ const checkIn = async (req, res) => {
     await autoCloseOldSessions(req.user._id);
 
     const dateStr = getISTDateStr();
+    const { hasActiveTemporaryAccess } = require('../utils/disciplinaryPolicy');
+    if (hasActiveTemporaryAccess(req.user, dateStr) && req.user.tempAccessWithoutCheckIn) {
+      return res.status(400).json({
+        message: `Temporary panel access is active for today (${dateStr}) without check-in. You can work on tasks directly without checking in.`
+      });
+    }
 
     // Check if daily check-in access has been granted by admin for their active batch
     let accessQuery = { studentId: req.user._id, dateStr };
@@ -468,9 +474,8 @@ const checkIn = async (req, res) => {
         attendance.wfhAllocated = true;
         attendance.wfhMinHours = access.wfhMinHours || dailyWl?.wfhMinHours || minH;
         attendance.wfhMaxHours = access.wfhMaxHours || dailyWl?.wfhMaxHours || maxH;
-        if (!attendance.onsiteMinHours || attendance.onsiteMinHours === 4) {
-          attendance.onsiteMinHours = resolvedOnsiteMin;
-        }
+        attendance.onsiteMinHours = resolvedOnsiteMin;
+        attendance.onsiteMaxHours = resolvedOnsiteMax;
         if (resolvedOnsiteAlloc) {
           attendance.onsiteAllocated = true;
         }
@@ -478,9 +483,8 @@ const checkIn = async (req, res) => {
         attendance.onsiteAllocated = true;
         attendance.onsiteMinHours = access.onsiteMinHours || dailyWl?.onsiteMinHours || minH;
         attendance.onsiteMaxHours = access.onsiteMaxHours || dailyWl?.onsiteMaxHours || maxH;
-        if (!attendance.wfhMinHours || attendance.wfhMinHours === 4) {
-          attendance.wfhMinHours = resolvedWfhMin;
-        }
+        attendance.wfhMinHours = resolvedWfhMin;
+        attendance.wfhMaxHours = resolvedWfhMax;
         if (resolvedWfhAlloc) {
           attendance.wfhAllocated = true;
         }

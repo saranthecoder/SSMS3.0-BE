@@ -35,14 +35,26 @@ const studentAccessLogSchema = new mongoose.Schema({
   },
   action: {
     type: String,
-    enum: ['block', 'suspend', 'restore'],
+    enum: ['block', 'suspend', 'restore', 'warning', 'temp_access', 'temp_access_revoke'],
     required: true,
     index: true
+  },
+  tempAccessDateStr: {
+    type: String,
+    default: ''
   },
   reason: {
     type: String,
     default: '',
     trim: true
+  },
+  coinsDeducted: {
+    type: Number,
+    default: 0
+  },
+  attachmentUrl: {
+    type: String,
+    default: ''
   },
   durationHours: {
     type: Number,

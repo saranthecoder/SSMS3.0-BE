@@ -1,4 +1,4 @@
-const { normalizeIdStr, filterTasksForStudentClusters } = require('./clusterHelper');
+const { normalizeIdStr, buildClusterKey, filterTasksForStudentClusters } = require('./clusterHelper');
 
 const getISTDateStr = (date = new Date()) => {
   const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
@@ -21,6 +21,91 @@ const getISTDayStartUTC = (date = new Date()) => {
 };
 
 /**
+ * Resolve split On-Site / WFH seconds & status for a previous-day Attendance record
+ * against the student's previous-day cluster DailyWorkload and approved Leave.
+ */
+const resolveYesterdayAttendanceDetails = ({
+  att = null,
+  approvedLeave = null,
+  workload = null,
+  yesterdayDateStr = ''
+}) => {
+  const hasAtt = Boolean(att);
+  const accessType = att?.accessType || 'on-site';
+  let onsiteSec = Number(att?.onsiteDurationSeconds || 0);
+  let wfhSec = Number(att?.wfhDurationSeconds || 0);
+  const rawTotalSec = Number(att?.sessionDurationSeconds || 0);
+
+  if (onsiteSec === 0 && wfhSec === 0 && rawTotalSec > 0) {
+    if (accessType === 'wfh') wfhSec = rawTotalSec;
+    else onsiteSec = rawTotalSec;
+  }
+  const totalSec = Math.max(rawTotalSec, onsiteSec + wfhSec);
+
+  const onsiteAllocated = workload
+    ? Boolean(workload.onsiteAllocated || onsiteSec > 0)
+    : Boolean(att?.onsiteAllocated || onsiteSec > 0);
+  const wfhAllocated = workload
+    ? Boolean(workload.wfhAllocated || wfhSec > 0)
+    : Boolean(att?.wfhAllocated || wfhSec > 0);
+
+  const onsiteMinHours = (workload?.onsiteMinHours !== undefined && Number(workload.onsiteMinHours) > 0)
+    ? Number(workload.onsiteMinHours)
+    : ((att?.onsiteMinHours !== undefined && Number(att.onsiteMinHours) > 0) ? Number(att.onsiteMinHours) : 2);
+  const wfhMinHours = (workload?.wfhMinHours !== undefined && Number(workload.wfhMinHours) > 0)
+    ? Number(workload.wfhMinHours)
+    : ((att?.wfhMinHours !== undefined && Number(att.wfhMinHours) > 0) ? Number(att.wfhMinHours) : 3);
+  const onsiteMaxHours = (workload?.onsiteMaxHours !== undefined && Number(workload.onsiteMaxHours) > 0)
+    ? Number(workload.onsiteMaxHours)
+    : ((att?.onsiteMaxHours !== undefined && Number(att.onsiteMaxHours) > 0) ? Number(att.onsiteMaxHours) : 10);
+  const wfhMaxHours = (workload?.wfhMaxHours !== undefined && Number(workload.wfhMaxHours) > 0)
+    ? Number(workload.wfhMaxHours)
+    : ((att?.wfhMaxHours !== undefined && Number(att.wfhMaxHours) > 0) ? Number(att.wfhMaxHours) : 10);
+
+  let status = att?.status || 'No Record';
+  const onsiteHrs = onsiteSec / 3600;
+  const wfhHrs = wfhSec / 3600;
+
+  if (hasAtt && att.manualOverride && !att.isActive && att.status && att.status !== 'In Progress') {
+    status = att.status;
+  } else if (hasAtt && att.isActive) {
+    status = 'In Progress';
+  } else if (hasAtt && (onsiteHrs > onsiteMaxHours || wfhHrs > wfhMaxHours)) {
+    status = 'Invalid';
+  } else if (hasAtt && (onsiteAllocated || wfhAllocated)) {
+    // Evaluate dynamically against resolved yesterday workload/record thresholds when non-overtime & non-manual
+    const onsiteOk = !onsiteAllocated || onsiteHrs >= onsiteMinHours;
+    const wfhOk = !wfhAllocated || wfhHrs >= wfhMinHours;
+    if (onsiteOk && wfhOk && totalSec > 0) {
+      status = 'Present';
+    } else if (approvedLeave || att.isLeave || att.status === 'Leave') {
+      status = 'Leave';
+    } else if (att.status && att.status !== 'Present') {
+      status = att.status;
+    } else {
+      status = 'Absent';
+    }
+  } else if (!hasAtt && approvedLeave) {
+    status = 'Leave';
+  }
+
+  return {
+    dateStr: yesterdayDateStr,
+    status,
+    onsiteSeconds: onsiteSec,
+    wfhSeconds: wfhSec,
+    totalSeconds: totalSec,
+    onsiteAllocated,
+    wfhAllocated,
+    onsiteMinHours: onsiteAllocated ? onsiteMinHours : 0,
+    wfhMinHours: wfhAllocated ? wfhMinHours : 0,
+    onApprovedLeave: Boolean(approvedLeave || att?.isLeave || status === 'Leave'),
+    leaveReason: approvedLeave?.reason || '',
+    hasAttendanceRecord: hasAtt
+  };
+};
+
+/**
  * Computes per-student check-in eligibility for:
  * 1) Completing all tasks from all previous classes (tasks released before today IST, scoped per student's cluster)
  * 2) Being Present yesterday (IST previous day Attendance status === 'Present')
@@ -36,7 +121,10 @@ const evaluateBatchEligibility = ({
   enrollments = null,
   memberships = null,
   submissions = [],
-  yesterdayAttendances = []
+  yesterdayAttendances = [],
+  yesterdayLeaves = [],
+  yesterdayWorkloadsByCluster = null,
+  yesterdayDateStr = ''
 }) => {
   const hasClusterAwareInputs = Array.isArray(prevTasks) && Array.isArray(enrollments);
   const allPrevTasksList = hasClusterAwareInputs ? prevTasks : [];
@@ -62,7 +150,7 @@ const evaluateBatchEligibility = ({
   });
 
   const enrollmentsByStudent = new Map();
-  if (hasClusterAwareInputs) {
+  if (Array.isArray(enrollments)) {
     for (const enr of enrollments) {
       const sId = normalizeIdStr(enr?.studentId);
       if (!sId) continue;
@@ -81,11 +169,24 @@ const evaluateBatchEligibility = ({
     }
   }
 
-  const yesterdayByStudent = new Map();
+  const yesterdayAttByStudent = new Map();
   yesterdayAttendances.forEach(att => {
     if (!att || !att.studentId) return;
     const sId = normalizeIdStr(att.studentId._id || att.studentId);
-    if (sId) yesterdayByStudent.set(sId, att.status || 'No Record');
+    if (!sId) return;
+    const existing = yesterdayAttByStudent.get(sId);
+    if (!existing || att.status === 'Present' || (Number(att.sessionDurationSeconds || 0) > Number(existing.sessionDurationSeconds || 0))) {
+      yesterdayAttByStudent.set(sId, att);
+    }
+  });
+
+  const yesterdayLeaveByStudent = new Map();
+  (yesterdayLeaves || []).forEach(lv => {
+    if (!lv || !lv.studentId || (lv.status && lv.status !== 'approved')) return;
+    const sId = normalizeIdStr(lv.studentId._id || lv.studentId);
+    if (sId && !yesterdayLeaveByStudent.has(sId)) {
+      yesterdayLeaveByStudent.set(sId, lv);
+    }
   });
 
   const eligibilityByStudent = {};
@@ -100,6 +201,7 @@ const evaluateBatchEligibility = ({
 
     let studentTotalPrevTasks = totalPrevTasks;
     let completedPrevTasksCount = submittedSet.size;
+    let pendingPrevTasks = [];
 
     if (hasClusterAwareInputs) {
       const sEnrollments = enrollmentsByStudent.get(sId) || [];
@@ -112,13 +214,36 @@ const evaluateBatchEligibility = ({
         submittedTaskIds
       });
       studentTotalPrevTasks = visiblePrevTasks.length;
-      completedPrevTasksCount = visiblePrevTasks.filter(t => submittedSet.has(normalizeIdStr(t._id))).length;
+      const missingTasks = visiblePrevTasks.filter(t => !submittedSet.has(normalizeIdStr(t._id)));
+      completedPrevTasksCount = visiblePrevTasks.length - missingTasks.length;
+      pendingPrevTasks = missingTasks.map(t => ({
+        _id: t._id,
+        title: t.title || 'Untitled Task',
+        category: t.category || 'General',
+        dueDate: t.dueDate || t.deadline || null
+      }));
     }
 
     const completedAllPrevTasks = studentTotalPrevTasks === 0
       ? true
       : completedPrevTasksCount >= studentTotalPrevTasks;
-    const yesterdayStatus = yesterdayByStudent.get(sId) || 'No Record';
+
+    const att = yesterdayAttByStudent.get(sId) || null;
+    const approvedLeave = yesterdayLeaveByStudent.get(sId) || null;
+    const sEnrs = enrollmentsByStudent.get(sId) || [];
+    const primaryClusterId = sEnrs[0]?.clusterId || att?.clusterId || null;
+    const cKey = buildClusterKey(primaryClusterId);
+    const yesterdayWorkload = yesterdayWorkloadsByCluster
+      ? (yesterdayWorkloadsByCluster[cKey] || yesterdayWorkloadsByCluster.batch || null)
+      : null;
+
+    const yesterdayDetails = resolveYesterdayAttendanceDetails({
+      att,
+      approvedLeave,
+      workload: yesterdayWorkload,
+      yesterdayDateStr
+    });
+    const yesterdayStatus = yesterdayDetails.status;
     const presentYesterday = yesterdayStatus === 'Present';
 
     if (completedAllPrevTasks) completedAllPrevTasksCount += 1;
@@ -129,8 +254,10 @@ const evaluateBatchEligibility = ({
       completedPrevTasksCount,
       totalPrevTasks: studentTotalPrevTasks,
       completedAllPrevTasks,
+      pendingPrevTasks,
       presentYesterday,
-      yesterdayStatus
+      yesterdayStatus,
+      yesterdayDetails
     };
   });
 

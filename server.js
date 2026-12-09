@@ -156,6 +156,7 @@ const monitorAccessRoutes = require('./routes/monitorAccessRoutes');
 const syllabusRoutes = require('./routes/syllabusRoutes');
 const reportRoutes = require('./routes/reportRoutes');
 const clusterRoutes = require('./routes/clusterRoutes');
+const disciplinaryRoutes = require('./routes/disciplinaryRoutes');
 const path = require('path');
 const fs = require('fs');
 const cloudinary = require('cloudinary').v2;
@@ -237,6 +238,7 @@ app.use('/api/monitor-access', monitorAccessRoutes);
 app.use('/api/syllabus', syllabusRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/clusters', clusterRoutes);
+app.use('/api/disciplinary', disciplinaryRoutes);
 
 // Custom Domain Proxy Route: Serves Cloudinary / MongoDB / Disk files under your domain name
 const Upload = require('./models/Upload');
@@ -403,6 +405,10 @@ cron.schedule('0 0 * * *', async () => {
     }
   });
 });
+
+// NOTE: Previous-day unapproved absence blocking is intentionally mentor-initiated
+// via Audit Absences preview & selective blocking (/api/disciplinary/audit-absences/preview + /run-absence-check)
+// rather than automatic overnight blocking.
 
 
 // Leetcode Deadline Cron Job - runs every hour (single instance lease)

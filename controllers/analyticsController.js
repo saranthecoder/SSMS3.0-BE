@@ -1156,6 +1156,19 @@ const getAdminDashboardStats = async (req, res) => {
       console.warn('Error counting recent chats for dashboard:', msgErr.message);
     }
 
+    let pendingDisciplinaryAppealsCount = 0;
+    try {
+      const DisciplinaryAppeal = require('../models/DisciplinaryAppeal');
+      if (req.user.role === 'mentor' && scopedBatchIds && scopedBatchIds.length > 0) {
+        pendingDisciplinaryAppealsCount = await DisciplinaryAppeal.countDocuments({
+          status: 'pending',
+          batchId: { $in: scopedBatchIds }
+        });
+      } else {
+        pendingDisciplinaryAppealsCount = await DisciplinaryAppeal.countDocuments({ status: 'pending' });
+      }
+    } catch {}
+
     const payload = {
       totalStudents,
       totalBatches,
@@ -1165,6 +1178,7 @@ const getAdminDashboardStats = async (req, res) => {
       chartData,
       notifications,
       pendingLeavesCount: pendingLeaves.length,
+      pendingDisciplinaryAppealsCount,
       joinRequestsCount: pendingEnrollmentsCount,
       pendingClusterRequestsCount: pendingClusterRequestsCount || 0,
       todayAttendance,

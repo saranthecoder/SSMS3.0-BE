@@ -1,0 +1,1160 @@
+const User = require('../models/User');
+const Batch = require('../models/Batch');
+const Enrollment = require('../models/Enrollment');
+const Attendance = require('../models/Attendance');
+const Leave = require('../models/Leave');
+const DailyWorkload = require('../models/DailyWorkload');
+const Cluster = require('../models/Cluster');
+const WarningCard = require('../models/WarningCard');
+const DisciplinaryAppeal = require('../models/DisciplinaryAppeal');
+const DisciplinaryPolicy = require('../models/DisciplinaryPolicy');
+const StudentAccessLog = require('../models/StudentAccessLog');
+const { invalidateUserCache } = require('../middleware/authMiddleware');
+const { isBatchMentorOrAdmin, normalizeIdStr } = require('../utils/clusterHelper');
+const { getPreviousDayISTDateStr } = require('../utils/checkinEligibility');
+const {
+  buildDefaultPolicyTemplate,
+  calculateWarningCoinPenalty,
+  shouldBlockForWarnings,
+  evaluatePreviousDayUnapprovedAbsences
+} = require('../utils/disciplinaryPolicy');
+
+/**
+ * Load batch-specific policy if defined, otherwise fall back to the 'global' policy
+ * (seeding the global policy document cleanly on first access).
+ */
+const resolveDisciplinaryPolicy = async (batchId = null) => {
+  if (batchId && batchId !== 'all') {
+    const batchPolicy = await DisciplinaryPolicy.findOne({ scopeKey: `batch_${batchId}` }).lean();
+    if (batchPolicy) return batchPolicy;
+  }
+
+  let globalPolicy = await DisciplinaryPolicy.findOne({ scopeKey: 'global' }).lean();
+  if (!globalPolicy) {
+    const created = await DisciplinaryPolicy.create(buildDefaultPolicyTemplate());
+    globalPolicy = created.toObject();
+  }
+  return globalPolicy;
+};
+
+/**
+ * Resolve student's primary approved enrollment + batch metadata.
+ */
+const resolveStudentBatchInfo = async (studentId, preferredBatchId = null) => {
+  const query = {
+    studentId,
+    status: { $regex: /^approved$/i }
+  };
+  if (preferredBatchId && preferredBatchId !== 'all') {
+    query.batchId = preferredBatchId;
+  }
+
+  let enrollment = await Enrollment.findOne(query)
+    .populate('batchId', 'batchName mentorId mentors')
+    .sort({ createdAt: -1 })
+    .lean();
+
+  if (!enrollment && preferredBatchId) {
+    enrollment = await Enrollment.findOne({
+      studentId,
+      status: { $regex: /^approved$/i }
+    })
+      .populate('batchId', 'batchName mentorId mentors')
+      .sort({ createdAt: -1 })
+      .lean();
+  }
+
+  const batchDoc = enrollment?.batchId && typeof enrollment.batchId === 'object' ? enrollment.batchId : null;
+  return {
+    batchDoc,
+    batchId: batchDoc?._id || null,
+    batchName: batchDoc?.batchName || ''
+  };
+};
+
+// @desc    Get active Rules & Regulations policy document
+// @route   GET /api/disciplinary/rules
+// @access  Private
+const getDisciplinaryRules = async (req, res) => {
+  try {
+    let targetBatchId = req.query.batchId && req.query.batchId !== 'all' ? req.query.batchId : null;
+    if (!targetBatchId && req.user?.role === 'student') {
+      const info = await resolveStudentBatchInfo(req.user._id);
+      targetBatchId = info.batchId ? info.batchId.toString() : null;
+    }
+
+    const policy = await resolveDisciplinaryPolicy(targetBatchId);
+    let hasBatchOverride = false;
+    if (targetBatchId) {
+      hasBatchOverride = policy.scopeKey === `batch_${targetBatchId}`;
+    }
+
+    res.json({
+      policy,
+      hasBatchOverride,
+      evaluatedBatchId: targetBatchId
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Update Rules & Regulations policy (editable by mentor or admin)
+// @route   PUT /api/disciplinary/rules
+// @access  Private (Mentor / Admin)
+const updateDisciplinaryRules = async (req, res) => {
+  try {
+    const {
+      title,
+      subtitle,
+      maxWarningsBeforeBlock,
+      coinPenaltyPercent,
+      autoBlockOnUnapprovedAbsence,
+      requireLetterApprovalToUnblock,
+      sections,
+      customNotice,
+      applyToBatchOnly,
+      batchId
+    } = req.body;
+
+    let scopeKey = 'global';
+    let targetBatchId = null;
+
+    if (applyToBatchOnly && batchId && batchId !== 'all') {
+      const batch = await Batch.findById(batchId).select('mentorId mentors').lean();
+      if (!batch) {
+        return res.status(404).json({ message: 'Target batch not found.' });
+      }
+      if (!isBatchMentorOrAdmin(req.user, batch)) {
+        return res.status(403).json({ message: 'Not authorized to edit rules for this batch.' });
+      }
+      scopeKey = `batch_${batch._id}`;
+      targetBatchId = batch._id;
+    }
+
+    const defaults = buildDefaultPolicyTemplate();
+    const clampedMaxWarnings = Math.min(10, Math.max(1, parseInt(maxWarningsBeforeBlock, 10) || defaults.maxWarningsBeforeBlock));
+    const parsedCoinPct = coinPenaltyPercent !== undefined && coinPenaltyPercent !== ''
+      ? Number(coinPenaltyPercent)
+      : defaults.coinPenaltyPercent;
+    const clampedCoinPenalty = Math.min(100, Math.max(0, Number.isFinite(parsedCoinPct) ? parsedCoinPct : defaults.coinPenaltyPercent));
+
+    const sanitizedSections = Array.isArray(sections)
+      ? sections
+          .filter(s => s && String(s.title || '').trim())
+          .map(s => ({
+            title: String(s.title).trim(),
+            badge: String(s.badge || 'Policy').trim(),
+            severity: ['warning', 'danger', 'info', 'success'].includes(s.severity) ? s.severity : 'info',
+            summary: String(s.summary || '').trim(),
+            clauses: Array.isArray(s.clauses)
+              ? s.clauses.map(c => String(c || '').trim()).filter(Boolean)
+              : []
+          }))
+      : defaults.sections;
+
+    const updated = await DisciplinaryPolicy.findOneAndUpdate(
+      { scopeKey },
+      {
+        scopeKey,
+        batchId: targetBatchId,
+        title: String(title || defaults.title).trim(),
+        subtitle: String(subtitle ?? defaults.subtitle).trim(),
+        maxWarningsBeforeBlock: clampedMaxWarnings,
+        coinPenaltyPercent: clampedCoinPenalty,
+        autoBlockOnUnapprovedAbsence: autoBlockOnUnapprovedAbsence !== undefined ? Boolean(autoBlockOnUnapprovedAbsence) : true,
+        requireLetterApprovalToUnblock: requireLetterApprovalToUnblock !== undefined ? Boolean(requireLetterApprovalToUnblock) : true,
+        sections: sanitizedSections,
+        customNotice: String(customNotice ?? defaults.customNotice).trim(),
+        updatedBy: req.user._id,
+        updatedByName: req.user.name || 'Mentor',
+        updatedByRole: req.user.role
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    ).lean();
+
+    try {
+      const socketHandlers = require('../sockets/socketHandlers');
+      if (targetBatchId) {
+        socketHandlers.emitToBatch(targetBatchId.toString(), 'disciplinary-rules-updated', { policy: updated });
+      } else {
+        socketHandlers.emitToAll('disciplinary-rules-updated', { policy: updated });
+      }
+    } catch {}
+
+    res.json({
+      success: true,
+      message: targetBatchId
+        ? 'Batch-specific Rules & Regulations updated and published to students.'
+        : 'Rules & Regulations updated and reflected across the student panel.',
+      policy: updated
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Reset Rules & Regulations back to defaults
+// @route   POST /api/disciplinary/rules/reset
+// @access  Private (Mentor / Admin)
+const resetDisciplinaryRules = async (req, res) => {
+  try {
+    const { batchId, batchOnly } = req.body || {};
+    if (batchOnly && batchId && batchId !== 'all') {
+      const batch = await Batch.findById(batchId).select('mentorId mentors').lean();
+      if (!batch || !isBatchMentorOrAdmin(req.user, batch)) {
+        return res.status(403).json({ message: 'Not authorized to reset rules for this batch.' });
+      }
+      await DisciplinaryPolicy.deleteOne({ scopeKey: `batch_${batch._id}` });
+      const fallback = await resolveDisciplinaryPolicy(null);
+      return res.json({
+        success: true,
+        message: 'Batch override cleared. Reverted to institutional default rules.',
+        policy: fallback
+      });
+    }
+
+    const defaults = buildDefaultPolicyTemplate();
+    const updated = await DisciplinaryPolicy.findOneAndUpdate(
+      { scopeKey: 'global' },
+      {
+        ...defaults,
+        updatedBy: req.user._id,
+        updatedByName: req.user.name || 'Mentor',
+        updatedByRole: req.user.role
+      },
+      { upsert: true, new: true }
+    ).lean();
+
+    try {
+      require('../sockets/socketHandlers').emitToAll('disciplinary-rules-updated', { policy: updated });
+    } catch {}
+
+    res.json({
+      success: true,
+      message: 'Rules & Regulations reset to institutional defaults.',
+      policy: updated
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Get current student's disciplinary standing, warning cards, appeals & active rules
+// @route   GET /api/disciplinary/my-status
+// @access  Private (Student)
+const getMyDisciplinaryStatus = async (req, res) => {
+  try {
+    const [student, batchInfo, warningCards, appeals] = await Promise.all([
+      User.findById(req.user._id)
+        .select('name email rollNumber role coins points isBlocked blockType blockReason blockedForDateStr blockedAt activeWarningCount totalWarningCount isSuspended suspendedUntil suspensionReason')
+        .lean(),
+      resolveStudentBatchInfo(req.user._id),
+      WarningCard.find({ studentId: req.user._id }).sort({ createdAt: -1 }).lean(),
+      DisciplinaryAppeal.find({ studentId: req.user._id }).sort({ createdAt: -1 }).lean()
+    ]);
+
+    if (!student) {
+      return res.status(404).json({ message: 'Student account not found.' });
+    }
+
+    const policy = await resolveDisciplinaryPolicy(batchInfo.batchId ? batchInfo.batchId.toString() : null);
+
+    res.json({
+      student,
+      batch: batchInfo.batchDoc ? { _id: batchInfo.batchId, batchName: batchInfo.batchName } : null,
+      warningCards,
+      appeals,
+      policy
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Blocked student uploads & submits explanation/apology letter to mentor
+// @route   POST /api/disciplinary/submit-letter
+// @access  Private (Student)
+const submitDisciplinaryLetter = async (req, res) => {
+  try {
+    const { letterUrl, studentExplanation } = req.body;
+    const student = await User.findById(req.user._id);
+
+    if (!student || student.role !== 'student') {
+      return res.status(404).json({ message: 'Student account not found.' });
+    }
+    if (!student.isBlocked) {
+      return res.status(400).json({ message: 'Your panel is currently active and does not require an unlock letter.' });
+    }
+    if (!letterUrl || !String(letterUrl).trim()) {
+      return res.status(400).json({ message: 'Please upload a PDF apology / explanation letter.' });
+    }
+    if (!studentExplanation || !String(studentExplanation).trim()) {
+      return res.status(400).json({ message: 'Please write an explanation along with your letter.' });
+    }
+
+    const existingPending = await DisciplinaryAppeal.findOne({
+      studentId: student._id,
+      status: 'pending'
+    }).lean();
+    if (existingPending) {
+      return res.status(400).json({
+        message: 'You already have a letter awaiting mentor review. Please wait for your mentor\'s decision.'
+      });
+    }
+
+    const batchInfo = await resolveStudentBatchInfo(student._id);
+    const appeal = await DisciplinaryAppeal.create({
+      studentId: student._id,
+      studentName: student.name,
+      studentRollNumber: student.rollNumber || '',
+      studentEmail: student.email || '',
+      batchId: batchInfo.batchId,
+      batchName: batchInfo.batchName,
+      blockType: student.blockType || 'manual',
+      absentDateStr: student.blockedForDateStr || '',
+      blockReasonSnapshot: student.blockReason || 'Disciplinary panel block',
+      activeWarningCountAtSubmit: student.activeWarningCount || 0,
+      letterUrl: String(letterUrl).trim(),
+      studentExplanation: String(studentExplanation).trim(),
+      status: 'pending'
+    });
+
+    // Notify mentor(s) in real time
+    try {
+      const socketHandlers = require('../sockets/socketHandlers');
+      const mentorIds = new Set();
+      if (batchInfo.batchDoc?.mentorId) mentorIds.add(batchInfo.batchDoc.mentorId.toString());
+      if (Array.isArray(batchInfo.batchDoc?.mentors)) {
+        batchInfo.batchDoc.mentors.forEach(m => mentorIds.add(m.toString()));
+      }
+      for (const mId of mentorIds) {
+        socketHandlers.emitToUser(mId, 'disciplinary-appeal-submitted', {
+          appealId: appeal._id,
+          studentName: student.name,
+          studentRollNumber: student.rollNumber || '',
+          blockType: appeal.blockType,
+          batchName: appeal.batchName,
+          timestamp: new Date()
+        });
+      }
+    } catch {}
+
+    res.status(201).json({
+      success: true,
+      message: 'Letter submitted successfully! Your panel will reopen once your mentor reviews and approves it.',
+      appeal
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Issue a disciplinary Warning Card (deducts 50% coins, blocks if active warnings > threshold)
+// @route   POST /api/disciplinary/warnings
+// @access  Private (Mentor / Admin)
+const issueWarningCard = async (req, res) => {
+  try {
+    const { studentId, batchId, category, reason } = req.body;
+
+    if (!studentId || !reason || !String(reason).trim()) {
+      return res.status(400).json({ message: 'Student ID and warning reason are required.' });
+    }
+
+    const student = await User.findById(studentId);
+    if (!student || student.role !== 'student') {
+      return res.status(404).json({ message: 'Student not found.' });
+    }
+
+    const batchInfo = await resolveStudentBatchInfo(student._id, batchId);
+    if (req.user.role === 'mentor') {
+      if (!batchInfo.batchDoc || !isBatchMentorOrAdmin(req.user, batchInfo.batchDoc)) {
+        return res.status(403).json({ message: 'Not authorized to issue warning cards for students outside your assigned batches.' });
+      }
+    }
+
+    const policy = await resolveDisciplinaryPolicy(batchInfo.batchId ? batchInfo.batchId.toString() : null);
+    const penalty = calculateWarningCoinPenalty(student.coins, policy.coinPenaltyPercent);
+    const nextActiveWarnings = (student.activeWarningCount || 0) + 1;
+    const nextTotalWarnings = (student.totalWarningCount || 0) + 1;
+    const triggeredBlock = shouldBlockForWarnings(nextActiveWarnings, policy.maxWarningsBeforeBlock);
+
+    student.coins = penalty.coinsAfter;
+    student.activeWarningCount = nextActiveWarnings;
+    student.totalWarningCount = nextTotalWarnings;
+    student.rewardHistory.push({
+      type: 'warning_penalty',
+      amount: -penalty.coinsDeducted,
+      reason: `Warning Card #${nextActiveWarnings} (${penalty.penaltyPercent}% penalty): ${String(reason).trim()}`,
+      date: new Date()
+    });
+    if (student.rewardHistory.length > 100) {
+      student.rewardHistory = student.rewardHistory.slice(-100);
+    }
+
+    if (triggeredBlock) {
+      student.isBlocked = true;
+      student.blockType = 'warning_limit';
+      student.blockReason = `Exceeded ${policy.maxWarningsBeforeBlock} warning cards (${nextActiveWarnings} active warnings): ${String(reason).trim()}`;
+      student.blockedAt = new Date();
+      student.blockedBy = req.user._id;
+      student.isSuspended = false;
+      student.suspendedUntil = null;
+      student.suspensionReason = '';
+      student.suspendedAt = null;
+      student.suspendedBy = null;
+    }
+
+    await student.save();
+
+    const warningCard = await WarningCard.create({
+      studentId: student._id,
+      studentName: student.name,
+      studentRollNumber: student.rollNumber || '',
+      batchId: batchInfo.batchId,
+      batchName: batchInfo.batchName,
+      issuedBy: req.user._id,
+      issuedByName: req.user.name || 'Mentor',
+      issuedByRole: req.user.role === 'admin' ? 'admin' : 'mentor',
+      cardNumber: nextActiveWarnings,
+      category: String(category || 'General Conduct').trim(),
+      reason: String(reason).trim(),
+      coinsBefore: penalty.coinsBefore,
+      coinsDeducted: penalty.coinsDeducted,
+      coinsAfter: penalty.coinsAfter,
+      penaltyPercent: penalty.penaltyPercent,
+      triggeredBlock,
+      status: 'active'
+    });
+
+    try {
+      await StudentAccessLog.create({
+        studentId: student._id,
+        studentName: student.name,
+        studentRollNumber: student.rollNumber || '',
+        studentEmail: student.email || '',
+        batchId: batchInfo.batchId,
+        batchName: batchInfo.batchName,
+        action: 'warning',
+        reason: `Warning #${nextActiveWarnings} [${warningCard.category}]: ${warningCard.reason}`,
+        coinsDeducted: penalty.coinsDeducted,
+        performedBy: req.user._id,
+        performedByName: req.user.name || 'Mentor',
+        performedByRole: req.user.role === 'admin' ? 'admin' : 'mentor'
+      });
+
+      if (triggeredBlock) {
+        await StudentAccessLog.create({
+          studentId: student._id,
+          studentName: student.name,
+          studentRollNumber: student.rollNumber || '',
+          studentEmail: student.email || '',
+          batchId: batchInfo.batchId,
+          batchName: batchInfo.batchName,
+          action: 'block',
+          reason: student.blockReason,
+          performedBy: req.user._id,
+          performedByName: req.user.name || 'Mentor',
+          performedByRole: req.user.role === 'admin' ? 'admin' : 'mentor'
+        });
+      }
+    } catch (logErr) {
+      console.warn('StudentAccessLog write error on warning:', logErr.message);
+    }
+
+    invalidateUserCache(student._id);
+
+    if (triggeredBlock) {
+      try {
+        const { autoCheckOutStudent } = require('./attendanceController');
+        await autoCheckOutStudent(student._id, student.blockReason);
+      } catch {}
+    }
+
+    try {
+      const socketHandlers = require('../sockets/socketHandlers');
+      if (triggeredBlock) {
+        socketHandlers.emitToUser(student._id.toString(), 'account-access-restricted', {
+          action: 'block',
+          blockType: 'warning_limit',
+          reason: student.blockReason,
+          by: req.user.role,
+          byName: req.user.name || 'Mentor',
+          coinsAfter: penalty.coinsAfter,
+          coinsDeducted: penalty.coinsDeducted,
+          activeWarningCount: nextActiveWarnings,
+          timestamp: new Date()
+        });
+        socketHandlers.emitToUser(student._id.toString(), 'force-checkout', {
+          reason: student.blockReason
+        });
+      } else {
+        socketHandlers.emitToUser(student._id.toString(), 'warning-card-issued', {
+          warningId: warningCard._id,
+          cardNumber: nextActiveWarnings,
+          maxWarningsBeforeBlock: policy.maxWarningsBeforeBlock,
+          category: warningCard.category,
+          reason: warningCard.reason,
+          coinsDeducted: penalty.coinsDeducted,
+          coinsAfter: penalty.coinsAfter,
+          issuedByName: warningCard.issuedByName,
+          timestamp: new Date()
+        });
+      }
+    } catch {}
+
+    res.status(201).json({
+      success: true,
+      message: triggeredBlock
+        ? `Warning #${nextActiveWarnings} issued to ${student.name}. ${penalty.coinsDeducted} coins removed and panel BLOCKED (exceeded ${policy.maxWarningsBeforeBlock} warnings).`
+        : `Warning #${nextActiveWarnings} issued to ${student.name}. ${penalty.coinsDeducted} coins removed (${penalty.coinsAfter} remaining).`,
+      warningCard,
+      student: {
+        _id: student._id,
+        name: student.name,
+        coins: student.coins,
+        activeWarningCount: student.activeWarningCount,
+        totalWarningCount: student.totalWarningCount,
+        isBlocked: student.isBlocked,
+        blockType: student.blockType,
+        blockReason: student.blockReason
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Get Mentor/Admin disciplinary overview (appeals, warnings, blocked students)
+// @route   GET /api/disciplinary/overview
+// @access  Private (Mentor / Admin)
+const getDisciplinaryOverview = async (req, res) => {
+  try {
+    const { batchId } = req.query;
+    let allowedBatchIds = null;
+
+    if (req.user.role === 'mentor') {
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      }).select('_id').lean();
+      allowedBatchIds = mentorBatches.map(b => b._id.toString());
+
+      if (batchId && batchId !== 'all') {
+        if (!allowedBatchIds.includes(batchId.toString())) {
+          return res.status(403).json({ message: 'Not authorized to view this batch.' });
+        }
+        allowedBatchIds = [batchId.toString()];
+      }
+    } else if (batchId && batchId !== 'all') {
+      allowedBatchIds = [batchId.toString()];
+    }
+
+    const batchFilterQuery = allowedBatchIds ? { batchId: { $in: allowedBatchIds } } : {};
+
+    // Also resolve enrolled student IDs for scoped blocked student roster
+    const enrollQuery = { status: { $regex: /^approved$/i } };
+    if (allowedBatchIds) enrollQuery.batchId = { $in: allowedBatchIds };
+    const enrollments = await Enrollment.find(enrollQuery)
+      .populate('batchId', 'batchName')
+      .select('studentId batchId')
+      .lean();
+    const scopedStudentIds = [...new Set(enrollments.map(e => normalizeIdStr(e.studentId)).filter(Boolean))];
+    const studentBatchMap = new Map();
+    enrollments.forEach(e => {
+      const sId = normalizeIdStr(e.studentId);
+      if (sId && e.batchId && !studentBatchMap.has(sId)) {
+        studentBatchMap.set(sId, e.batchId.batchName || '');
+      }
+    });
+
+    const studentFilter = allowedBatchIds
+      ? { _id: { $in: scopedStudentIds }, role: 'student' }
+      : { role: 'student' };
+
+    const [appeals, warnings, blockedRaw] = await Promise.all([
+      DisciplinaryAppeal.find(batchFilterQuery).sort({ status: 1, createdAt: -1 }).limit(250).lean(),
+      WarningCard.find(batchFilterQuery).sort({ createdAt: -1 }).limit(300).lean(),
+      User.find({ ...studentFilter, isBlocked: true })
+        .select('name email rollNumber coins isBlocked blockType blockReason blockedForDateStr blockedAt activeWarningCount totalWarningCount tempAccessDateStr tempAccessWithoutCheckIn tempAccessReason')
+        .sort({ blockedAt: -1 })
+        .lean()
+    ]);
+
+    const blockedStudents = blockedRaw.map(s => ({
+      ...s,
+      batchName: studentBatchMap.get(s._id.toString()) || ''
+    }));
+
+    // Order appeals with pending first, then most recent
+    const sortedAppeals = [...appeals].sort((a, b) => {
+      if (a.status === 'pending' && b.status !== 'pending') return -1;
+      if (b.status === 'pending' && a.status !== 'pending') return 1;
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    });
+
+    const stats = {
+      pendingAppeals: sortedAppeals.filter(a => a.status === 'pending').length,
+      blockedCount: blockedStudents.length,
+      warningBlockCount: blockedStudents.filter(s => s.blockType === 'warning_limit').length,
+      absenceBlockCount: blockedStudents.filter(s => s.blockType === 'unapproved_absence').length,
+      activeWarningsCount: warnings.filter(w => w.status === 'active').length,
+      totalWarningsIssued: warnings.length,
+      totalCoinsPenalized: warnings.reduce((sum, w) => sum + (w.coinsDeducted || 0), 0)
+    };
+
+    res.json({
+      appeals: sortedAppeals,
+      warnings,
+      blockedStudents,
+      stats
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Mentor/Admin approves or rejects a blocked student's uploaded letter
+// @route   PUT /api/disciplinary/appeals/:id/review
+// @access  Private (Mentor / Admin)
+const reviewDisciplinaryAppeal = async (req, res) => {
+  try {
+    const { status, mentorRemarks } = req.body;
+    if (!['approved', 'rejected'].includes(status)) {
+      return res.status(400).json({ message: 'Status must be either approved or rejected.' });
+    }
+
+    const appeal = await DisciplinaryAppeal.findById(req.params.id);
+    if (!appeal) {
+      return res.status(404).json({ message: 'Disciplinary letter submission not found.' });
+    }
+
+    if (req.user.role === 'mentor' && appeal.batchId) {
+      const batch = await Batch.findById(appeal.batchId).select('mentorId mentors').lean();
+      if (batch && !isBatchMentorOrAdmin(req.user, batch)) {
+        return res.status(403).json({ message: 'Not authorized to review appeals outside your assigned batches.' });
+      }
+    }
+
+    const student = await User.findById(appeal.studentId);
+    if (!student) {
+      return res.status(404).json({ message: 'Student not found.' });
+    }
+
+    const callerName = req.user.name || (req.user.role === 'admin' ? 'Admin' : 'Mentor');
+    appeal.status = status;
+    appeal.reviewedBy = req.user._id;
+    appeal.reviewedByName = callerName;
+    appeal.reviewedByRole = req.user.role;
+    appeal.reviewedAt = new Date();
+    appeal.mentorRemarks = String(mentorRemarks || '').trim();
+    await appeal.save();
+
+    if (status === 'approved') {
+      student.isBlocked = false;
+      student.blockType = '';
+      student.blockReason = '';
+      student.blockedForDateStr = '';
+      student.blockedAt = null;
+      student.blockedBy = null;
+      student.activeWarningCount = 0;
+      student.tempAccessDateStr = '';
+      student.tempAccessWithoutCheckIn = false;
+      student.tempAccessReason = '';
+      student.tempAccessGrantedBy = null;
+      student.tempAccessGrantedAt = null;
+      await student.save();
+
+      await WarningCard.updateMany(
+        { studentId: student._id, status: 'active' },
+        { status: 'resolved', resolvedAt: new Date(), resolvedByLetterId: appeal._id }
+      );
+
+      try {
+        await StudentAccessLog.create({
+          studentId: student._id,
+          studentName: student.name,
+          studentRollNumber: student.rollNumber || '',
+          studentEmail: student.email || '',
+          batchId: appeal.batchId || null,
+          batchName: appeal.batchName || '',
+          action: 'restore',
+          reason: `Disciplinary letter approved by ${callerName}${appeal.mentorRemarks ? `: ${appeal.mentorRemarks}` : ''}`,
+          attachmentUrl: appeal.letterUrl,
+          performedBy: req.user._id,
+          performedByName: callerName,
+          performedByRole: req.user.role === 'admin' ? 'admin' : 'mentor'
+        });
+      } catch (logErr) {
+        console.warn('StudentAccessLog restore write error:', logErr.message);
+      }
+
+      invalidateUserCache(student._id);
+
+      try {
+        require('../sockets/socketHandlers').emitToUser(student._id.toString(), 'account-access-restored', {
+          studentId: student._id,
+          message: `Your explanation letter was approved by ${callerName}. Your student panel is now open!`,
+          by: callerName,
+          timestamp: new Date()
+        });
+      } catch {}
+
+      return res.json({
+        success: true,
+        message: `${student.name}'s letter has been approved and their panel access is now open.`,
+        appeal
+      });
+    }
+
+    // Rejected -> student remains blocked and must upload/submit a revised letter
+    try {
+      require('../sockets/socketHandlers').emitToUser(student._id.toString(), 'disciplinary-appeal-reviewed', {
+        appealId: appeal._id,
+        status: 'rejected',
+        mentorRemarks: appeal.mentorRemarks,
+        reviewedByName: callerName,
+        timestamp: new Date()
+      });
+    } catch {}
+
+    res.json({
+      success: true,
+      message: `${student.name}'s letter was rejected. Their panel remains blocked until a new letter is approved.`,
+      appeal
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+/**
+ * Core daily check & auto-block runner for previous-day unapproved absences.
+ * Safe to call repeatedly (idempotent per student + dateStr).
+ */
+const runPreviousDayAbsenceBlockJob = async ({
+  batchIds = null,
+  triggeredBy = null,
+  dateStr = null,
+  studentIds = null,
+  dryRun = false
+} = {}) => {
+  const targetDateStr = dateStr || getPreviousDayISTDateStr();
+  const batchQuery = { status: 'Active' };
+  if (Array.isArray(batchIds) && batchIds.length > 0) {
+    batchQuery._id = { $in: batchIds };
+  }
+
+  const [batches, attendances, approvedLeaves, workloads] = await Promise.all([
+    Batch.find(batchQuery).select('batchName status startDate endDate').lean(),
+    Attendance.find({ dateStr: targetDateStr }).select('studentId batchId dateStr status isActive isLeave manualOverride onsiteDurationSeconds wfhDurationSeconds').lean(),
+    Leave.find({ status: 'approved' }).select('studentId leaveType date startDate endDate status').lean(),
+    DailyWorkload.find({ dateStr: targetDateStr }).select('batchId clusterKey clusterId dateStr onsiteAllocated onsiteMinHours onsiteMaxHours wfhAllocated wfhMinHours wfhMaxHours').lean()
+  ]);
+
+  if (batches.length === 0) {
+    return { targetDateStr, candidates: [], blockedCount: 0, newlyBlocked: [] };
+  }
+
+  const activeBatchIds = batches.map(b => b._id);
+  const enrollments = await Enrollment.find({
+    batchId: { $in: activeBatchIds },
+    status: { $regex: /^approved$/i }
+  })
+    .populate('clusterId', 'name isDeleted')
+    .select('studentId batchId status createdAt clusterId clusterNameSnapshot')
+    .lean();
+
+  const normalizedEnrollments = enrollments.map(enr => {
+    const cDoc = enr.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
+    return {
+      ...enr,
+      clusterId: cDoc ? cDoc._id : (enr.clusterId && typeof enr.clusterId !== 'object' ? enr.clusterId : null)
+    };
+  });
+
+  const flagged = evaluatePreviousDayUnapprovedAbsences({
+    dateStr: targetDateStr,
+    batches,
+    enrollments: normalizedEnrollments,
+    attendances,
+    approvedLeaves,
+    workloads
+  });
+
+  if (flagged.length === 0) {
+    return { targetDateStr, candidates: [], blockedCount: 0, newlyBlocked: [] };
+  }
+
+  const flaggedIds = flagged.map(f => f.studentId);
+  const studentDocs = await User.find({ _id: { $in: flaggedIds }, role: 'student' });
+  const studentDocMap = new Map(studentDocs.map(s => [s._id.toString(), s]));
+
+  const attByStudentBatch = new Map();
+  const attByStudent = new Map();
+  for (const att of attendances) {
+    if (!att?.studentId) continue;
+    const sId = att.studentId.toString();
+    const bId = normalizeIdStr(att.batchId);
+    if (bId) {
+      attByStudentBatch.set(`${sId}::${bId}`, att);
+    }
+    if (!attByStudent.has(sId)) {
+      attByStudent.set(sId, att);
+    }
+  }
+  const clusterByStudentBatch = new Map();
+  for (const enr of enrollments) {
+    if (!enr?.studentId) continue;
+    const cDoc = enr.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
+    const cName = cDoc ? cDoc.name : (enr.clusterNameSnapshot || '');
+    clusterByStudentBatch.set(`${enr.studentId.toString()}::${normalizeIdStr(enr.batchId)}`, cName);
+  }
+
+  const candidates = flagged
+    .map(entry => {
+      const student = studentDocMap.get(entry.studentId);
+      if (!student) return null;
+      const att = attByStudentBatch.get(`${entry.studentId}::${entry.batchId}`) || attByStudent.get(entry.studentId);
+      const onsiteSeconds = att?.onsiteDurationSeconds || 0;
+      const wfhSeconds = att?.wfhDurationSeconds || 0;
+      const loggedSeconds = onsiteSeconds + wfhSeconds;
+      return {
+        studentId: student._id.toString(),
+        studentName: student.name,
+        rollNumber: student.rollNumber || '',
+        email: student.email || '',
+        batchId: entry.batchId,
+        batchName: entry.batchName,
+        clusterName: clusterByStudentBatch.get(`${entry.studentId}::${entry.batchId}`) || '',
+        dateStr: targetDateStr,
+        isBlocked: Boolean(student.isBlocked),
+        blockType: student.blockType || '',
+        blockedForDateStr: student.blockedForDateStr || '',
+        attendanceStatus: att?.status || 'Absent (No Check-In)',
+        onsiteSeconds,
+        wfhSeconds,
+        loggedSeconds
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
+
+  if (dryRun) {
+    return { targetDateStr, candidates, blockedCount: 0, newlyBlocked: [] };
+  }
+
+  // Filter strictly to mentor-selected studentIds when provided
+  const selectedIdSet = Array.isArray(studentIds) ? new Set(studentIds.map(id => String(id))) : null;
+  const entriesToBlock = selectedIdSet
+    ? flagged.filter(entry => selectedIdSet.has(String(entry.studentId)))
+    : flagged;
+
+  // Respect policy toggles per batch (and global default)
+  const policyCache = new Map();
+  const loadBatchPolicy = async (bId) => {
+    const key = bId || 'global';
+    if (!policyCache.has(key)) {
+      policyCache.set(key, await resolveDisciplinaryPolicy(bId));
+    }
+    return policyCache.get(key);
+  };
+
+  const newlyBlocked = [];
+  const socketHandlers = (() => {
+    try { return require('../sockets/socketHandlers'); } catch { return null; }
+  })();
+  const { autoCheckOutStudent } = (() => {
+    try { return require('./attendanceController'); } catch { return {}; }
+  })();
+
+  for (const entry of entriesToBlock) {
+    const policy = await loadBatchPolicy(entry.batchId);
+    if (policy && policy.autoBlockOnUnapprovedAbsence === false) {
+      continue;
+    }
+
+    const student = studentDocMap.get(entry.studentId);
+    if (!student) continue;
+
+    // Avoid duplicate block for the exact same absent date
+    if (student.isBlocked && student.blockedForDateStr === targetDateStr) {
+      continue;
+    }
+
+    const reasonText = `Absent on ${targetDateStr} without an approved leave application`;
+    student.isBlocked = true;
+    student.blockType = 'unapproved_absence';
+    student.blockedForDateStr = targetDateStr;
+    student.blockReason = reasonText;
+    student.blockedAt = new Date();
+    student.blockedBy = triggeredBy?._id || null;
+    await student.save();
+
+    invalidateUserCache(student._id);
+
+    try {
+      await StudentAccessLog.create({
+        studentId: student._id,
+        studentName: student.name,
+        studentRollNumber: student.rollNumber || '',
+        studentEmail: student.email || '',
+        batchId: entry.batchId || null,
+        batchName: entry.batchName || '',
+        action: 'block',
+        reason: reasonText,
+        performedBy: triggeredBy?._id || student._id,
+        performedByName: triggeredBy?.name || 'Disciplinary Audit',
+        performedByRole: triggeredBy ? (triggeredBy.role === 'admin' ? 'admin' : 'mentor') : 'system'
+      });
+    } catch (logErr) {
+      console.warn('StudentAccessLog absence block error:', logErr.message);
+    }
+
+    if (autoCheckOutStudent) {
+      try { await autoCheckOutStudent(student._id, reasonText); } catch {}
+    }
+
+    if (socketHandlers) {
+      try {
+        socketHandlers.emitToUser(student._id.toString(), 'account-access-restricted', {
+          action: 'block',
+          blockType: 'unapproved_absence',
+          absentDateStr: targetDateStr,
+          reason: reasonText,
+          by: triggeredBy?.role || 'system',
+          byName: triggeredBy?.name || 'Disciplinary Audit',
+          timestamp: new Date()
+        });
+      } catch {}
+    }
+
+    newlyBlocked.push({
+      studentId: student._id.toString(),
+      studentName: student.name,
+      rollNumber: student.rollNumber || '',
+      batchName: entry.batchName,
+      dateStr: targetDateStr
+    });
+  }
+
+  return {
+    targetDateStr,
+    candidates,
+    blockedCount: newlyBlocked.length,
+    newlyBlocked
+  };
+};
+
+const resolveAuthorizedAuditBatchIds = async (reqUser, batchId) => {
+  if (reqUser.role === 'mentor') {
+    const mentorBatches = await Batch.find({
+      $or: [{ mentorId: reqUser._id }, { mentors: reqUser._id }]
+    }).select('_id').lean();
+    const allowedIds = mentorBatches.map(b => b._id.toString());
+
+    if (batchId && batchId !== 'all') {
+      if (!allowedIds.includes(batchId.toString())) {
+        return { forbidden: true, batchIds: null };
+      }
+      return { forbidden: false, batchIds: [batchId] };
+    }
+    return { forbidden: false, batchIds: allowedIds };
+  }
+  if (batchId && batchId !== 'all') {
+    return { forbidden: false, batchIds: [batchId] };
+  }
+  return { forbidden: false, batchIds: null };
+};
+
+// @desc    Preview unapproved absence audit candidates WITHOUT auto-blocking anyone
+// @route   POST /api/disciplinary/audit-absences/preview
+// @access  Private (Mentor / Admin)
+const previewAbsenceCheck = async (req, res) => {
+  try {
+    const { batchId, dateStr } = req.body || {};
+    const scope = await resolveAuthorizedAuditBatchIds(req.user, batchId);
+    if (scope.forbidden) {
+      return res.status(403).json({ message: 'Not authorized to audit this batch.' });
+    }
+
+    const result = await runPreviousDayAbsenceBlockJob({
+      batchIds: scope.batchIds,
+      triggeredBy: req.user,
+      dateStr: dateStr || null,
+      dryRun: true
+    });
+
+    res.json({
+      success: true,
+      targetDateStr: result.targetDateStr,
+      candidates: result.candidates || []
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Block mentor-selected unapproved absent students from Audit Absences list
+// @route   POST /api/disciplinary/run-absence-check
+// @access  Private (Mentor / Admin)
+const triggerAbsenceCheck = async (req, res) => {
+  try {
+    const { batchId, dateStr, studentIds } = req.body || {};
+    if (!Array.isArray(studentIds) || studentIds.length === 0) {
+      return res.status(400).json({ message: 'Please select at least one student to block.' });
+    }
+
+    const scope = await resolveAuthorizedAuditBatchIds(req.user, batchId);
+    if (scope.forbidden) {
+      return res.status(403).json({ message: 'Not authorized to audit this batch.' });
+    }
+
+    const result = await runPreviousDayAbsenceBlockJob({
+      batchIds: scope.batchIds,
+      triggeredBy: req.user,
+      dateStr: dateStr || null,
+      studentIds,
+      dryRun: false
+    });
+
+    res.json({
+      success: true,
+      message: result.blockedCount > 0
+        ? `Blocked ${result.blockedCount} selected student panel(s) for unapproved absence on ${result.targetDateStr}.`
+        : `No new students were blocked for ${result.targetDateStr}.`,
+      ...result
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Bulk unblock/reopen student panels (e.g., clear auto-applied unapproved-absence holds or selected students)
+// @route   POST /api/disciplinary/unblock-students
+// @access  Private (Mentor / Admin)
+const unblockStudentsBulk = async (req, res) => {
+  try {
+    const { batchId, studentIds, blockType, reason } = req.body || {};
+    const scope = await resolveAuthorizedAuditBatchIds(req.user, batchId);
+    if (scope.forbidden) {
+      return res.status(403).json({ message: 'Not authorized to unblock students in this batch.' });
+    }
+
+    const query = { role: 'student', isBlocked: true };
+    if (Array.isArray(studentIds) && studentIds.length > 0) {
+      query._id = { $in: studentIds };
+    } else if (blockType) {
+      query.blockType = blockType;
+    }
+
+    if (scope.batchIds) {
+      const enrollments = await Enrollment.find({
+        batchId: { $in: scope.batchIds },
+        status: { $regex: /^approved$/i }
+      }).select('studentId').lean();
+      const allowedStudentIds = enrollments.map(e => e.studentId);
+      query._id = query._id?.$in
+        ? { $in: query._id.$in.filter(id => allowedStudentIds.some(a => a.toString() === id.toString())) }
+        : { $in: allowedStudentIds };
+    }
+
+    const studentsToUnblock = await User.find(query);
+    if (studentsToUnblock.length === 0) {
+      return res.json({ success: true, unblockedCount: 0, message: 'No matching blocked students found.' });
+    }
+
+    const callerName = req.user.name || (req.user.role === 'admin' ? 'Administrator' : 'Mentor');
+    const effReason = String(reason || `Bulk panel unblock by ${callerName}`).trim();
+    const sIds = studentsToUnblock.map(s => s._id);
+
+    const enrolls = await Enrollment.find({ studentId: { $in: sIds }, status: { $regex: /^approved$/i } })
+      .populate('batchId', 'batchName')
+      .select('studentId batchId')
+      .lean();
+    const batchMetaByStudent = new Map();
+    for (const e of enrolls) {
+      const sid = normalizeIdStr(e.studentId);
+      if (sid && !batchMetaByStudent.has(sid)) {
+        batchMetaByStudent.set(sid, {
+          batchId: e.batchId?._id || e.batchId || null,
+          batchName: e.batchId?.batchName || ''
+        });
+      }
+    }
+
+    const logs = [];
+    for (const student of studentsToUnblock) {
+      const clearWarnings = student.blockType !== 'unapproved_absence';
+      student.isBlocked = false;
+      student.blockType = '';
+      student.blockReason = '';
+      student.blockedForDateStr = '';
+      student.blockedAt = null;
+      student.blockedBy = null;
+      student.tempAccessDateStr = '';
+      student.tempAccessWithoutCheckIn = false;
+      student.tempAccessReason = '';
+      student.tempAccessGrantedBy = null;
+      student.tempAccessGrantedAt = null;
+      if (clearWarnings) {
+        student.activeWarningCount = 0;
+      }
+      await student.save();
+      invalidateUserCache(student._id);
+
+      const bMeta = batchMetaByStudent.get(student._id.toString()) || {};
+      logs.push({
+        studentId: student._id,
+        studentName: student.name,
+        studentRollNumber: student.rollNumber || '',
+        studentEmail: student.email || '',
+        batchId: bMeta.batchId || null,
+        batchName: bMeta.batchName || '',
+        action: 'restore',
+        reason: effReason,
+        performedBy: req.user._id,
+        performedByName: callerName,
+        performedByRole: req.user.role === 'admin' ? 'admin' : 'mentor'
+      });
+    }
+
+    if (logs.length > 0) {
+      try { await StudentAccessLog.insertMany(logs); } catch {}
+    }
+
+    try {
+      const { emitToUser } = require('../sockets/socketHandlers');
+      studentsToUnblock.forEach(s => {
+        emitToUser(s._id.toString(), 'account-access-restored', {
+          studentId: s._id,
+          message: 'Your panel access has been reopened by your mentor/admin.',
+          by: callerName,
+          timestamp: new Date()
+        });
+      });
+    } catch {}
+
+    res.json({
+      success: true,
+      unblockedCount: studentsToUnblock.length,
+      message: `Reopened ${studentsToUnblock.length} blocked student panel(s).`
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+module.exports = {
+  getDisciplinaryRules,
+  updateDisciplinaryRules,
+  resetDisciplinaryRules,
+  getMyDisciplinaryStatus,
+  submitDisciplinaryLetter,
+  issueWarningCard,
+  getDisciplinaryOverview,
+  reviewDisciplinaryAppeal,
+  previewAbsenceCheck,
+  triggerAbsenceCheck,
+  unblockStudentsBulk,
+  runPreviousDayAbsenceBlockJob
+};

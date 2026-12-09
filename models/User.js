@@ -141,15 +141,28 @@ const userSchema = new mongoose.Schema({
 
   // ─── Account Access & Suspension Control ───
   isBlocked: { type: Boolean, default: false },
+  blockType: { type: String, enum: ['', 'warning_limit', 'unapproved_absence', 'manual'], default: '' },
   blockReason: { type: String, default: '' },
+  blockedForDateStr: { type: String, default: '' },
   blockedAt: { type: Date, default: null },
   blockedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+
+  // ─── Disciplinary Warning Card Counters ───
+  activeWarningCount: { type: Number, default: 0 },
+  totalWarningCount: { type: Number, default: 0 },
 
   isSuspended: { type: Boolean, default: false },
   suspendedUntil: { type: Date, default: null },
   suspensionReason: { type: String, default: '' },
   suspendedAt: { type: Date, default: null },
-  suspendedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
+  suspendedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+
+  // ─── Temporary Single-Day Panel Access (Without Check-In) ───
+  tempAccessDateStr: { type: String, default: '' },
+  tempAccessWithoutCheckIn: { type: Boolean, default: false },
+  tempAccessReason: { type: String, default: '' },
+  tempAccessGrantedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  tempAccessGrantedAt: { type: Date, default: null }
 }, {
   timestamps: true
 });

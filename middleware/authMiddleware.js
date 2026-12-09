@@ -1,5 +1,7 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { getISTDateStr } = require('../utils/checkinEligibility');
+const { hasActiveTemporaryAccess } = require('../utils/disciplinaryPolicy');
 
 // Bounded in-memory user lookup cache to eliminate redundant User.findById queries during concurrent bursts
 const userCache = new Map();
@@ -57,18 +59,35 @@ const protect = async (req, res, next) => {
       if (user) {
         // Enforce student panel blocking and temporary suspensions
         if (user.role === 'student') {
-          // 1. Permanent block
-          if (user.isBlocked) {
-            return res.status(403).json({
-              message: `Your student panel access has been blocked by a mentor/admin: ${user.blockReason || 'Disciplinary hold'}`,
-              isBlocked: true,
-              blockReason: user.blockReason,
-              blockedAt: user.blockedAt
-            });
+          const hasTempAccessToday = hasActiveTemporaryAccess(user, getISTDateStr());
+
+          // 1. Disciplinary / Panel Block -> allow ONLY blocked resolution, upload & rules endpoints (unless granted 1-day temp access)
+          if (user.isBlocked && !hasTempAccessToday) {
+            const reqPath = String(req.originalUrl || req.baseUrl || req.path || '').split('?')[0];
+            const isAllowedBlockedEndpoint =
+              reqPath.startsWith('/api/disciplinary') ||
+              reqPath.startsWith('/api/upload') ||
+              reqPath.startsWith('/uploads') ||
+              reqPath.startsWith('/api/uploads') ||
+              reqPath === '/api/auth/profile' ||
+              reqPath === '/api/auth/logout' ||
+              reqPath === '/api/auth/student-access-logs';
+
+            if (!isAllowedBlockedEndpoint) {
+              return res.status(403).json({
+                message: `Your student panel access has been blocked: ${user.blockReason || 'Disciplinary hold'}. Please upload and submit an explanation letter to your mentor to reopen your panel.`,
+                isBlocked: true,
+                blockType: user.blockType || 'manual',
+                blockReason: user.blockReason,
+                blockedAt: user.blockedAt,
+                blockedForDateStr: user.blockedForDateStr || '',
+                activeWarningCount: user.activeWarningCount || 0
+              });
+            }
           }
 
-          // 2. Temporary suspension check
-          if (user.isSuspended && user.suspendedUntil) {
+          // 2. Temporary suspension check (also respects 1-day emergency temp access)
+          if (user.isSuspended && user.suspendedUntil && !hasTempAccessToday) {
             const now = new Date();
             if (new Date(user.suspendedUntil) > now) {
               return res.status(403).json({
