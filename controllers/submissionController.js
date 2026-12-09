@@ -16,8 +16,8 @@ const submitTask = async (req, res) => {
     const { taskId, githubLink, liveLink, remarks, submissionType, textContent, fileUrl, linkUrl, submittedLinks } = req.body;
 
     const task = await Task.findById(taskId);
-    if (!task) {
-      return res.status(404).json({ message: 'Task not submitted: Task could not be found.' });
+    if (!task || task.status === 'draft') {
+      return res.status(404).json({ message: 'Task not submitted: Task could not be found or is still a draft.' });
     }
 
     const validation = validateTaskSubmissionPayload({
@@ -247,7 +247,7 @@ const getSubmissions = async (req, res) => {
       const mentorBatches = await Batch.find({ mentorId: req.user._id }).select('_id').lean();
       const mentorBatchIds = mentorBatches.map(b => b._id);
 
-      let taskQuery = { batchId: { $in: mentorBatchIds } };
+      let taskQuery = { batchId: { $in: mentorBatchIds }, status: { $ne: 'draft' } };
       if (batchId) {
         taskQuery.batchId = batchId;
       }
@@ -264,7 +264,7 @@ const getSubmissions = async (req, res) => {
       const Enrollment = require('../models/Enrollment');
       
       const [tasksInBatch, batchEnrollments] = await Promise.all([
-        Task.find({ batchId }).select('_id').lean(),
+        Task.find({ batchId, status: { $ne: 'draft' } }).select('_id').lean(),
         Enrollment.find({ batchId, status: { $regex: /^approved$/i } }).select('studentId').lean()
       ]);
       

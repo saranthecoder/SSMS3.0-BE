@@ -229,7 +229,7 @@ const getBatchReport = async (req, res) => {
     const studentIds = students.map(s => s._id);
 
     // 2. Get all tasks for this batch
-    const tasks = await Task.find({ batchId }).sort({ createdAt: 1 }).lean();
+    const tasks = await Task.find({ batchId, status: { $ne: 'draft' } }).sort({ createdAt: 1 }).lean();
     const taskIds = tasks.map(t => t._id);
 
     // 4. Get all mock drives for this batch

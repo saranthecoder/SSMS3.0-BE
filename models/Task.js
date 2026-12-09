@@ -29,11 +29,19 @@ const taskSchema = new mongoose.Schema({
   },
   dueDate: {
     type: Date,
-    required: [true, 'Please add a due date']
+    required: [function() { return this.status !== 'draft'; }, 'Please add a due date'],
+    default: null
   },
   maxMarks: {
     type: Number,
-    required: [true, 'Please add maximum marks']
+    required: [function() { return this.status !== 'draft'; }, 'Please add maximum marks'],
+    default: 10
+  },
+  status: {
+    type: String,
+    enum: ['published', 'draft'],
+    default: 'published',
+    index: true
   },
   batchId: {
     type: mongoose.Schema.ObjectId,
@@ -66,6 +74,7 @@ const taskSchema = new mongoose.Schema({
 });
 
 taskSchema.index({ batchId: 1, createdAt: -1 });
+taskSchema.index({ batchId: 1, status: 1, createdAt: -1 });
 taskSchema.index({ batchId: 1, clusterId: 1, createdAt: -1 });
 taskSchema.index({ batchId: 1, scheduledAt: 1 });
 taskSchema.index({ createdAt: -1 });

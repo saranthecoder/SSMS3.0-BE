@@ -966,7 +966,7 @@ const computeBatchPerformanceReports = async ({
     Leave.find({ studentId: { $in: studentIds }, status: 'approved', startDate: { $lte: endDate } })
       .select('studentId leaveType startDate endDate')
       .lean(),
-    Task.find({ batchId, createdAt: { $lte: endDt } })
+    Task.find({ batchId, status: { $ne: 'draft' }, createdAt: { $lte: endDt } })
       .select('_id title batchId clusterId clusterNameSnapshot category scheduledAt createdAt dueDate maxMarks')
       .lean(),
     Leetcode.find({ batchId, createdAt: { $lte: endDt } })

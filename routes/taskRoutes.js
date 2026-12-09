@@ -5,6 +5,7 @@ const {
   getTasks,
   getTaskById,
   updateTask,
+  cloneTask,
   deleteTask,
   getBatchTrackerData,
   toggleTaskSubmission,
@@ -27,6 +28,8 @@ router.route('/tracker/:batchId')
 router.route('/')
   .get(protect, getTasks)
   .post(protect, mentorOrAdmin, createTask);
+
+router.post('/:id/clone', protect, mentorOrAdmin, cloneTask);
 
 router.route('/:id')
   .get(protect, getTaskById)

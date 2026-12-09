@@ -690,6 +690,7 @@ const getTodayAccess = async (req, res) => {
       batchId
         ? Task.find({
             batchId,
+            status: { $ne: 'draft' },
             $expr: {
               $lt: [{ $ifNull: ['$scheduledAt', '$createdAt'] }, todayStartIST]
             }

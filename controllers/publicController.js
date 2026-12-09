@@ -16,6 +16,7 @@ const MonitorAccess = require('../models/MonitorAccess');
 const StudentAccessLog = require('../models/StudentAccessLog');
 const SyllabusTrack = require('../models/SyllabusTrack');
 const StudentReport = require('../models/StudentReport');
+const Note = require('../models/Note');
 const { fetchLatestReportSummaries } = require('../services/reportAnalyticsService');
 
 // Short-lived per-student verify cache + in-flight deduplication
@@ -248,7 +249,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
     let scopedBatchStudentIds = [];
     if (isRestrictedScope) {
       const [scopedTasksPre, scopedEnrollmentsPre, scopedUsersPre] = await Promise.all([
-        Task.find({ batchId: { $in: allowedBatchIds } }).select('_id').lean(),
+        Task.find({ batchId: { $in: allowedBatchIds }, status: { $ne: 'draft' } }).select('_id').lean(),
         Enrollment.find({ batchId: { $in: allowedBatchIds }, status: 'approved' }).select('studentId').lean(),
         User.find({ batchId: { $in: allowedBatchIds }, role: 'student' }).select('_id').lean()
       ]);
@@ -260,7 +261,9 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       scopedBatchStudentIds = [...new Set(studentIdStrings)];
     }
 
-    const taskQuery = isRestrictedScope ? { batchId: { $in: allowedBatchIds } } : {};
+    const taskQuery = isRestrictedScope
+      ? { batchId: { $in: allowedBatchIds }, status: { $ne: 'draft' } }
+      : { status: { $ne: 'draft' } };
     const submissionQuery = isRestrictedScope
       ? {
           $or: [
@@ -1130,6 +1133,10 @@ const getMonitorDashboardData = async (req, res) => {
 
 const allocatedResourcesCacheMap = new Map();
 
+const invalidateAllocatedResourcesCache = () => {
+  allocatedResourcesCacheMap.clear();
+};
+
 // @desc    Get all allocated tasks, projects and leetcode problems (optionally scoped to a specific batch)
 // @route   GET /api/public/allocated-resources
 // @access  Public
@@ -1189,11 +1196,19 @@ const getAllocatedResources = async (req, res) => {
       }
     }
 
-    const [tasksRaw, leetcodeRaw, allBatches] = await Promise.all([
-      Task.find(taskQuery)
+    const noteQuery = targetBatch
+      ? { $or: [{ batchId: targetBatch._id }, { batchId: null }, { batchId: { $exists: false } }] }
+      : {};
+
+    const [tasksRaw, leetcodeRaw, notesRaw, allBatches] = await Promise.all([
+      Task.find({ ...taskQuery, status: { $ne: 'draft' } })
         .sort({ createdAt: -1 })
         .lean(),
       Leetcode.find(leetcodeQuery)
+        .sort({ createdAt: -1 })
+        .lean(),
+      Note.find(noteQuery)
+        .populate('uploadedBy', 'name')
         .sort({ createdAt: -1 })
         .lean(),
       Batch.find().select('batchName panelName status').lean()
@@ -1202,10 +1217,12 @@ const getAllocatedResources = async (req, res) => {
     const batchMap = new Map(allBatches.map(b => [b._id.toString(), { _id: b._id, batchName: b.batchName, panelName: b.panelName }]));
     const tasks = tasksRaw.map(t => ({ ...t, batchId: t.batchId ? (batchMap.get(t.batchId.toString()) || t.batchId) : null }));
     const leetcodeProblems = leetcodeRaw.map(lp => ({ ...lp, batchId: lp.batchId ? (batchMap.get(lp.batchId.toString()) || lp.batchId) : null }));
+    const notes = notesRaw.map(n => ({ ...n, batchId: n.batchId ? (batchMap.get(n.batchId.toString()) || n.batchId) : null }));
 
     const payload = {
       tasks,
       leetcodeProblems,
+      notes,
       batches: allBatches,
       selectedBatch: targetBatch || null
     };
@@ -1271,5 +1288,6 @@ module.exports = {
   getPublicReportById,
   prewarmMonitorDashboard,
   invalidateMonitorCache,
+  invalidateAllocatedResourcesCache,
   getAllocatedResources
 };

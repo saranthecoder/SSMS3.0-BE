@@ -2,6 +2,18 @@ const Note = require('../models/Note');
 const Enrollment = require('../models/Enrollment');
 const { getApprovedBatchIds } = require('../utils/studentBatchCache');
 
+const invalidatePublicNotesCache = () => {
+  notesCache.clear();
+  try {
+    const { invalidateAllocatedResourcesCache } = require('./publicController');
+    if (typeof invalidateAllocatedResourcesCache === 'function') {
+      invalidateAllocatedResourcesCache();
+    }
+  } catch (err) {
+    // Ignore circular/optional cache invalidation failure
+  }
+};
+
 const notesCache = new Map();
 const NOTES_CACHE_TTL_MS = 30000; // 30 seconds
 
@@ -109,7 +121,7 @@ const addNote = async (req, res) => {
       .populate('batchId', 'name batchName')
       .populate('uploadedBy', 'name');
 
-    notesCache.clear();
+    invalidatePublicNotesCache();
     res.status(201).json(populatedNote);
   } catch (error) {
     res.status(400).json({ message: error.message });
@@ -150,6 +162,7 @@ const editNote = async (req, res) => {
       .populate('batchId', 'name batchName')
       .populate('uploadedBy', 'name');
 
+    invalidatePublicNotesCache();
     res.json(populatedNote);
   } catch (error) {
     res.status(400).json({ message: error.message });
@@ -168,6 +181,7 @@ const deleteNote = async (req, res) => {
       return res.status(404).json({ message: 'Note not found' });
     }
 
+    invalidatePublicNotesCache();
     res.json({ message: 'Note deleted successfully', id });
   } catch (error) {
     res.status(500).json({ message: error.message });

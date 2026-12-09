@@ -49,9 +49,10 @@ const getLeaderboardData = async (batchId) => {
     .populate('clusterId', 'name color isDeleted')
     .lean();
   
-  // Fetch tasks belonging to this batch
+  // Fetch tasks belonging to this batch (excluding drafts)
   const tasks = await Task.find({
     batchId,
+    status: { $ne: 'draft' },
     $or: [
       { scheduledAt: { $exists: false } },
       { scheduledAt: null },
@@ -235,6 +236,7 @@ const getStudentAnalytics = async (req, res) => {
       ] = await Promise.all([
         Task.find({
           batchId: { $in: batchIds },
+          status: { $ne: 'draft' },
           $or: [
             { scheduledAt: { $exists: false } },
             { scheduledAt: null },
@@ -253,6 +255,7 @@ const getStudentAnalytics = async (req, res) => {
         }),
         Task.find({
           batchId: { $in: batchIds },
+          status: { $ne: 'draft' },
           $or: [
             { scheduledAt: { $exists: false } },
             { scheduledAt: null },
@@ -436,6 +439,7 @@ const getStudentAnalytics = async (req, res) => {
     ] = await Promise.all([
       Task.find({
         batchId: { $in: batchIds },
+        status: { $ne: 'draft' },
         $or: [
           { scheduledAt: { $exists: false } },
           { scheduledAt: null },
@@ -457,6 +461,7 @@ const getStudentAnalytics = async (req, res) => {
       Leave.findOne({ studentId }).sort({ createdAt: -1 }).select('date startDate endDate leaveType startTime endTime reason status createdAt').lean(),
       Task.find({
         batchId: { $in: batchIds },
+        status: { $ne: 'draft' },
         $or: [
           { scheduledAt: { $exists: false } },
           { scheduledAt: null },
@@ -869,7 +874,7 @@ const getAdminDashboardStats = async (req, res) => {
       targetBatchIds = [batchId];
     }
 
-    let taskFilter = {};
+    let taskFilter = { status: { $ne: 'draft' } };
     let studentFilter = { role: 'student' };
     let batchFilter = {};
 
@@ -1183,7 +1188,7 @@ const getBatchAnalytics = async (req, res) => {
 
     const [enrollmentsCount, tasks] = await Promise.all([
       Enrollment.countDocuments({ batchId, status: 'approved' }),
-      Task.find({ batchId }).select('_id').lean()
+      Task.find({ batchId, status: { $ne: 'draft' } }).select('_id').lean()
     ]);
 
     const taskIds = tasks.map(t => t._id);
@@ -1236,7 +1241,7 @@ const getActivityLogs = async (req, res) => {
           { path: 'taskId', select: 'title' }
         ]
       }).lean(),
-      Task.find().sort({ createdAt: -1 }).limit(30).populate('batchId', 'batchName').lean(),
+      Task.find({ status: { $ne: 'draft' } }).sort({ createdAt: -1 }).limit(30).populate('batchId', 'batchName').lean(),
       StudentAccessLog.find().sort({ createdAt: -1 }).limit(30).lean()
     ]);
 

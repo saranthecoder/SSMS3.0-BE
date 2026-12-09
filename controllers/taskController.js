@@ -34,12 +34,79 @@ const parseToUTC = (dateInput) => {
   return new Date(dateInput);
 };
 
-// @desc    Create a task
+const emitPublishedTaskNotifications = async ({ tasks = [], batchId, userName = 'Mentor' }) => {
+  const now = new Date();
+  const immediateTasks = (tasks || []).filter(
+    t => t && t.status !== 'draft' && (!t.scheduledAt || new Date(t.scheduledAt) <= now)
+  );
+  if (immediateTasks.length === 0) return;
+
+  try {
+    const bId = batchId || immediateTasks[0].batchId;
+    const enrollQuery = { status: 'approved' };
+    if (bId) enrollQuery.batchId = bId;
+
+    const enrollments = await Enrollment.find(enrollQuery).select('studentId clusterId').lean();
+    const batchWide = immediateTasks.some(t => !t.clusterId);
+    const targetClusterSet = new Set(immediateTasks.map(t => normalizeIdStr(t.clusterId)).filter(Boolean));
+    const firstTask = immediateTasks[0];
+    const taskPayload = {
+      taskId: firstTask._id,
+      title: immediateTasks.length > 1 ? `${immediateTasks.length} New Tasks Assigned` : firstTask.title,
+      dueDate: firstTask.dueDate,
+      maxMarks: firstTask.maxMarks,
+      category: firstTask.category,
+      batchId: bId,
+      clusterId: firstTask.clusterId || null,
+      clusterName: firstTask.clusterNameSnapshot || '',
+      createdBy: userName,
+      createdAt: firstTask.createdAt
+    };
+
+    if (batchWide) {
+      if (bId) {
+        socketHandlers.emitToBatch(bId.toString(), 'new-task-assigned', taskPayload);
+      } else {
+        socketHandlers.emitToAll('new-task-assigned', taskPayload);
+      }
+    }
+    enrollments.forEach(e => {
+      if (!e.studentId) return;
+      if (batchWide || targetClusterSet.has(normalizeIdStr(e.clusterId))) {
+        socketHandlers.emitToUser(e.studentId.toString(), 'new-task-assigned', taskPayload);
+      }
+    });
+  } catch (notifErr) {
+    console.warn('Real-time task notification error:', notifErr.message);
+  }
+};
+
+// @desc    Create a task (published, scheduled, or saved as draft)
 // @route   POST /api/tasks
-// @access  Private/Admin
+// @access  Private (Mentor/Admin)
 const createTask = async (req, res) => {
   try {
-    const { title, description, dueDate, maxMarks, batchId, clusterId, taskType, fileUrl, linkUrl, category, scheduledAt, requiredLinks } = req.body;
+    const {
+      title,
+      description,
+      dueDate,
+      maxMarks,
+      batchId,
+      clusterId,
+      taskType,
+      fileUrl,
+      linkUrl,
+      category,
+      scheduledAt,
+      requiredLinks,
+      status
+    } = req.body;
+
+    const normalizedStatus = status === 'draft' ? 'draft' : 'published';
+    const parsedDue = dueDate ? parseToUTC(dueDate) : null;
+    if (normalizedStatus !== 'draft' && (!parsedDue || isNaN(parsedDue.getTime()))) {
+      return res.status(400).json({ message: 'Please provide a valid deadline / due date.' });
+    }
 
     let resolvedClusterId = null;
     let clusterNameSnapshot = '';
@@ -52,6 +119,7 @@ const createTask = async (req, res) => {
       clusterNameSnapshot = cluster.name;
     }
 
+    const parsedMarks = Number(maxMarks);
     const task = await Task.create({
       title,
       description,
@@ -59,8 +127,9 @@ const createTask = async (req, res) => {
       fileUrl,
       linkUrl,
       category: category || 'General',
-      dueDate: parseToUTC(dueDate),
-      maxMarks,
+      dueDate: (parsedDue && !isNaN(parsedDue.getTime())) ? parsedDue : null,
+      maxMarks: parsedMarks > 0 ? parsedMarks : 10,
+      status: normalizedStatus,
       batchId,
       clusterId: resolvedClusterId,
       clusterNameSnapshot,
@@ -69,44 +138,13 @@ const createTask = async (req, res) => {
       requiredLinks: requiredLinks || []
     });
 
-    // Invalidate student analytics cache immediately
-    invalidateStudentAnalyticsCache();
-
-    // Instant real-time task assignment notification to matching enrolled students
-    try {
-      const taskPayload = {
-        taskId: task._id,
-        title: task.title,
-        dueDate: task.dueDate,
-        maxMarks: task.maxMarks,
-        category: task.category,
+    if (normalizedStatus !== 'draft') {
+      invalidateStudentAnalyticsCache();
+      await emitPublishedTaskNotifications({
+        tasks: [task],
         batchId: task.batchId,
-        clusterId: resolvedClusterId,
-        clusterName: clusterNameSnapshot,
-        createdBy: req.user?.name || 'Administrator',
-        createdAt: task.createdAt
-      };
-
-      const enrollQuery = { status: 'approved' };
-      if (task.batchId) enrollQuery.batchId = task.batchId;
-      if (resolvedClusterId) enrollQuery.clusterId = resolvedClusterId;
-
-      if (!resolvedClusterId) {
-        if (task.batchId) {
-          socketHandlers.emitToBatch(task.batchId.toString(), 'new-task-assigned', taskPayload);
-        } else {
-          socketHandlers.emitToAll('new-task-assigned', taskPayload);
-        }
-      }
-
-      const enrollments = await Enrollment.find(enrollQuery).select('studentId').lean();
-      enrollments.forEach(e => {
-        if (e.studentId) {
-          socketHandlers.emitToUser(e.studentId.toString(), 'new-task-assigned', taskPayload);
-        }
+        userName: req.user?.name || 'Administrator'
       });
-    } catch (notifErr) {
-      console.warn('Real-time task notification error:', notifErr.message);
     }
 
     const populatedTask = await Task.findById(task._id)
@@ -119,12 +157,12 @@ const createTask = async (req, res) => {
   }
 };
 
-// @desc    Get all tasks (optionally filter by batchId & clusterId)
+// @desc    Get all tasks (optionally filter by batchId, clusterId, & status)
 // @route   GET /api/tasks
 // @access  Private
 const getTasks = async (req, res) => {
   try {
-    const { batchId, clusterId } = req.query;
+    const { batchId, clusterId, status } = req.query;
     let query = {};
     let studentEnrollments = [];
 
@@ -146,13 +184,21 @@ const getTasks = async (req, res) => {
         .lean();
       const myBatchIds = studentEnrollments.map(e => e.batchId);
       query.batchId = { $in: myBatchIds };
+      query.status = { $ne: 'draft' };
     }
 
-    if (req.user.role !== 'student' && clusterId && clusterId !== 'all') {
-      if (clusterId === 'batch' || clusterId === 'unassigned') {
-        query.clusterId = null;
-      } else {
-        query.clusterId = clusterId;
+    if (req.user.role !== 'student') {
+      if (status === 'draft') {
+        query.status = 'draft';
+      } else if (status === 'published') {
+        query.status = { $ne: 'draft' };
+      }
+      if (clusterId && clusterId !== 'all') {
+        if (clusterId === 'batch' || clusterId === 'unassigned') {
+          query.clusterId = null;
+        } else {
+          query.clusterId = clusterId;
+        }
       }
     }
 
@@ -226,6 +272,9 @@ const getTaskById = async (req, res) => {
     const task = await Task.findById(req.params.id).populate('batchId', 'batchName').lean();
 
     if (task) {
+      if (req.user.role === 'student' && task.status === 'draft') {
+        return res.status(404).json({ message: 'Task not found' });
+      }
       const isLocked = req.user.role === 'student' && task.scheduledAt && new Date(task.scheduledAt) > new Date();
       if (isLocked) {
         return res.json({
@@ -253,11 +302,17 @@ const getTaskById = async (req, res) => {
   }
 };
 
-// @desc    Update a task
+// @desc    Update a task (including publishing a draft)
 // @route   PUT /api/tasks/:id
-// @access  Private/Admin
+// @access  Private (Mentor/Admin)
 const updateTask = async (req, res) => {
   try {
+    const existing = await Task.findById(req.params.id);
+    if (!existing) {
+      return res.status(404).json({ message: 'Task not found' });
+    }
+
+    const wasDraft = existing.status === 'draft';
     const updateData = { ...req.body };
     if (typeof updateData.description === 'string') {
       const strippedDesc = updateData.description.replace(/<[^>]*>/g, '').trim().toLowerCase();
@@ -265,14 +320,17 @@ const updateTask = async (req, res) => {
         delete updateData.description;
       }
     }
+    if (updateData.status !== undefined) {
+      updateData.status = updateData.status === 'draft' ? 'draft' : 'published';
+    }
     if (updateData.dueDate !== undefined) {
-      updateData.dueDate = parseToUTC(updateData.dueDate);
+      updateData.dueDate = updateData.dueDate ? parseToUTC(updateData.dueDate) : null;
     }
     if (updateData.scheduledAt !== undefined) {
-      updateData.scheduledAt = parseToUTC(updateData.scheduledAt);
+      updateData.scheduledAt = updateData.scheduledAt ? parseToUTC(updateData.scheduledAt) : null;
     }
     if (updateData.clusterId !== undefined) {
-      if (!updateData.clusterId || updateData.clusterId === 'all' || updateData.clusterId === 'batch') {
+      if (!updateData.clusterId || ['all', 'batch', 'common'].includes(String(updateData.clusterId).toLowerCase())) {
         updateData.clusterId = null;
         updateData.clusterNameSnapshot = '';
       } else {
@@ -284,17 +342,147 @@ const updateTask = async (req, res) => {
       }
     }
 
+    const effectiveStatus = updateData.status || existing.status || 'published';
+    const effectiveDue = updateData.dueDate !== undefined ? updateData.dueDate : existing.dueDate;
+    if (effectiveStatus !== 'draft' && (!effectiveDue || isNaN(new Date(effectiveDue).getTime()))) {
+      return res.status(400).json({ message: 'Deadline / due date is required to publish a task.' });
+    }
+
     const task = await Task.findByIdAndUpdate(req.params.id, updateData, {
       new: true,
       runValidators: true
     });
 
     if (task) {
-      invalidateStudentAnalyticsCache();
+      if (effectiveStatus !== 'draft') {
+        invalidateStudentAnalyticsCache();
+        if (wasDraft) {
+          await emitPublishedTaskNotifications({
+            tasks: [task],
+            batchId: task.batchId,
+            userName: req.user?.name || 'Mentor'
+          });
+        }
+      }
       res.json(task);
     } else {
       res.status(404).json({ message: 'Task not found' });
     }
+  } catch (error) {
+    res.status(400).json({ message: error.message });
+  }
+};
+
+// @desc    Clone an existing task (optionally into a target batch/cluster or saved as draft)
+// @route   POST /api/tasks/:id/clone
+// @access  Private (Mentor/Admin)
+const cloneTask = async (req, res) => {
+  try {
+    const source = await Task.findById(req.params.id).lean();
+    if (!source) {
+      return res.status(404).json({ message: 'Source task not found.' });
+    }
+
+    const {
+      batchId: rawBatchId,
+      clusterId: rawClusterId,
+      title: rawTitle,
+      status: rawStatus,
+      dueDate: rawDueDate,
+      scheduledAt: rawScheduledAt,
+      maxMarks: rawMaxMarks,
+      category: rawCategory
+    } = req.body || {};
+
+    const targetBatchId = rawBatchId || source.batchId;
+    let resolvedClusterId = null;
+    let clusterNameSnapshot = '';
+
+    const candidateClusterId = rawClusterId !== undefined ? rawClusterId : source.clusterId;
+    if (candidateClusterId && !['all', 'batch', 'common'].includes(String(candidateClusterId).toLowerCase())) {
+      const cl = await Cluster.findOne({ _id: candidateClusterId, batchId: targetBatchId, isDeleted: false })
+        .select('name')
+        .lean();
+      if (cl) {
+        resolvedClusterId = cl._id;
+        clusterNameSnapshot = cl.name;
+      }
+    }
+
+    const normalizedStatus = rawStatus === 'published' ? 'published' : 'draft';
+    const parsedDue = rawDueDate !== undefined
+      ? (rawDueDate ? parseToUTC(rawDueDate) : null)
+      : (source.dueDate ? new Date(source.dueDate) : null);
+
+    if (normalizedStatus !== 'draft' && (!parsedDue || isNaN(parsedDue.getTime()))) {
+      return res.status(400).json({ message: 'Deadline / due date is required when publishing cloned task.' });
+    }
+
+    let finalTitle = String(rawTitle || '').trim();
+    if (!finalTitle) {
+      const Batch = require('../models/Batch');
+      let effectiveCfg = req.user?.taskSequenceConfig;
+      if (!effectiveCfg?.anchorDateStr && targetBatchId) {
+        const b = await Batch.findById(targetBatchId).populate('mentorId', 'taskSequenceConfig').lean();
+        if (b?.mentorId?.taskSequenceConfig?.anchorDateStr) {
+          effectiveCfg = b.mentorId.taskSequenceConfig;
+        }
+      }
+      const resolved = resolveEffectiveWeekAndDay(effectiveCfg || {});
+      const [clusters, dayTasks] = await Promise.all([
+        Cluster.find({ batchId: targetBatchId, isDeleted: false }).select('_id name').lean(),
+        Task.find({
+          batchId: targetBatchId,
+          title: new RegExp(`^W${resolved.week}D${resolved.day}T\\d+`, 'i')
+        }).select('title clusterId clusterNameSnapshot').lean()
+      ]);
+      const { nextNumbers } = computeNextTaskNumbers({
+        tasks: dayTasks,
+        clusters,
+        week: resolved.week,
+        day: resolved.day
+      });
+      const streamKey = resolvedClusterId ? String(resolvedClusterId) : 'common';
+      finalTitle = buildSequentialTaskTitle({
+        week: resolved.week,
+        day: resolved.day,
+        taskNumber: nextNumbers[streamKey] || 1,
+        clusterName: clusterNameSnapshot
+      });
+    }
+
+    const cloned = await Task.create({
+      title: finalTitle.slice(0, 100),
+      description: source.description || '',
+      taskType: source.taskType || 'text',
+      fileUrl: source.fileUrl || '',
+      linkUrl: source.linkUrl || '',
+      category: rawCategory || source.category || 'General',
+      dueDate: parsedDue,
+      maxMarks: Number(rawMaxMarks) > 0 ? Number(rawMaxMarks) : (source.maxMarks || 10),
+      status: normalizedStatus,
+      batchId: targetBatchId,
+      clusterId: resolvedClusterId,
+      clusterNameSnapshot,
+      createdBy: req.user._id,
+      scheduledAt: rawScheduledAt !== undefined ? parseToUTC(rawScheduledAt) : (source.scheduledAt || null),
+      requiredLinks: Array.isArray(source.requiredLinks) ? source.requiredLinks : []
+    });
+
+    if (normalizedStatus !== 'draft') {
+      invalidateStudentAnalyticsCache();
+      await emitPublishedTaskNotifications({
+        tasks: [cloned],
+        batchId: cloned.batchId,
+        userName: req.user?.name || 'Mentor'
+      });
+    }
+
+    const populated = await Task.findById(cloned._id)
+      .populate('batchId', 'batchName')
+      .populate('clusterId', 'name color isDeleted')
+      .lean();
+    res.status(201).json(populated || cloned);
   } catch (error) {
     res.status(400).json({ message: error.message });
   }
@@ -347,7 +535,7 @@ const getBatchTrackerData = async (req, res) => {
 
     const Leetcode = require('../models/Leetcode');
 
-    let taskQuery = { batchId };
+    let taskQuery = { batchId, status: { $ne: 'draft' } };
     let leetcodeQuery = { batchId };
     if (req.user.role === 'student') {
       const scheduleFilter = [
@@ -579,7 +767,7 @@ const parseGoogleSheet = async (req, res) => {
 // @access  Private (Mentor/Admin)
 const bulkCreateTasks = async (req, res) => {
   try {
-    const { batchId, clusterId: defaultClusterId, tasks: taskItems } = req.body;
+    const { batchId, clusterId: defaultClusterId, tasks: taskItems, status: batchStatus } = req.body;
     if (!batchId) {
       return res.status(400).json({ message: 'batchId is required.' });
     }
@@ -616,7 +804,9 @@ const bulkCreateTasks = async (req, res) => {
       ? clusterById.get(defaultClusterId.toString()) || null
       : null;
 
-    const docs = [];
+    const defaultStatus = batchStatus === 'draft' ? 'draft' : 'published';
+    const docsToInsert = [];
+    const docsToUpdate = [];
     const errors = [];
 
     taskItems.forEach((item, index) => {
@@ -626,8 +816,16 @@ const bulkCreateTasks = async (req, res) => {
         return;
       }
 
-      const parsedDue = parseToUTC(item.dueDate);
-      if (!parsedDue || isNaN(parsedDue.getTime())) {
+      const rowStatus = item.status === 'draft'
+        ? 'draft'
+        : (item.status === 'published' ? 'published' : defaultStatus);
+
+      const parsedDue = item.dueDate ? parseToUTC(item.dueDate) : null;
+      if (rowStatus !== 'draft' && (!parsedDue || isNaN(parsedDue.getTime()))) {
+        errors.push(`Row ${index + 1} ("${title}"): Invalid deadline / dueDate.`);
+        return;
+      }
+      if (item.dueDate && (!parsedDue || isNaN(parsedDue.getTime()))) {
         errors.push(`Row ${index + 1} ("${title}"): Invalid deadline / dueDate.`);
         return;
       }
@@ -677,69 +875,69 @@ const bulkCreateTasks = async (req, res) => {
         }
       }
 
-      docs.push({
+      const payload = {
         title,
         description: (item.description || '').toString().trim(),
         taskType: matchedType,
         category: matchedCat,
         fileUrl: item.fileUrl || '',
         linkUrl: item.linkUrl || '',
-        dueDate: parsedDue,
-        maxMarks: Number(item.maxMarks) > 0 ? Number(item.maxMarks) : 100,
+        dueDate: (parsedDue && !isNaN(parsedDue.getTime())) ? parsedDue : null,
+        maxMarks: Number(item.maxMarks) > 0 ? Number(item.maxMarks) : 10,
+        status: rowStatus,
         batchId,
         clusterId: rowCluster ? rowCluster._id : null,
         clusterNameSnapshot: rowCluster ? rowCluster.name : '',
         createdBy: req.user._id,
         scheduledAt: parsedSched,
         requiredLinks: reqLinks
-      });
+      };
+
+      if (item.existingTaskId) {
+        docsToUpdate.push({ existingTaskId: item.existingTaskId, payload });
+      } else {
+        docsToInsert.push(payload);
+      }
     });
 
-    if (errors.length > 0 && docs.length === 0) {
+    if (errors.length > 0 && docsToInsert.length === 0 && docsToUpdate.length === 0) {
       return res.status(400).json({ message: errors[0], errors });
     }
 
-    const createdTasks = await Task.insertMany(docs);
-    invalidateStudentAnalyticsCache();
+    const updatedTasks = [];
+    for (const { existingTaskId, payload } of docsToUpdate) {
+      const { createdBy: _ignoreCreator, ...mutableFields } = payload;
+      const upd = await Task.findOneAndUpdate(
+        { _id: existingTaskId, batchId },
+        { $set: mutableFields },
+        { new: true, runValidators: true }
+      );
+      if (upd) updatedTasks.push(upd);
+    }
 
-    // Notify students immediately ONLY for tasks that are already unlocked (not future-scheduled), scoped per cluster
-    const now = new Date();
-    const immediateTasks = createdTasks.filter(t => !t.scheduledAt || new Date(t.scheduledAt) <= now);
-    if (immediateTasks.length > 0) {
-      try {
-        const enrollments = await Enrollment.find({ batchId, status: 'approved' }).select('studentId clusterId').lean();
-        const batchWide = immediateTasks.some(t => !t.clusterId);
-        const targetClusterSet = new Set(immediateTasks.map(t => normalizeIdStr(t.clusterId)).filter(Boolean));
-        const firstTask = immediateTasks[0];
-        const taskPayload = {
-          taskId: firstTask._id,
-          title: immediateTasks.length > 1 ? `${immediateTasks.length} New Tasks Assigned` : firstTask.title,
-          dueDate: firstTask.dueDate,
-          maxMarks: firstTask.maxMarks,
-          category: firstTask.category,
-          batchId,
-          clusterId: firstTask.clusterId || null,
-          createdBy: req.user?.name || 'Mentor',
-          createdAt: firstTask.createdAt
-        };
-        if (batchWide) {
-          socketHandlers.emitToBatch(batchId.toString(), 'new-task-assigned', taskPayload);
-        }
-        enrollments.forEach(e => {
-          if (!e.studentId) return;
-          if (batchWide || targetClusterSet.has(normalizeIdStr(e.clusterId))) {
-            socketHandlers.emitToUser(e.studentId.toString(), 'new-task-assigned', taskPayload);
-          }
-        });
-      } catch (sockErr) {}
+    const insertedTasks = docsToInsert.length > 0 ? await Task.insertMany(docsToInsert) : [];
+    const allSavedTasks = [...insertedTasks, ...updatedTasks];
+    const publishedTasks = allSavedTasks.filter(t => t.status !== 'draft');
+
+    if (publishedTasks.length > 0) {
+      invalidateStudentAnalyticsCache();
+      await emitPublishedTaskNotifications({
+        tasks: publishedTasks,
+        batchId,
+        userName: req.user?.name || 'Mentor'
+      });
     }
 
     res.status(201).json({
       success: true,
-      createdCount: createdTasks.length,
+      createdCount: allSavedTasks.length,
+      insertedCount: insertedTasks.length,
+      updatedCount: updatedTasks.length,
+      draftCount: allSavedTasks.filter(t => t.status === 'draft').length,
+      publishedCount: publishedTasks.length,
       skippedCount: errors.length,
       errors,
-      tasks: createdTasks
+      tasks: allSavedTasks
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -847,6 +1045,7 @@ module.exports = {
   getTasks,
   getTaskById,
   updateTask,
+  cloneTask,
   deleteTask,
   getBatchTrackerData,
   toggleTaskSubmission,
