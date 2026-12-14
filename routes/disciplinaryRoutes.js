@@ -11,7 +11,9 @@ const {
   reviewDisciplinaryAppeal,
   previewAbsenceCheck,
   triggerAbsenceCheck,
-  unblockStudentsBulk
+  unblockStudentsBulk,
+  previewWarningPoolDistribution,
+  distributeWarningPool
 } = require('../controllers/disciplinaryController');
 const { protect, mentorOrAdmin } = require('../middleware/authMiddleware');
 
@@ -24,6 +26,8 @@ router.post('/submit-letter', protect, submitDisciplinaryLetter);
 
 router.post('/warnings', protect, mentorOrAdmin, issueWarningCard);
 router.get('/overview', protect, mentorOrAdmin, getDisciplinaryOverview);
+router.get('/warning-pool/preview', protect, mentorOrAdmin, previewWarningPoolDistribution);
+router.post('/warning-pool/distribute', protect, mentorOrAdmin, distributeWarningPool);
 router.put('/appeals/:id/review', protect, mentorOrAdmin, reviewDisciplinaryAppeal);
 router.post('/audit-absences/preview', protect, mentorOrAdmin, previewAbsenceCheck);
 router.post('/run-absence-check', protect, mentorOrAdmin, triggerAbsenceCheck);

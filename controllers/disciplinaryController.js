@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const Batch = require('../models/Batch');
 const Enrollment = require('../models/Enrollment');
@@ -6,15 +7,20 @@ const Leave = require('../models/Leave');
 const DailyWorkload = require('../models/DailyWorkload');
 const Cluster = require('../models/Cluster');
 const WarningCard = require('../models/WarningCard');
+const WarningPoolDistribution = require('../models/WarningPoolDistribution');
 const DisciplinaryAppeal = require('../models/DisciplinaryAppeal');
 const DisciplinaryPolicy = require('../models/DisciplinaryPolicy');
 const StudentAccessLog = require('../models/StudentAccessLog');
+const GamificationEvent = require('../models/GamificationEvent');
 const { invalidateUserCache } = require('../middleware/authMiddleware');
+const { awardCoinsWithCap, checkAndAwardBadges } = require('../utils/gamification');
+const { getLeaderboardData, invalidateLeaderboardCache } = require('./analyticsController');
 const { isBatchMentorOrAdmin, normalizeIdStr } = require('../utils/clusterHelper');
 const { getPreviousDayISTDateStr } = require('../utils/checkinEligibility');
 const {
   buildDefaultPolicyTemplate,
   calculateWarningCoinPenalty,
+  calculateTop3PoolDistribution,
   shouldBlockForWarnings,
   evaluatePreviousDayUnapprovedAbsences
 } = require('../utils/disciplinaryPolicy');
@@ -395,7 +401,7 @@ const issueWarningCard = async (req, res) => {
     if (triggeredBlock) {
       student.isBlocked = true;
       student.blockType = 'warning_limit';
-      student.blockReason = `Exceeded ${policy.maxWarningsBeforeBlock} warning cards (${nextActiveWarnings} active warnings): ${String(reason).trim()}`;
+      student.blockReason = `Reached ${policy.maxWarningsBeforeBlock} warning cards (${nextActiveWarnings} active warnings): ${String(reason).trim()}`;
       student.blockedAt = new Date();
       student.blockedBy = req.user._id;
       student.isSuspended = false;
@@ -506,7 +512,7 @@ const issueWarningCard = async (req, res) => {
     res.status(201).json({
       success: true,
       message: triggeredBlock
-        ? `Warning #${nextActiveWarnings} issued to ${student.name}. ${penalty.coinsDeducted} coins removed and panel BLOCKED (exceeded ${policy.maxWarningsBeforeBlock} warnings).`
+        ? `Warning #${nextActiveWarnings} issued to ${student.name}. ${penalty.coinsDeducted} coins removed and panel BLOCKED (reached ${policy.maxWarningsBeforeBlock} warnings).`
         : `Warning #${nextActiveWarnings} issued to ${student.name}. ${penalty.coinsDeducted} coins removed (${penalty.coinsAfter} remaining).`,
       warningCard,
       student: {
@@ -599,7 +605,13 @@ const getDisciplinaryOverview = async (req, res) => {
       absenceBlockCount: blockedStudents.filter(s => s.blockType === 'unapproved_absence').length,
       activeWarningsCount: warnings.filter(w => w.status === 'active').length,
       totalWarningsIssued: warnings.length,
-      totalCoinsPenalized: warnings.reduce((sum, w) => sum + (w.coinsDeducted || 0), 0)
+      totalCoinsPenalized: warnings.reduce((sum, w) => sum + (w.coinsDeducted || 0), 0),
+      availablePoolCoins: warnings
+        .filter(w => !w.poolDistributed && (w.coinsDeducted || 0) > 0)
+        .reduce((sum, w) => sum + (w.coinsDeducted || 0), 0),
+      totalPoolDistributed: warnings
+        .filter(w => w.poolDistributed && (w.coinsDeducted || 0) > 0)
+        .reduce((sum, w) => sum + (w.coinsDeducted || 0), 0)
     };
 
     res.json({
@@ -1144,6 +1156,244 @@ const unblockStudentsBulk = async (req, res) => {
   }
 };
 
+const resolveAuthorizedPoolBatch = async (user, requestedBatchId = null) => {
+  const query = user.role === 'mentor'
+    ? { $or: [{ mentorId: user._id }, { mentors: user._id }] }
+    : {};
+  const availableBatches = await Batch.find(query)
+    .select('_id batchName mentorId mentors status')
+    .sort({ createdAt: -1 })
+    .lean();
+
+  if (!availableBatches.length) {
+    return { errorStatus: 404, errorMessage: 'No assigned batch found for warning pool distribution.' };
+  }
+
+  let targetBatch = availableBatches[0];
+  if (requestedBatchId && requestedBatchId !== 'all') {
+    const match = availableBatches.find(b => b._id.toString() === String(requestedBatchId));
+    if (!match) {
+      return { errorStatus: 403, errorMessage: 'Not authorized to manage warning pool for this batch.' };
+    }
+    targetBatch = match;
+  }
+
+  return {
+    batchDoc: targetBatch,
+    availableBatches: availableBatches.map(b => ({ _id: b._id, batchName: b.batchName, status: b.status }))
+  };
+};
+
+// @desc    Preview undistributed Warning Card coins pool & Top 3 Leaderboard recipients (50/30/20)
+// @route   GET /api/disciplinary/warning-pool/preview
+// @access  Private (Mentor / Admin)
+const previewWarningPoolDistribution = async (req, res) => {
+  try {
+    const resolved = await resolveAuthorizedPoolBatch(req.user, req.query.batchId);
+    if (resolved.errorStatus) {
+      return res.status(resolved.errorStatus).json({ message: resolved.errorMessage });
+    }
+
+    const { batchDoc, availableBatches } = resolved;
+    const batchId = batchDoc._id;
+
+    if (req.query.refresh === '1') {
+      invalidateLeaderboardCache(batchId.toString());
+    }
+
+    const [undistributedCards, leaderboard, history] = await Promise.all([
+      WarningCard.find({
+        batchId,
+        coinsDeducted: { $gt: 0 },
+        poolDistributed: { $ne: true }
+      }).select('_id coinsDeducted studentName createdAt').lean(),
+      getLeaderboardData(batchId),
+      WarningPoolDistribution.find({ batchId }).sort({ createdAt: -1 }).limit(20).lean()
+    ]);
+
+    const availablePoolCoins = undistributedCards.reduce((sum, w) => sum + (Number(w.coinsDeducted) || 0), 0);
+    const top3Raw = (leaderboard || []).slice(0, 3);
+    const top3Ids = top3Raw.map(s => s.studentId).filter(Boolean);
+    const top3Users = top3Ids.length > 0
+      ? await User.find({ _id: { $in: top3Ids } }).select('rollNumber coins').lean()
+      : [];
+    const userMap = new Map(top3Users.map(u => [u._id.toString(), u]));
+
+    const enrichedTop3 = top3Raw.map((entry) => ({
+      ...entry,
+      rollNumber: userMap.get(entry.studentId)?.rollNumber || '',
+      currentCoins: userMap.get(entry.studentId)?.coins ?? entry.coins ?? 0
+    }));
+
+    const previewSplit = calculateTop3PoolDistribution(availablePoolCoins, enrichedTop3);
+    // When pool is 0, still surface the top 3 leaderboard entries so mentor sees who ranks Top 3
+    const recipients = previewSplit.allocations.length > 0
+      ? previewSplit.allocations
+      : enrichedTop3.map((entry, idx) => ({
+          rank: idx + 1,
+          sharePercent: [50, 30, 20][idx],
+          studentId: entry.studentId,
+          studentName: entry.name,
+          studentRollNumber: entry.rollNumber,
+          clusterName: entry.clusterName || '',
+          overallScore: Number(entry.overallScore) || 0,
+          coinsAwarded: 0
+        }));
+
+    res.json({
+      batch: { _id: batchDoc._id, batchName: batchDoc.batchName },
+      availableBatches,
+      availablePoolCoins,
+      undistributedCardsCount: undistributedCards.length,
+      recipients,
+      history
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Distribute accumulated Warning Card coins pool to Batch Leaderboard Top 3 (50%, 30%, 20%)
+// @route   POST /api/disciplinary/warning-pool/distribute
+// @access  Private (Mentor / Admin)
+const distributeWarningPool = async (req, res) => {
+  try {
+    const { batchId: requestedBatchId, note = '' } = req.body || {};
+    const resolved = await resolveAuthorizedPoolBatch(req.user, requestedBatchId);
+    if (resolved.errorStatus) {
+      return res.status(resolved.errorStatus).json({ message: resolved.errorMessage });
+    }
+
+    const { batchDoc } = resolved;
+    const batchId = batchDoc._id;
+
+    // Force fresh leaderboard computation so Top 3 ranks are authoritative
+    invalidateLeaderboardCache(batchId.toString());
+    const [candidateCards, leaderboard] = await Promise.all([
+      WarningCard.find({
+        batchId,
+        coinsDeducted: { $gt: 0 },
+        poolDistributed: { $ne: true }
+      }).select('_id coinsDeducted').lean(),
+      getLeaderboardData(batchId)
+    ]);
+
+    if (!candidateCards.length) {
+      return res.status(400).json({ message: 'No undistributed warning card coins available in this batch.' });
+    }
+
+    const top3Raw = (leaderboard || []).slice(0, 3);
+    if (top3Raw.length === 0) {
+      return res.status(400).json({ message: 'No ranked students found on the batch leaderboard.' });
+    }
+
+    // Atomically claim candidate cards to prevent concurrent double distribution
+    const distributionId = new mongoose.Types.ObjectId();
+    const now = new Date();
+    const candidateIds = candidateCards.map(c => c._id);
+    const claimResult = await WarningCard.updateMany(
+      { _id: { $in: candidateIds }, poolDistributed: { $ne: true } },
+      {
+        $set: {
+          poolDistributed: true,
+          distributedAt: now,
+          distributionBatchId: batchId,
+          distributionId
+        }
+      }
+    );
+
+    if (!claimResult.modifiedCount) {
+      return res.status(409).json({ message: 'Warning coin pool was already distributed.' });
+    }
+
+    const claimedCards = await WarningCard.find({ distributionId }).select('_id coinsDeducted').lean();
+    const claimedPoolCoins = claimedCards.reduce((sum, c) => sum + (Number(c.coinsDeducted) || 0), 0);
+
+    const top3Ids = top3Raw.map(s => s.studentId).filter(Boolean);
+    const studentDocs = await User.find({ _id: { $in: top3Ids } });
+    const studentDocMap = new Map(studentDocs.map(u => [u._id.toString(), u]));
+
+    const enrichedTop3 = top3Raw.map((entry) => ({
+      ...entry,
+      rollNumber: studentDocMap.get(entry.studentId)?.rollNumber || ''
+    }));
+
+    const splitResult = calculateTop3PoolDistribution(claimedPoolCoins, enrichedTop3);
+    const callerName = req.user.name || 'Mentor';
+    const callerRole = req.user.role === 'admin' ? 'admin' : 'mentor';
+    const recipientsSaved = [];
+
+    for (const alloc of splitResult.allocations) {
+      const studentUser = studentDocMap.get(alloc.studentId);
+      if (!studentUser || alloc.coinsAwarded <= 0) continue;
+
+      const reason = `Leaderboard Rank #${alloc.rank} (${alloc.sharePercent}% of ${batchDoc.batchName} Warning Card Pool)`;
+      const actualAwarded = awardCoinsWithCap(studentUser, alloc.coinsAwarded, reason, true);
+      checkAndAwardBadges(studentUser);
+      await studentUser.save();
+      invalidateUserCache(studentUser._id.toString());
+
+      await GamificationEvent.create({
+        userId: studentUser._id,
+        eventType: 'coins_earned',
+        coinsChange: actualAwarded,
+        reason,
+        metadata: {
+          distributionId,
+          batchId,
+          batchName: batchDoc.batchName,
+          rank: alloc.rank,
+          sharePercent: alloc.sharePercent,
+          totalPoolCoins: claimedPoolCoins,
+          distributedBy: callerName
+        }
+      });
+
+      recipientsSaved.push({
+        ...alloc,
+        coinsAwarded: actualAwarded,
+        coinsAfter: studentUser.coins || 0
+      });
+
+      try {
+        const { emitToUser } = require('../sockets/socketHandlers');
+        emitToUser(studentUser._id.toString(), 'coins-received', {
+          sender: { name: callerName },
+          amount: actualAwarded,
+          newCoins: studentUser.coins,
+          reason: `Leaderboard Rank #${alloc.rank} (${alloc.sharePercent}% share) from Warning Pool!`,
+          timestamp: now
+        });
+      } catch {}
+    }
+
+    const totalDistributedCoins = recipientsSaved.reduce((sum, r) => sum + (r.coinsAwarded || 0), 0);
+    const distribution = await WarningPoolDistribution.create({
+      _id: distributionId,
+      batchId,
+      batchName: batchDoc.batchName || '',
+      totalPoolCoins: claimedPoolCoins,
+      totalDistributedCoins,
+      warningCardCount: claimedCards.length,
+      warningCardIds: claimedCards.map(c => c._id),
+      recipients: recipientsSaved,
+      distributedBy: req.user._id,
+      distributedByName: callerName,
+      distributedByRole: callerRole,
+      note: String(note || '').trim()
+    });
+
+    res.status(201).json({
+      success: true,
+      distribution,
+      message: `Distributed ${totalDistributedCoins.toLocaleString()} coins from ${claimedCards.length} warning card(s) to Top 3 leaderboard ranks (50% / 30% / 20%).`
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getDisciplinaryRules,
   updateDisciplinaryRules,
@@ -1156,5 +1406,7 @@ module.exports = {
   previewAbsenceCheck,
   triggerAbsenceCheck,
   unblockStudentsBulk,
-  runPreviousDayAbsenceBlockJob
+  runPreviousDayAbsenceBlockJob,
+  previewWarningPoolDistribution,
+  distributeWarningPool
 };

@@ -1,11 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const WarningCard = require('../models/WarningCard');
+const WarningPoolDistribution = require('../models/WarningPoolDistribution');
 const DisciplinaryAppeal = require('../models/DisciplinaryAppeal');
 const DisciplinaryPolicy = require('../models/DisciplinaryPolicy');
 const StudentAccessLog = require('../models/StudentAccessLog');
 const {
   calculateWarningCoinPenalty,
+  calculateTop3PoolDistribution,
   shouldBlockForWarnings,
   isSundayDateStr,
   doesLeaveCoverDate,
@@ -39,16 +41,17 @@ test('Disciplinary coin deduction calculates 50% removal cleanly', () => {
   });
 });
 
-test('Warning card block threshold triggers only when exceeding 3 active warnings (> 3)', () => {
+test('Warning card block threshold triggers on the 3rd active warning (>= 3)', () => {
   assert.equal(shouldBlockForWarnings(0, 3), false);
   assert.equal(shouldBlockForWarnings(1, 3), false);
   assert.equal(shouldBlockForWarnings(2, 3), false);
-  assert.equal(shouldBlockForWarnings(3, 3), false);
+  assert.equal(shouldBlockForWarnings(3, 3), true);
   assert.equal(shouldBlockForWarnings(4, 3), true);
   assert.equal(shouldBlockForWarnings(5, 3), true);
 
   // Mentor custom threshold support
-  assert.equal(shouldBlockForWarnings(2, 2), false);
+  assert.equal(shouldBlockForWarnings(1, 2), false);
+  assert.equal(shouldBlockForWarnings(2, 2), true);
   assert.equal(shouldBlockForWarnings(3, 2), true);
 });
 
@@ -214,4 +217,51 @@ test('hasActiveTemporaryAccess & resolveEffectivePanelAccess allow panel on gran
   assert.equal(nextDayState.hasTempAccessToday, false);
   assert.equal(nextDayState.isPanelLocked, true);
   assert.equal(nextDayState.tempAccessWithoutCheckIn, false);
+});
+
+test('calculateTop3PoolDistribution splits warning coin pool 50% / 30% / 20% to top 3 leaderboard ranks', () => {
+  const id1 = '507f1f77bcf86cd799439001';
+  const id2 = '507f1f77bcf86cd799439002';
+  const id3 = '507f1f77bcf86cd799439003';
+  const id4 = '507f1f77bcf86cd799439004';
+  const top3 = [
+    { studentId: id1, name: 'Rank One', rollNumber: 'R01', clusterName: 'Cluster A', overallScore: 980 },
+    { studentId: id2, name: 'Rank Two', rollNumber: 'R02', clusterName: 'Cluster B', overallScore: 910 },
+    { studentId: id3, name: 'Rank Three', rollNumber: 'R03', clusterName: 'Cluster A', overallScore: 860 },
+    { studentId: id4, name: 'Rank Four', rollNumber: 'R04', clusterName: 'Cluster A', overallScore: 800 }
+  ];
+
+  const evenSplit = calculateTop3PoolDistribution(1000, top3);
+  assert.equal(evenSplit.totalDistributedCoins, 1000);
+  assert.equal(evenSplit.allocations.length, 3);
+  assert.deepEqual(
+    evenSplit.allocations.map(a => ({ rank: a.rank, pct: a.sharePercent, coins: a.coinsAwarded, id: a.studentId })),
+    [
+      { rank: 1, pct: 50, coins: 500, id: id1 },
+      { rank: 2, pct: 30, coins: 300, id: id2 },
+      { rank: 3, pct: 20, coins: 200, id: id3 }
+    ]
+  );
+
+  // Odd pool distributes full pool cleanly with integer remainder added to Rank 1
+  const oddSplit = calculateTop3PoolDistribution(101, top3);
+  assert.equal(oddSplit.totalDistributedCoins, 101);
+  assert.deepEqual(oddSplit.allocations.map(a => a.coinsAwarded), [51, 30, 20]);
+
+  const zeroSplit = calculateTop3PoolDistribution(0, top3);
+  assert.equal(zeroSplit.allocations.length, 0);
+  assert.equal(zeroSplit.totalDistributedCoins, 0);
+
+  const distDoc = new WarningPoolDistribution({
+    batchId: '507f1f77bcf86cd799439011',
+    batchName: 'Batch A',
+    totalPoolCoins: 1000,
+    totalDistributedCoins: 1000,
+    warningCardCount: 3,
+    recipients: evenSplit.allocations,
+    distributedBy: '507f1f77bcf86cd799439022',
+    distributedByName: 'Saran Velmurugan',
+    distributedByRole: 'mentor'
+  });
+  assert.equal(distDoc.validateSync(), undefined);
 });

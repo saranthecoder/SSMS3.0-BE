@@ -92,6 +92,25 @@ const warningCardSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'DisciplinaryAppeal',
     default: null
+  },
+  poolDistributed: {
+    type: Boolean,
+    default: false,
+    index: true
+  },
+  distributedAt: {
+    type: Date,
+    default: null
+  },
+  distributionBatchId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Batch',
+    default: null
+  },
+  distributionId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'WarningPoolDistribution',
+    default: null
   }
 }, {
   timestamps: true

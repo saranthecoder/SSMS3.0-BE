@@ -433,7 +433,6 @@ const getStudentAnalytics = async (req, res) => {
       allStudentEnrollments,
       pendingLeavesCount,
       latestLeave,
-      rawNewTasks,
       leaveUpdates,
       memberships
     ] = await Promise.all([
@@ -459,18 +458,11 @@ const getStudentAnalytics = async (req, res) => {
       Enrollment.find({ studentId }).select('batchId').lean(),
       Leave.countDocuments({ studentId, status: 'pending' }),
       Leave.findOne({ studentId }).sort({ createdAt: -1 }).select('date startDate endDate leaveType startTime endTime reason status createdAt').lean(),
-      Task.find({
-        batchId: { $in: batchIds },
-        status: { $ne: 'draft' },
-        $or: [
-          { scheduledAt: { $exists: false } },
-          { scheduledAt: null },
-          { scheduledAt: { $lte: new Date() } }
-        ]
-      }).sort({ createdAt: -1 }).limit(15).select('_id title batchId clusterId dueDate scheduledAt createdAt').lean(),
       Leave.find({ studentId, status: { $ne: 'pending' } }).sort({ updatedAt: -1 }).limit(3).select('date startDate endDate leaveType startTime endTime reason status updatedAt').lean(),
       ClusterMembership.find({ studentId }).select('batchId clusterId joinedAt joinedDateStr leftAt leftDateStr shiftReason').lean()
     ]);
+
+    const rawNewTasks = rawUnlockedTasksList.slice(0, 15);
 
     const submittedTaskIds = submissions.map(s => s.taskId?._id || s.taskId);
     const unlockedTasksList = filterTasksForStudentClusters({
@@ -586,10 +578,11 @@ const getStudentAnalytics = async (req, res) => {
     });
     latestGrades.forEach(g => {
       const sub = submissionMap[g.submissionId.toString()];
+      const isSaruAi = String(g.feedback || '').includes('SaRu AI');
       notifications.push({
         id: 'ng_' + g._id,
         type: 'grade',
-        title: `Task Graded: ${g.marksObtained}/${sub?.taskId?.maxMarks || 100}`,
+        title: `${isSaruAi ? 'SaRu AI Grading' : 'Task Graded'}: ${g.marksObtained}/${sub?.taskId?.maxMarks || 100}`,
         message: g.feedback || 'Review completed',
         time: g.reviewedAt || g.createdAt,
         submissionId: g.submissionId,

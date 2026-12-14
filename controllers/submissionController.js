@@ -227,65 +227,139 @@ const submitTask = async (req, res) => {
   }
 };
 
-// @desc    Get all submissions (optionally filter by taskId or studentId)
+// @desc    Get submissions (supports batchId, status, search, taskId, studentId; uses lean projections to stay fast at scale)
 // @route   GET /api/submissions
 // @access  Private
 const getSubmissions = async (req, res) => {
   try {
-    const { taskId, studentId, batchId } = req.query;
-    let query = {};
+    const { taskId, studentId, batchId, status, search, limit } = req.query;
+    const baseQuery = {};
 
-    if (taskId) query.taskId = taskId;
-    if (studentId) query.studentId = studentId;
-    
-    // If user is a student, they can only see their own submissions
+    if (taskId) baseQuery.taskId = taskId;
+    if (studentId) baseQuery.studentId = studentId;
+
+    const Task = require('../models/Task');
+    const User = require('../models/User');
+    const Batch = require('../models/Batch');
+    const Enrollment = require('../models/Enrollment');
+
+    // Light projection used by table/list UI; full fields load lazily via GET /api/submissions/:id
+    const listFields = 'taskId studentId status submissionType submittedAt createdAt updatedAt isLate delayHours latePenalty coinsAwarded xpAwarded';
+
+    // Students always only see their own submissions (small per-student dataset)
     if (req.user.role === 'student') {
-      query.studentId = req.user._id;
-    } else if (req.user.role === 'mentor') {
-      const Batch = require('../models/Batch');
-      const Task = require('../models/Task');
-      const mentorBatches = await Batch.find({ mentorId: req.user._id }).select('_id').lean();
-      const mentorBatchIds = mentorBatches.map(b => b._id);
+      baseQuery.studentId = req.user._id;
+      const ownSubs = await Submission.find(baseQuery)
+        .sort({ createdAt: -1 })
+        .select('-textContent')
+        .populate('taskId', 'title maxMarks dueDate')
+        .populate('studentId', 'name email profileImage')
+        .lean();
+      return res.json(ownSubs);
+    }
 
-      let taskQuery = { batchId: { $in: mentorBatchIds }, status: { $ne: 'draft' } };
-      if (batchId) {
-        taskQuery.batchId = batchId;
-      }
-      const tasksInBatch = await Task.find(taskQuery).select('_id').lean();
-      const taskIds = tasksInBatch.map(t => t._id);
-      
-      if (query.taskId) {
-        // keep taskId
+    let scopedTaskIds = null;
+
+    if (req.user.role === 'mentor') {
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      }).select('_id').lean();
+      const mentorBatchSet = new Set(mentorBatches.map(b => b._id.toString()));
+
+      let taskFilterBatch;
+      if (batchId && batchId !== 'all') {
+        if (!mentorBatchSet.has(String(batchId))) {
+          return res.json([]);
+        }
+        taskFilterBatch = batchId;
       } else {
-        query.taskId = { $in: taskIds };
+        taskFilterBatch = { $in: mentorBatches.map(b => b._id) };
+      }
+
+      if (!baseQuery.taskId) {
+        const tasksInBatch = await Task.find({ batchId: taskFilterBatch, status: { $ne: 'draft' } })
+          .select('_id')
+          .lean();
+        scopedTaskIds = tasksInBatch.map(t => t._id);
+        if (scopedTaskIds.length === 0) return res.json([]);
+        baseQuery.taskId = { $in: scopedTaskIds };
       }
     } else if (batchId && batchId !== 'all') {
-      const Task = require('../models/Task');
-      const Enrollment = require('../models/Enrollment');
-      
       const [tasksInBatch, batchEnrollments] = await Promise.all([
         Task.find({ batchId, status: { $ne: 'draft' } }).select('_id').lean(),
         Enrollment.find({ batchId, status: { $regex: /^approved$/i } }).select('studentId').lean()
       ]);
-      
-      const taskIds = tasksInBatch.map(t => t._id);
+
+      scopedTaskIds = tasksInBatch.map(t => t._id);
       const studentIds = batchEnrollments.map(e => e.studentId);
-      
-      if (!query.taskId) {
-        query.taskId = { $in: taskIds };
+
+      if (!baseQuery.taskId) {
+        if (scopedTaskIds.length === 0) return res.json([]);
+        baseQuery.taskId = { $in: scopedTaskIds };
       }
-      if (!query.studentId) {
-        query.studentId = { $in: studentIds };
+      if (!baseQuery.studentId) {
+        if (studentIds.length === 0) return res.json([]);
+        baseQuery.studentId = { $in: studentIds };
       }
     }
 
-    const submissions = await Submission.find(query)
-      .select('-textContent')
-      .populate('taskId', 'title maxMarks dueDate')
-      .populate('studentId', 'name email profileImage');
+    // Optional server-side search so searching works across all historical submissions without loading 10k+ docs
+    const searchTrimmed = String(search || '').trim();
+    if (searchTrimmed) {
+      const safeRegex = new RegExp(searchTrimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const taskSearchScope = baseQuery.taskId ? { _id: baseQuery.taskId } : { status: { $ne: 'draft' } };
+      const [matchedTasks, matchedStudents] = await Promise.all([
+        Task.find({ ...taskSearchScope, title: safeRegex }).select('_id').lean(),
+        User.find({ role: 'student', $or: [{ name: safeRegex }, { email: safeRegex }] }).select('_id').lean()
+      ]);
 
-    res.json(submissions);
+      const mTaskIds = matchedTasks.map(t => t._id);
+      const mStudentIds = matchedStudents.map(u => u._id);
+      if (mTaskIds.length === 0 && mStudentIds.length === 0) {
+        return res.json([]);
+      }
+      baseQuery.$or = [
+        ...(mTaskIds.length > 0 ? [{ taskId: { $in: mTaskIds } }] : []),
+        ...(mStudentIds.length > 0 ? [{ studentId: { $in: mStudentIds } }] : [])
+      ];
+    }
+
+    const fetchWithPopulate = (q, sortSpec, maxRows = 0) => {
+      let cursor = Submission.find(q)
+        .sort(sortSpec)
+        .select(listFields)
+        .populate('taskId', 'title maxMarks dueDate')
+        .populate('studentId', 'name email');
+      if (maxRows > 0) cursor = cursor.limit(maxRows);
+      return cursor.lean();
+    };
+
+    const validStatuses = new Set(['submitted', 'graded', 'resubmit']);
+    const parsedLimit = Math.min(2000, Math.max(0, parseInt(limit, 10) || 0));
+
+    if (status && validStatuses.has(status)) {
+      const statusQuery = { ...baseQuery, status };
+      const effectiveLimit = status === 'graded' ? (parsedLimit || (searchTrimmed ? 500 : 300)) : parsedLimit;
+      const sortOrder = status === 'submitted' ? { createdAt: 1 } : { createdAt: -1 };
+      const rows = await fetchWithPopulate(statusQuery, sortOrder, effectiveLimit);
+      return res.json(rows);
+    }
+
+    // For unfiltered queries (or status=all), ALWAYS fetch ALL pending/resubmit plus recent graded
+    // so SaRu AI Grading sees every pending item without choking on 10k+ historical graded docs
+    if (!taskId && !studentId) {
+      const gradedCap = parsedLimit || (searchTrimmed ? 400 : 300);
+      const [activeRows, recentGradedRows] = await Promise.all([
+        fetchWithPopulate({ ...baseQuery, status: { $in: ['submitted', 'resubmit'] } }, { createdAt: 1 }),
+        fetchWithPopulate({ ...baseQuery, status: 'graded' }, { createdAt: -1 }, gradedCap)
+      ]);
+      return res.json([...activeRows, ...recentGradedRows]);
+    }
+
+    const rows = await fetchWithPopulate(baseQuery, { createdAt: -1 }, parsedLimit);
+    return res.json(rows);
   } catch (error) {
+    console.error('Error in getSubmissions:', error);
     res.status(500).json({ message: error.message });
   }
 };

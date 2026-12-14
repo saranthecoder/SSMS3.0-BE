@@ -76,6 +76,8 @@ const submissionSchema = new mongoose.Schema({
 submissionSchema.index({ taskId: 1, studentId: 1 }, { unique: true });
 submissionSchema.index({ studentId: 1, status: 1 });
 submissionSchema.index({ taskId: 1, status: 1 });
+submissionSchema.index({ taskId: 1, status: 1, createdAt: -1 });
+submissionSchema.index({ status: 1, createdAt: -1 });
 submissionSchema.index({ submittedAt: -1 });
 submissionSchema.index({ createdAt: -1 });
 

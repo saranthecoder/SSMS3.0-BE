@@ -169,10 +169,26 @@ const resolveOverridePolicyForStudent = ({
   };
 };
 
+/**
+ * Return true when an Attendance record reflects an assigned/worked session
+ * rather than an untouched Leave approval placeholder.
+ */
+const hasAssignedAttendanceRecord = (att) => {
+  if (!att) return false;
+  if (!att.isLeave && att.status !== 'Leave') return true;
+  return Boolean(
+    att.isActive ||
+    (att.onsiteDurationSeconds || 0) > 0 ||
+    (att.wfhDurationSeconds || 0) > 0 ||
+    (att.sessionDurationSeconds || 0) > 0
+  );
+};
+
 module.exports = {
   parseWorkloadHours,
   normalizeWorkloadFields,
   dedupeBulkWorkloads,
   buildWorkloadsByClusterMap,
-  resolveOverridePolicyForStudent
+  resolveOverridePolicyForStudent,
+  hasAssignedAttendanceRecord
 };

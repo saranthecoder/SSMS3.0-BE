@@ -36,12 +36,12 @@ const addGrade = async (req, res) => {
       }
     }
 
-    // Auto grading penalty: deduct 1 mark per hour delay
+    // SaRu AI grading penalty: deduct 1 mark per hour delay
     const finalMarks = latePenalty > 0 ? Math.max(0, rawMarks - latePenalty) : rawMarks;
 
     let finalFeedback = feedback || '';
     if (latePenalty > 0 && !finalFeedback.includes('Late Penalty')) {
-      finalFeedback += `\n[Auto-Grading Late Penalty: -${latePenalty} mark(s) for ${delayHours} hr(s) delay. Original: ${rawMarks}, Final: ${finalMarks}]`;
+      finalFeedback += `\n[SaRu AI Grading Late Penalty: -${latePenalty} mark(s) for ${delayHours} hr(s) delay. Original: ${rawMarks}, Final: ${finalMarks}]`;
     }
 
     const User = require('../models/User');
@@ -259,7 +259,7 @@ const getGradeBySubmission = async (req, res) => {
   }
 };
 
-// @desc    Auto evaluate pending submissions (supports single submissionId or sector batch submissionIds)
+// @desc    SaRu AI Grading: evaluate pending submissions (supports single submissionId or sector batch submissionIds)
 // @route   POST /api/grades/auto-evaluate
 // @access  Private/Admin
 const autoEvaluateSubmissions = async (req, res) => {
@@ -295,6 +295,7 @@ const autoEvaluateSubmissions = async (req, res) => {
     const gradesToCreate = [];
     const submissionOps = [];
     const gamificationEvents = [];
+    const notificationsToEmit = [];
     let evaluatedCount = 0;
 
     // 2. Compute grades & rewards for this sector
@@ -309,27 +310,33 @@ const autoEvaluateSubmissions = async (req, res) => {
         dueDate.setHours(23, 59, 59, 999);
       }
 
-      let marksObtained = task.maxMarks;
-      let feedback = 'Full marks. Submitted on time.';
+      const rawMarks = Number(task.maxMarks) || 100;
+      let marksObtained = rawMarks;
+      let feedback = 'Full marks. Evaluated by SaRu AI Grading (submitted on time).';
 
       const effectivePenalty = submission.latePenalty > 0
         ? submission.latePenalty
         : (submissionDate > dueDate ? Math.ceil((submissionDate - dueDate) / (1000 * 60 * 60)) : 0);
 
       if (effectivePenalty > 0) {
-        marksObtained = Math.max(0, task.maxMarks - effectivePenalty);
-        feedback = `Submitted late (${effectivePenalty} mark(s) penalty). Marks & coins reduced accordingly.`;
+        marksObtained = Math.max(0, rawMarks - effectivePenalty);
+        feedback = `Submitted late (${effectivePenalty} mark(s) penalty applied by SaRu AI Grading). Marks & coins reduced accordingly.`;
       }
 
       gradesToCreate.push({
         submissionId: submission._id,
         marksObtained,
+        rawMarks,
+        latePenalty: effectivePenalty,
+        delayHours: effectivePenalty,
         feedback,
         reviewedBy: req.user._id
       });
 
       let newCoinsAwarded = submission.coinsAwarded || 0;
       let newXpAwarded = submission.xpAwarded || 0;
+      let deltaCoins = 0;
+      let deltaXp = 0;
 
       // 3. Award Gamification Rewards in memory (saved once per student)
       try {
@@ -377,33 +384,49 @@ const autoEvaluateSubmissions = async (req, res) => {
           const pointsReward = Math.max(0, targetXP - alreadyAwardedXP);
 
           const actualCoins = coinsReward > 0
-            ? awardCoinsWithCap(studentUser, coinsReward, `Auto-Grade: ${percentage.toFixed(0)}%`, true)
+            ? awardCoinsWithCap(studentUser, coinsReward, `SaRu AI Grading: ${percentage.toFixed(0)}%`, true)
             : 0;
           const actualXP = pointsReward > 0
-            ? awardXPWithCap(studentUser, pointsReward, `Auto-Grade: ${percentage.toFixed(0)}%`, true)
+            ? awardXPWithCap(studentUser, pointsReward, `SaRu AI Grading: ${percentage.toFixed(0)}%`, true)
             : { actual: 0 };
           checkAndAwardBadges(studentUser);
           touchedStudents.add(studentUser._id.toString());
 
           if (actualCoins > 0) {
+            deltaCoins = actualCoins;
             newCoinsAwarded = alreadyAwarded + actualCoins;
           }
           if ((actualXP.actual || 0) > 0) {
-            newXpAwarded = alreadyAwardedXP + (actualXP.actual || 0);
+            deltaXp = actualXP.actual || 0;
+            newXpAwarded = alreadyAwardedXP + deltaXp;
           }
 
-          if (actualCoins > 0 || (actualXP.actual || 0) > 0) {
+          if (deltaCoins > 0 || deltaXp > 0) {
             gamificationEvents.push({
               userId: studentUser._id,
               eventType: 'coins_earned',
-              coinsChange: actualCoins,
-              xpChange: actualXP.actual || 0,
-              reason: `Auto-Grade: ${percentage.toFixed(0)}% for "${task.title || 'Task'}"`
+              coinsChange: deltaCoins,
+              xpChange: deltaXp,
+              reason: `SaRu AI Grading: ${percentage.toFixed(0)}% for "${task.title || 'Task'}"`
             });
           }
         }
       } catch (rewErr) {
-        console.error('Error awarding auto-eval coins:', rewErr);
+        console.error('Error awarding SaRu AI grading coins:', rewErr);
+      }
+
+      if (submission.studentId) {
+        notificationsToEmit.push({
+          studentId: submission.studentId.toString(),
+          submissionId: submission._id.toString(),
+          taskId: task._id?.toString?.() || task.toString(),
+          batchId: task.batchId,
+          title: task.title || 'Task',
+          marksObtained,
+          maxMarks: task.maxMarks || 100,
+          coinsAwarded: deltaCoins,
+          xpAwarded: deltaXp
+        });
       }
 
       submissionOps.push({
@@ -417,8 +440,9 @@ const autoEvaluateSubmissions = async (req, res) => {
     }
 
     // 4. Persist sector in bulk
+    let insertedGrades = [];
     if (gradesToCreate.length > 0) {
-      await Grade.insertMany(gradesToCreate, { ordered: false });
+      insertedGrades = await Grade.insertMany(gradesToCreate, { ordered: false });
     }
     if (submissionOps.length > 0) {
       await Submission.bulkWrite(submissionOps);
@@ -432,14 +456,43 @@ const autoEvaluateSubmissions = async (req, res) => {
       await GamificationEvent.insertMany(gamificationEvents, { ordered: false }).catch(() => {});
     }
 
+    // 5. Invalidate analytics/leaderboards & send real-time student notifications (parity with manual grading)
+    if (notificationsToEmit.length > 0) {
+      const gradeIdBySubId = new Map(
+        (insertedGrades || []).map(g => [g.submissionId?.toString(), g._id])
+      );
+      const uniqueBatches = new Set();
+      notificationsToEmit.forEach((n) => {
+        invalidateStudentAnalyticsCache(n.studentId);
+        if (n.batchId) uniqueBatches.add(n.batchId.toString());
+        try {
+          socketHandlers.emitToUser(n.studentId, 'task-graded', {
+            gradeId: gradeIdBySubId.get(n.submissionId) || null,
+            submissionId: n.submissionId,
+            taskId: n.taskId,
+            title: n.title,
+            marksObtained: n.marksObtained,
+            maxMarks: n.maxMarks,
+            coinsAwarded: n.coinsAwarded,
+            xpAwarded: n.xpAwarded,
+            gradedBy: 'SaRu AI',
+            reviewedAt: new Date()
+          });
+        } catch (sockErr) {
+          console.warn('Real-time SaRu AI grading notification warning:', sockErr.message);
+        }
+      });
+      uniqueBatches.forEach(bId => invalidateLeaderboardCache(bId));
+    }
+
     res.status(200).json({
-      message: `Successfully auto-evaluated ${evaluatedCount} submissions`,
+      message: `Successfully graded ${evaluatedCount} submissions with SaRu AI Grading`,
       count: evaluatedCount,
       sectorSize: pendingSubmissions.length
     });
 
   } catch (error) {
-    console.error('Error in autoEvaluateSubmissions:', error);
+    console.error('Error in autoEvaluateSubmissions (SaRu AI Grading):', error);
     res.status(500).json({ message: error.message });
   }
 };

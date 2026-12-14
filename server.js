@@ -1,6 +1,5 @@
 const express = require('express');
 const mongoose = require('mongoose');
-const cors = require('cors');
 const dotenv = require('dotenv');
 const cookieParser = require('cookie-parser');
 const zlib = require('zlib');
@@ -15,9 +14,13 @@ connectDB().then(async () => {
   seedTraffic();
   try {
     const DailyWorkload = require('./models/DailyWorkload');
-    await DailyWorkload.ensureClusterIndexes();
+    const QuizAttempt = require('./models/QuizAttempt');
+    await Promise.all([
+      DailyWorkload.ensureClusterIndexes(),
+      QuizAttempt.ensureAttemptIndexes()
+    ]);
   } catch (err) {
-    console.warn('DailyWorkload index init warning:', err.message);
+    console.warn('Database index init warning:', err.message);
   }
 });
 
@@ -60,11 +63,11 @@ app.use((req, res, next) => {
 });
 
 // Middleware
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 app.use(cookieParser());
 
-// Lightweight zero-dependency gzip compression for JSON/text payloads (> 1 KB)
+// Non-blocking async gzip compression for JSON payloads (> 1 KB) so event loop stays responsive
 app.use((req, res, next) => {
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
   if (!acceptEncoding.includes('gzip')) return next();
@@ -77,24 +80,21 @@ app.use((req, res, next) => {
       if (!jsonStr || Buffer.byteLength(jsonStr, 'utf8') < 1024) {
         return origJson(body);
       }
-      const compressed = zlib.gzipSync(jsonStr, { level: 6 });
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.removeHeader('Content-Length');
-      return res.send(compressed);
+      zlib.gzip(jsonStr, { level: 5 }, (err, compressed) => {
+        if (res.headersSent) return;
+        if (err) return origJson(body);
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.removeHeader('Content-Length');
+        return res.send(compressed);
+      });
     } catch {
       return origJson(body);
     }
   };
   next();
 });
-app.use(cors({
-  origin: (origin, callback) => callback(null, true),
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'x-user-id', 'x-request-id', 'X-Request-Id', 'Accept', 'Cookie', 'Origin'],
-  exposedHeaders: ['X-Request-Id', 'X-Total-Count'],
-}));
 
 const crypto = require('crypto');
 const metricsService = require('./utils/metricsService');
@@ -157,6 +157,7 @@ const syllabusRoutes = require('./routes/syllabusRoutes');
 const reportRoutes = require('./routes/reportRoutes');
 const clusterRoutes = require('./routes/clusterRoutes');
 const disciplinaryRoutes = require('./routes/disciplinaryRoutes');
+const quizRoutes = require('./routes/quizRoutes');
 const path = require('path');
 const fs = require('fs');
 const cloudinary = require('cloudinary').v2;
@@ -239,6 +240,7 @@ app.use('/api/syllabus', syllabusRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/clusters', clusterRoutes);
 app.use('/api/disciplinary', disciplinaryRoutes);
+app.use('/api/quizzes', quizRoutes);
 
 // Custom Domain Proxy Route: Serves Cloudinary / MongoDB / Disk files under your domain name
 const Upload = require('./models/Upload');
@@ -247,7 +249,7 @@ const serveUploadedFile = async (req, res) => {
     const { filename } = req.params;
     const isPdf = filename.toLowerCase().endsWith('.pdf');
 
-    const dbFile = await Upload.findOne({ filename });
+    const dbFile = await Upload.findOne({ filename }).lean();
     if (dbFile) {
       res.setHeader('Content-Type', dbFile.contentType || (isPdf ? 'application/pdf' : 'image/jpeg'));
       res.setHeader('Cache-Control', 'public, max-age=86400');
@@ -411,34 +413,46 @@ cron.schedule('0 0 * * *', async () => {
 // rather than automatic overnight blocking.
 
 
-// Leetcode Deadline Cron Job - runs every hour (single instance lease)
+// Leetcode Deadline Cron Job - runs every hour (single instance lease, bulk query to avoid N+1)
 cron.schedule('0 * * * *', async () => {
   await runDistributedJob('leetcode_hourly_streaks', 300000, 1800000, async () => {
     const expiredProblems = await Leetcode.find({
       deadline: { $lt: new Date() },
       processed: false
-    });
+    }).select('_id batchId clusterId').lean();
 
+    if (expiredProblems.length === 0) return;
+
+    const processedIds = [];
     for (const problem of expiredProblems) {
       const enrollQuery = { batchId: problem.batchId, status: 'approved' };
       if (problem.clusterId) {
         enrollQuery.clusterId = problem.clusterId;
       }
-      const enrollments = await Enrollment.find(enrollQuery);
-      for (const enrollment of enrollments) {
-        const studentId = enrollment.studentId;
-        const submission = await LeetcodeSubmission.findOne({
-          problemId: problem._id,
-          studentId: studentId
-        });
+      const [enrollments, submittedIds] = await Promise.all([
+        Enrollment.find(enrollQuery).select('studentId').lean(),
+        LeetcodeSubmission.distinct('studentId', { problemId: problem._id })
+      ]);
 
-        // If no submission, reset coding streak
-        if (!submission) {
-          await User.findByIdAndUpdate(studentId, { codingStreak: 0 });
-        }
+      const submittedSet = new Set(submittedIds.map(id => id.toString()));
+      const missingStudentIds = enrollments
+        .map(e => e.studentId)
+        .filter(id => id && !submittedSet.has(id.toString()));
+
+      if (missingStudentIds.length > 0) {
+        await User.updateMany(
+          { _id: { $in: missingStudentIds }, codingStreak: { $ne: 0 } },
+          { $set: { codingStreak: 0 } }
+        );
       }
-      problem.processed = true;
-      await problem.save();
+      processedIds.push(problem._id);
+    }
+
+    if (processedIds.length > 0) {
+      await Leetcode.updateMany(
+        { _id: { $in: processedIds } },
+        { $set: { processed: true } }
+      );
     }
   });
 });
@@ -457,23 +471,24 @@ cron.schedule('* * * * *', async () => {
     const dateStr = getISTDateStr();
     const currentISTTime = getISTTimeStr();
 
-    const pendingWorkloads = await DailyWorkload.find({
-      dateStr,
-      autoWfhEnabled: true,
-      autoWfhGranted: { $ne: true }
-    });
+    const [pendingWorkloads, pendingOnsiteCheckouts] = await Promise.all([
+      DailyWorkload.find({
+        dateStr,
+        autoWfhEnabled: true,
+        autoWfhGranted: { $ne: true }
+      }).select('batchId clusterId autoWfhTime').lean(),
+      DailyWorkload.find({
+        dateStr,
+        autoOnsiteCheckoutEnabled: true,
+        autoOnsiteCheckoutDone: { $ne: true }
+      }).select('batchId clusterId autoOnsiteCheckoutTime').lean()
+    ]);
 
     for (const dw of pendingWorkloads) {
       if (normalizeHHmm(dw.autoWfhTime, '19:00') <= currentISTTime) {
         await triggerAutoWfhGrant(dw.batchId, dateStr, dw.clusterId || null);
       }
     }
-
-    const pendingOnsiteCheckouts = await DailyWorkload.find({
-      dateStr,
-      autoOnsiteCheckoutEnabled: true,
-      autoOnsiteCheckoutDone: { $ne: true }
-    });
 
     for (const dw of pendingOnsiteCheckouts) {
       if (normalizeHHmm(dw.autoOnsiteCheckoutTime, '17:00') <= currentISTTime) {
@@ -547,5 +562,23 @@ setTimeout(async () => {
 }, 5000);
 
 server.listen(PORT, () => {
-  console.log(`Server running in ${process.env.NODE_ENV} mode on port ${PORT}`);
+  console.log(`Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);
 });
+
+// Graceful shutdown for zero-downtime cloud deployments (Render / Docker / PM2)
+let shuttingDown = false;
+const gracefulShutdown = (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Shutdown] Received ${signal}, draining active connections...`);
+  server.close(async () => {
+    try {
+      await mongoose.connection.close(false);
+    } catch {}
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 8000).unref();
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

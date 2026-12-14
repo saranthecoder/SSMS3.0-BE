@@ -16,13 +16,13 @@ const buildDefaultPolicyTemplate = () => ({
   sections: [
     {
       title: '1. Warning Card System',
-      badge: '3-Strike Allowance',
+      badge: '3rd Card = Block',
       severity: 'warning',
       summary: 'Mentors may issue formal Warning Cards for misconduct, repeated late submissions, dress code breaches, or classroom indiscipline.',
       clauses: [
         'Each student starts with 0 active warning cards in good academic standing.',
-        'Warnings #1, #2, and #3 remain active on your profile as formal notices while your panel stays open.',
-        'Receiving more than 3 active warning cards (i.e., upon the 4th warning card) automatically places your student panel in BLOCKED mode.'
+        'Warnings #1 and #2 remain active on your profile as formal notices while your panel stays open.',
+        'Receiving 3 active warning cards (i.e., upon the 3rd warning card) automatically places your student panel in BLOCKED mode.'
       ]
     },
     {
@@ -79,12 +79,12 @@ const calculateWarningCoinPenalty = (currentCoins = 0, penaltyPercent = DEFAULT_
 
 /**
  * Determine if the active warning card count triggers a panel block.
- * Rule: "if student get more than 3 warning card his panel will be in block" -> > 3 (4th card).
+ * Rule: panel auto-blocks upon reaching the configured card limit (default 3rd warning card, >= 3).
  */
 const shouldBlockForWarnings = (activeWarningCount = 0, maxWarningsBeforeBlock = DEFAULT_MAX_WARNINGS_BEFORE_BLOCK) => {
   const count = Math.max(0, Number(activeWarningCount) || 0);
   const threshold = Math.max(1, Number(maxWarningsBeforeBlock) || DEFAULT_MAX_WARNINGS_BEFORE_BLOCK);
-  return count > threshold;
+  return count >= threshold;
 };
 
 /**
@@ -280,11 +280,60 @@ const resolveEffectivePanelAccess = (user, dateStr = getISTDateStr()) => {
   };
 };
 
+const TOP3_POOL_SPLIT_PERCENTAGES = [50, 30, 20];
+
+/**
+ * Compute Top 3 Leaderboard coin distribution (50%, 30%, 20%) from a batch's warning-card penalty pool.
+ * Remainder coins from integer flooring (at most 1-2 coins when all 3 ranks exist) go to Rank 1
+ * so 100% of the pool is distributed cleanly.
+ */
+const calculateTop3PoolDistribution = (totalPoolCoins = 0, rankedStudents = []) => {
+  const safePool = Math.max(0, Math.floor(Number(totalPoolCoins) || 0));
+  const top3 = (Array.isArray(rankedStudents) ? rankedStudents : []).slice(0, 3);
+  if (safePool <= 0 || top3.length === 0) {
+    return {
+      totalPoolCoins: safePool,
+      totalDistributedCoins: 0,
+      allocations: []
+    };
+  }
+
+  const allocations = top3.map((student, idx) => {
+    const sharePercent = TOP3_POOL_SPLIT_PERCENTAGES[idx];
+    const baseCoins = Math.floor((safePool * sharePercent) / 100);
+    return {
+      rank: idx + 1,
+      sharePercent,
+      studentId: normalizeIdStr(student.studentId || student._id),
+      studentName: student.name || student.studentName || '',
+      studentRollNumber: student.rollNumber || student.studentRollNumber || '',
+      clusterName: student.clusterName || '',
+      overallScore: Number(student.overallScore) || 0,
+      coinsAwarded: baseCoins
+    };
+  });
+
+  let sumAllocated = allocations.reduce((sum, a) => sum + a.coinsAwarded, 0);
+  if (top3.length === 3 && sumAllocated < safePool) {
+    const remainder = safePool - sumAllocated;
+    allocations[0].coinsAwarded += remainder;
+    sumAllocated += remainder;
+  }
+
+  return {
+    totalPoolCoins: safePool,
+    totalDistributedCoins: sumAllocated,
+    allocations
+  };
+};
+
 module.exports = {
   DEFAULT_MAX_WARNINGS_BEFORE_BLOCK,
   DEFAULT_COIN_PENALTY_PERCENT,
+  TOP3_POOL_SPLIT_PERCENTAGES,
   buildDefaultPolicyTemplate,
   calculateWarningCoinPenalty,
+  calculateTop3PoolDistribution,
   shouldBlockForWarnings,
   isSundayDateStr,
   doesLeaveCoverDate,

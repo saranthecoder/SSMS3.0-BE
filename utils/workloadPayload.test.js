@@ -1,11 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { evaluateAttendanceRecord } = require('../controllers/attendanceController');
 const {
   parseWorkloadHours,
   normalizeWorkloadFields,
   dedupeBulkWorkloads,
   buildWorkloadsByClusterMap,
-  resolveOverridePolicyForStudent
+  resolveOverridePolicyForStudent,
+  hasAssignedAttendanceRecord
 } = require('./workloadPayload');
 
 test('parseWorkloadHours preserves valid numeric values including 0 and falls back on invalid/blank', () => {
@@ -138,4 +140,104 @@ test('resolveOverridePolicyForStudent resolves cluster-wise targets and respects
     currentISTTime: '11:00'
   });
   assert.equal(leaveNoWfh.skipGrant, true);
+});
+
+test('overriding cluster workload targets preserves worked student fields and marks qualifying Absent records Present', () => {
+  const workloadsByCluster = {
+    batch: {
+      onsiteAllocated: true,
+      onsiteMinHours: 4,
+      onsiteMaxHours: 10,
+      wfhAllocated: true,
+      wfhMinHours: 4,
+      wfhMaxHours: 10
+    },
+    clusterB: {
+      onsiteAllocated: true,
+      onsiteMinHours: 4,
+      onsiteMaxHours: 10,
+      wfhAllocated: true,
+      wfhMinHours: 2,
+      wfhMaxHours: 10
+    }
+  };
+
+  const policy = resolveOverridePolicyForStudent({
+    studentClusterKey: 'clusterB',
+    workloadsByCluster,
+    existingGrantAccessType: 'wfh',
+    isOnLeave: false,
+    currentISTTime: '19:30'
+  });
+
+  const checkInAt = new Date('2026-12-10T04:00:00.000Z');
+  const checkOutAt = new Date('2026-12-10T12:30:00.000Z');
+  const attendance = {
+    isActive: false,
+    isLeave: false,
+    status: 'Absent',
+    manualOverride: false,
+    onsiteDurationSeconds: Math.round(4.2 * 3600),
+    wfhDurationSeconds: Math.round(2.1 * 3600),
+    sessionDurationSeconds: Math.round(6.3 * 3600),
+    checkInTime: checkInAt,
+    lastCheckInTime: checkInAt,
+    checkOutTime: checkOutAt,
+    onsiteAllocated: true,
+    onsiteMinHours: 4,
+    onsiteMaxHours: 10,
+    wfhAllocated: true,
+    wfhMinHours: 4,
+    wfhMaxHours: 10,
+    workHours: 8,
+    minRequiredHours: 8,
+    maxValidHours: 20
+  };
+
+  // Override applies only target thresholds, never touching worked durations or check-in/out times
+  attendance.onsiteAllocated = policy.onsiteAllocated;
+  attendance.onsiteMinHours = policy.onsiteMinHours;
+  attendance.onsiteMaxHours = policy.onsiteMaxHours;
+  attendance.wfhAllocated = policy.wfhAllocated;
+  attendance.wfhMinHours = policy.wfhMinHours;
+  attendance.wfhMaxHours = policy.wfhMaxHours;
+  attendance.workHours = policy.workHours;
+  attendance.minRequiredHours = policy.minHours;
+  attendance.maxValidHours = policy.maxHours;
+
+  evaluateAttendanceRecord(attendance, 0);
+
+  assert.equal(attendance.status, 'Present');
+  assert.equal(attendance.onsiteDurationSeconds, Math.round(4.2 * 3600));
+  assert.equal(attendance.wfhDurationSeconds, Math.round(2.1 * 3600));
+  assert.equal(attendance.sessionDurationSeconds, Math.round(6.3 * 3600));
+  assert.equal(attendance.checkInTime, checkInAt);
+  assert.equal(attendance.checkOutTime, checkOutAt);
+});
+
+test('hasAssignedAttendanceRecord excludes untouched leave placeholders but includes worked and non-leave attendance', () => {
+  assert.equal(hasAssignedAttendanceRecord(null), false);
+  assert.equal(hasAssignedAttendanceRecord({
+    isLeave: true,
+    status: 'Leave',
+    isActive: false,
+    checkInTime: new Date('2026-12-10T00:00:00.000Z'),
+    onsiteAllocated: true,
+    wfhAllocated: true,
+    onsiteDurationSeconds: 0,
+    wfhDurationSeconds: 0,
+    sessionDurationSeconds: 0
+  }), false);
+  assert.equal(hasAssignedAttendanceRecord({
+    isLeave: true,
+    status: 'Leave',
+    isActive: false,
+    wfhDurationSeconds: 3600
+  }), true);
+  assert.equal(hasAssignedAttendanceRecord({
+    isLeave: false,
+    status: 'Absent',
+    onsiteDurationSeconds: 0,
+    wfhDurationSeconds: 0
+  }), true);
 });
