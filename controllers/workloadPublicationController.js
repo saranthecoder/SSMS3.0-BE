@@ -2416,7 +2416,8 @@ const autoSyncClusterBWorkloadForPublishedTasks = async ({
   tasks = [],
   actor = null,
   roundingRule = 'round',
-  strictPercentReduction = true
+  strictPercentReduction = true,
+  restrictToTaskIds = true
 } = {}) => {
   if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
     return { skipped: true, reason: 'invalid_batch' };
@@ -2464,10 +2465,18 @@ const autoSyncClusterBWorkloadForPublishedTasks = async ({
     return { skipped: true, reason: 'no_valid_dates' };
   }
 
-  const allPublishedBatchTasks = await Task.find({
+  const passedTaskIdSet = new Set(
+    eligibleTasks.map(t => normalizeIdStr(t._id)).filter(Boolean)
+  );
+  const taskFilterQuery = {
     batchId: batch._id,
     status: { $ne: 'draft' }
-  })
+  };
+  if (restrictToTaskIds && passedTaskIdSet.size > 0) {
+    taskFilterQuery._id = { $in: Array.from(passedTaskIdSet) };
+  }
+
+  const allPublishedBatchTasks = await Task.find(taskFilterQuery)
     .populate('clusterId', 'name workloadType isDeleted')
     .sort({ scheduledAt: 1, dueDate: 1, createdAt: 1 })
     .lean();

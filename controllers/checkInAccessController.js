@@ -1770,7 +1770,12 @@ const resyncClusterBTaskTimingsForDate = ({ batchId, dateStr, actor }) => {
           .then(sameDayTasks => {
             const matched = sameDayTasks.filter(t => resolveTaskEffectiveISTDateStr(t) === dateStr);
             if (matched.length > 0) {
-              return autoSyncClusterBWorkloadForPublishedTasks({ batchId, tasks: matched, actor });
+              return autoSyncClusterBWorkloadForPublishedTasks({
+                batchId,
+                tasks: matched,
+                actor,
+                restrictToTaskIds: true
+              });
             }
             return null;
           });
@@ -2755,7 +2760,8 @@ const syncAfterFestivalChange = async ({ batchId, targetDateStr, isAdded, actor 
       await autoSyncClusterBWorkloadForPublishedTasks({
         batchId,
         tasks: weekTasks,
-        actor
+        actor,
+        restrictToTaskIds: true
       }).catch(err => console.warn('Festival task auto-sync warning:', err.message));
     }
   }
