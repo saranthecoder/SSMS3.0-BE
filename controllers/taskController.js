@@ -6,7 +6,6 @@ const Cluster = require('../models/Cluster');
 const ClusterMembership = require('../models/ClusterMembership');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache } = require('./analyticsController');
-const { autoSyncClusterBWorkloadForPublishedTasks } = require('./workloadPublicationController');
 const { inferTaskWorkloadCategory, WORKLOAD_CATEGORIES } = require('../utils/weeklyWorkloadPublication');
 const { buildFestivalDateSet } = require('../utils/workloadPayload');
 const { filterTasksForStudentClusters, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
@@ -244,7 +243,7 @@ const createTask = async (req, res) => {
       requiredLinks: requiredLinks || []
     });
 
-    let saruAutoAllocation = null;
+    const saruAutoAllocation = null;
     if (normalizedStatus !== 'draft') {
       invalidateStudentAnalyticsCache();
       await emitPublishedTaskNotifications({
@@ -252,16 +251,6 @@ const createTask = async (req, res) => {
         batchId: task.batchId,
         userName: req.user?.name || 'Administrator'
       });
-      try {
-        saruAutoAllocation = await autoSyncClusterBWorkloadForPublishedTasks({
-          batchId: task.batchId,
-          tasks: [task],
-          actor: req.user
-        });
-      } catch (autoErr) {
-        console.warn('SaRu AI auto-allocation warning (createTask):', autoErr.message);
-        saruAutoAllocation = { skipped: false, error: autoErr.message };
-      }
     }
 
     const populatedTask = await Task.findById(task._id)
@@ -611,7 +600,7 @@ const updateTask = async (req, res) => {
     });
 
     if (task) {
-      let saruAutoAllocation = null;
+      const saruAutoAllocation = null;
       if (effectiveStatus !== 'draft') {
         invalidateStudentAnalyticsCache();
         if (wasDraft) {
@@ -620,16 +609,6 @@ const updateTask = async (req, res) => {
             batchId: task.batchId,
             userName: req.user?.name || 'Mentor'
           });
-        }
-        try {
-          saruAutoAllocation = await autoSyncClusterBWorkloadForPublishedTasks({
-            batchId: task.batchId,
-            tasks: [task],
-            actor: req.user
-          });
-        } catch (autoErr) {
-          console.warn('SaRu AI auto-allocation warning (updateTask):', autoErr.message);
-          saruAutoAllocation = { skipped: false, error: autoErr.message };
         }
       }
       const taskObj = typeof task.toObject === 'function' ? task.toObject() : task;
@@ -745,7 +724,7 @@ const cloneTask = async (req, res) => {
       requiredLinks: Array.isArray(source.requiredLinks) ? source.requiredLinks : []
     });
 
-    let saruAutoAllocation = null;
+    const saruAutoAllocation = null;
     if (normalizedStatus !== 'draft') {
       invalidateStudentAnalyticsCache();
       await emitPublishedTaskNotifications({
@@ -753,16 +732,6 @@ const cloneTask = async (req, res) => {
         batchId: cloned.batchId,
         userName: req.user?.name || 'Mentor'
       });
-      try {
-        saruAutoAllocation = await autoSyncClusterBWorkloadForPublishedTasks({
-          batchId: cloned.batchId,
-          tasks: [cloned],
-          actor: req.user
-        });
-      } catch (autoErr) {
-        console.warn('SaRu AI auto-allocation warning (cloneTask):', autoErr.message);
-        saruAutoAllocation = { skipped: false, error: autoErr.message };
-      }
     }
 
     const populated = await Task.findById(cloned._id)
@@ -1398,7 +1367,7 @@ const bulkCreateTasks = async (req, res) => {
     const allSavedTasks = [...insertedTasks, ...updatedTasks];
     const publishedTasks = allSavedTasks.filter(t => t.status !== 'draft');
 
-    let saruAutoAllocation = null;
+    const saruAutoAllocation = null;
     if (publishedTasks.length > 0) {
       invalidateStudentAnalyticsCache();
       await emitPublishedTaskNotifications({
@@ -1406,16 +1375,6 @@ const bulkCreateTasks = async (req, res) => {
         batchId,
         userName: req.user?.name || 'Mentor'
       });
-      try {
-        saruAutoAllocation = await autoSyncClusterBWorkloadForPublishedTasks({
-          batchId,
-          tasks: publishedTasks,
-          actor: req.user
-        });
-      } catch (autoErr) {
-        console.warn('SaRu AI auto-allocation warning (bulkCreateTasks):', autoErr.message);
-        saruAutoAllocation = { skipped: false, error: autoErr.message };
-      }
     }
 
     res.status(201).json({

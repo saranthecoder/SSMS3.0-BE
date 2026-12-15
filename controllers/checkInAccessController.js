@@ -1749,18 +1749,31 @@ const saveDailyWorkload = async (req, res) => {
 const resyncClusterBTaskTimingsForDate = ({ batchId, dateStr, actor }) => {
   try {
     const Task = require('../models/Task');
+    const StudentTaskAllocation = require('../models/StudentTaskAllocation');
     const { autoSyncClusterBWorkloadForPublishedTasks } = require('./workloadPublicationController');
-    const { getISTWeekBucketForDateStr, resolveTaskEffectiveISTDateStr } = require('../utils/weeklyWorkloadPublication');
-    const bucket = getISTWeekBucketForDateStr(dateStr);
-    Task.find({ batchId, status: { $ne: 'draft' } })
-      .select('_id batchId clusterId clusterNameSnapshot category workloadCategory scheduledAt dueDate status')
+    const { resolveTaskEffectiveISTDateStr } = require('../utils/weeklyWorkloadPublication');
+    StudentTaskAllocation.find({
+      batchId,
+      weekStartDate: { $lte: dateStr },
+      weekEndDate: { $gte: dateStr },
+      status: 'active'
+    })
+      .select('taskId')
       .lean()
-      .then(batchTasks => {
-        const sameDayTasks = batchTasks.filter(t => resolveTaskEffectiveISTDateStr(t) === dateStr);
-        if (sameDayTasks.length > 0) {
-          return autoSyncClusterBWorkloadForPublishedTasks({ batchId, tasks: sameDayTasks, actor });
-        }
-        return null;
+      .then(existingAllocs => {
+        if (!Array.isArray(existingAllocs) || existingAllocs.length === 0) return null;
+        const allocatedIds = Array.from(new Set(existingAllocs.map(a => a.taskId).filter(Boolean)));
+        if (allocatedIds.length === 0) return null;
+        return Task.find({ _id: { $in: allocatedIds }, batchId, status: { $ne: 'draft' } })
+          .select('_id batchId clusterId clusterNameSnapshot category workloadCategory scheduledAt dueDate status')
+          .lean()
+          .then(sameDayTasks => {
+            const matched = sameDayTasks.filter(t => resolveTaskEffectiveISTDateStr(t) === dateStr);
+            if (matched.length > 0) {
+              return autoSyncClusterBWorkloadForPublishedTasks({ batchId, tasks: matched, actor });
+            }
+            return null;
+          });
       })
       .catch(() => {});
   } catch {}
@@ -2725,16 +2738,26 @@ const syncAfterFestivalChange = async ({ batchId, targetDateStr, isAdded, actor 
     }
   }
 
-  const weekTasks = allBatchTasks.filter(t => {
-    const d = resolveTaskEffectiveISTDateStr(t);
-    return bucket.weekStartDate && bucket.weekEndDate && d >= bucket.weekStartDate && d <= bucket.weekEndDate;
-  });
-  if (weekTasks.length > 0) {
-    await autoSyncClusterBWorkloadForPublishedTasks({
-      batchId,
-      tasks: weekTasks,
-      actor
-    }).catch(err => console.warn('Festival task auto-sync warning:', err.message));
+  const existingActiveAllocs = await StudentTaskAllocation.find({
+    batchId,
+    weekStartDate: { $lte: targetDateStr },
+    weekEndDate: { $gte: targetDateStr },
+    status: 'active'
+  }).select('taskId').lean();
+  if (existingActiveAllocs.length > 0) {
+    const activeAllocTaskIdSet = new Set(existingActiveAllocs.map(a => String(a.taskId)));
+    const weekTasks = allBatchTasks.filter(t => {
+      if (!activeAllocTaskIdSet.has(String(t._id))) return false;
+      const d = resolveTaskEffectiveISTDateStr(t);
+      return bucket.weekStartDate && bucket.weekEndDate && d >= bucket.weekStartDate && d <= bucket.weekEndDate;
+    });
+    if (weekTasks.length > 0) {
+      await autoSyncClusterBWorkloadForPublishedTasks({
+        batchId,
+        tasks: weekTasks,
+        actor
+      }).catch(err => console.warn('Festival task auto-sync warning:', err.message));
+    }
   }
 };
 
