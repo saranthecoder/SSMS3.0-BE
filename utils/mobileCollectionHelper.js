@@ -196,7 +196,7 @@ const verifyDynamicQrToken = ({
  */
 const rotateSessionNonceIfDue = (session, nowMs = Date.now(), force = false) => {
   if (!session) return false;
-  const intervalMs = Math.max(15, Number(session.rotationIntervalSeconds || 30)) * 1000;
+  const intervalMs = Math.max(15, Number(session.rotationIntervalSeconds || 120)) * 1000;
   const lastRotatedMs = session.qrRotatedAt ? new Date(session.qrRotatedAt).getTime() : 0;
 
   if (!force && session.currentTokenNonce && (nowMs - lastRotatedMs) < intervalMs) {

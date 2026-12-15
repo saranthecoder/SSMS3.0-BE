@@ -56,9 +56,9 @@ const mobileCollectionSessionSchema = new mongoose.Schema({
   },
   rotationIntervalSeconds: {
     type: Number,
-    default: 30,
+    default: 120,
     min: 15,
-    max: 300
+    max: 1800
   },
   isActive: {
     type: Boolean,

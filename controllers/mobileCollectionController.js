@@ -49,7 +49,7 @@ const buildClientOrigin = (req) => {
 
 const buildSessionQrPayload = (session, req) => {
   if (!session) return null;
-  const intervalSec = Math.max(15, Number(session.rotationIntervalSeconds || 30));
+  const intervalSec = Math.max(15, Number(session.rotationIntervalSeconds || 120));
   const rotatedMs = session.qrRotatedAt ? new Date(session.qrRotatedAt).getTime() : Date.now();
   // Give 2 rotation cycles + 15s grace so camera capture right near a tick remains valid
   const ttlMs = (intervalSec * 2 + 15) * 1000;
@@ -264,7 +264,7 @@ const generateDailySession = async (req, res) => {
     const actor = getActorSnapshot(req.user, req);
     let session = await MobileCollectionSession.findOne({ batchId, dateStr });
     const parsedInterval = rotationIntervalSeconds !== undefined
-      ? Math.min(300, Math.max(15, Number(rotationIntervalSeconds) || 30))
+      ? Math.min(1800, Math.max(15, Number(rotationIntervalSeconds) || 120))
       : undefined;
 
     if (!session) {
@@ -275,7 +275,7 @@ const generateDailySession = async (req, res) => {
         currentTokenNonce: generateNonce(16),
         previousTokenNonce: '',
         qrRotatedAt: new Date(),
-        rotationIntervalSeconds: parsedInterval || 30,
+        rotationIntervalSeconds: parsedInterval || 120,
         isActive: true,
         isEnforced: isEnforced !== undefined ? Boolean(isEnforced) : true,
         autoEnableCheckInOnConfirm: autoEnableCheckInOnConfirm !== undefined ? Boolean(autoEnableCheckInOnConfirm) : true,
@@ -516,7 +516,7 @@ const updateSessionSettings = async (req, res) => {
       changes.push(`autoEnableCheckIn=${session.autoEnableCheckInOnConfirm}`);
     }
     if (rotationIntervalSeconds !== undefined) {
-      session.rotationIntervalSeconds = Math.min(300, Math.max(15, Number(rotationIntervalSeconds) || 30));
+      session.rotationIntervalSeconds = Math.min(1800, Math.max(15, Number(rotationIntervalSeconds) || 120));
       changes.push(`rotationInterval=${session.rotationIntervalSeconds}s`);
     }
 
