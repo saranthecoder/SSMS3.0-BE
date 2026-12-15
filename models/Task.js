@@ -24,16 +24,16 @@ const taskSchema = new mongoose.Schema({
     },
     allowedLanguages: {
       type: [String],
-      default: ['python', 'cpp', 'java', 'c', 'javascript']
+      default: ['java']
     },
     defaultLanguage: {
       type: String,
-      default: 'python'
+      default: 'java'
     },
     starterFiles: [{
       filename: { type: String, required: true },
       content: { type: String, default: '' },
-      language: { type: String, default: 'python' }
+      language: { type: String, default: 'java' }
     }],
     expectedTimeComplexity: {
       type: String,

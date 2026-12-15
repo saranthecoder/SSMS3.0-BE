@@ -436,7 +436,7 @@ const checkIn = async (req, res) => {
       const [mobBatch, mobSession, mobRecord] = await Promise.all([
         Batch.findById(checkBatchId).select('requireMobileCollection').lean(),
         MobileCollectionSession.findOne({ batchId: checkBatchId, dateStr }).select('isActive isEnforced').lean(),
-        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: checkBatchId, dateStr }).select('status scannedAt confirmedAt').lean()
+        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: checkBatchId, dateStr }).select('status scannedAt confirmedAt depositCount initialCheckInGranted returnedAt').lean()
       ]);
       const mobGate = evaluateMobileCheckInRestriction({
         batch: mobBatch,

@@ -600,10 +600,10 @@ const formatISTTimeShort = (dt) => {
 /**
  * Splits a student's selected tasks across personalized schedule windows based on:
  *  - Cluster A's earliest release timing (or Batch Check-In / WFH start) on each date
- *  - The student's % working hours (derived from Cluster A working hours * workloadPercent)
- *  - The number of tasks allocated to that student on that date & mode
+ *  - Inverse workload % deadline scaling: higher workload % keeps tighter per-task deadlines,
+ *    while lower workload % (75%, 50%, 25%) grants proportionally longer / more relaxed per-task deadlines.
  *
- * When workloadPercent === 100, Cluster A's original scheduledAt & dueDate are preserved verbatim.
+ * When workloadPercent === 100 without a custom override, Cluster A's original scheduledAt & dueDate are preserved verbatim.
  */
 const assignPersonalizedScheduleTimings = ({
   selectedTasks = [],
@@ -635,14 +635,18 @@ const assignPersonalizedScheduleTimings = ({
     return typeof dwByDate.get === 'function' ? (dwByDate.get(dateStr) || null) : (dwByDate[dateStr] || null);
   };
 
-  // Index Cluster A earliest release start & latest due end per (dateStr, mode)
+  // Index Cluster A earliest release start, latest due end, task count, and average task duration per (dateStr, mode)
   const sourceAnchorByGroup = new Map();
   const sourceEndByGroup = new Map();
+  const sourceCountByGroup = new Map();
+  const sourceDurationSumByGroup = new Map();
+  const sourceDurationCountByGroup = new Map();
   for (const st of sourceTasks || []) {
     const dStr = overrideDateStr || st.effectiveDateStr || '';
     if (!dStr) continue;
     const mode = overrideMode === 'custom_window' ? 'custom' : (st.workloadCategory === 'daily_wfh' ? 'daily_wfh' : 'classroom');
     const gKey = `${dStr}:${mode}`;
+    sourceCountByGroup.set(gKey, (sourceCountByGroup.get(gKey) || 0) + 1);
     const sMs = st.scheduledAt ? new Date(st.scheduledAt).getTime() : NaN;
     if (Number.isFinite(sMs)) {
       const cur = sourceAnchorByGroup.get(gKey);
@@ -656,6 +660,10 @@ const assignPersonalizedScheduleTimings = ({
       if (curEnd === undefined || eMs > curEnd) {
         sourceEndByGroup.set(gKey, eMs);
       }
+    }
+    if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs) {
+      sourceDurationSumByGroup.set(gKey, (sourceDurationSumByGroup.get(gKey) || 0) + (eMs - sMs));
+      sourceDurationCountByGroup.set(gKey, (sourceDurationCountByGroup.get(gKey) || 0) + 1);
     }
   }
 
@@ -725,27 +733,38 @@ const assignPersonalizedScheduleTimings = ({
     const kCount = entries.length;
     const minSlotMs = 5 * 60000;
     const minNeededMs = kCount * minSlotMs;
+    const sourceGroupCount = Math.max(kCount, sourceCountByGroup.get(gKey) || kCount);
+    const durCount = sourceDurationCountByGroup.get(gKey) || 0;
+    const avgSourceDurationMs = durCount > 0
+      ? Math.round((sourceDurationSumByGroup.get(gKey) || 0) / durCount)
+      : 0;
 
-    let scaledTaskWindowMs;
+    let baseWindowMs;
     if (overrideMode === 'custom_window') {
       const customEndMs = parseISTDateTimeMs(dStr, overrideEndHHmm);
-      const customBaseSpanMs = (Number.isFinite(customEndMs) && customEndMs > anchorStartMs)
+      baseWindowMs = (Number.isFinite(customEndMs) && customEndMs > anchorStartMs)
         ? (customEndMs - anchorStartMs)
         : Math.round(rawHours * 3600 * 1000);
-      scaledTaskWindowMs = Math.round((customBaseSpanMs * pct) / 100);
     } else if (useExplicitTaskSpan) {
-      scaledTaskWindowMs = Math.round((sourceTaskSpanMs * pct) / 100);
+      const sequentialWindowMs = sourceGroupCount * avgSourceDurationMs;
+      baseWindowMs = Math.max(sourceTaskSpanMs, sequentialWindowMs);
     } else {
-      scaledTaskWindowMs = Math.round(scaleClusterBHours(rawHours, pct) * 3600 * 1000);
+      baseWindowMs = Math.round(scaleClusterBHours(rawHours, 100) * 3600 * 1000);
     }
+
+    const basePerTaskMs = Math.max(minSlotMs, Math.round(baseWindowMs / sourceGroupCount));
+    const perTaskMs = Math.max(minSlotMs, Math.round((basePerTaskMs * 100) / pct));
+    const scaledTaskWindowMs = kCount * perTaskMs;
 
     const requestedSpanMs = Math.max(minNeededMs, scaledTaskWindowMs);
     const availableDayMs = Number.isFinite(endOfDayMs) ? Math.max(minNeededMs, endOfDayMs - anchorStartMs) : requestedSpanMs;
     const totalSpanMs = Math.min(requestedSpanMs, availableDayMs);
-    const effectiveHoursLabel = totalSpanMs >= 3600 * 1000
-      ? `${Number((totalSpanMs / 3600000).toFixed(1))}h`
-      : `${Math.round(totalSpanMs / 60000)}m`;
     const studentHours = Number((totalSpanMs / 3600000).toFixed(2));
+    const formatSpanLabel = (ms) => (
+      ms >= 3600 * 1000
+        ? `${Number((ms / 3600000).toFixed(1))}h`
+        : `${Math.round(ms / 60000)}m`
+    );
 
     const orderedEntries = [...entries].sort((a, b) => {
       const aMs = new Date(a.task.scheduledAt || a.task.dueDate || 0).getTime() || 0;
@@ -761,7 +780,8 @@ const assignPersonalizedScheduleTimings = ({
       );
       const scheduledAtDate = new Date(slotStartMs);
       const dueAtDate = new Date(slotEndMs);
-      const slotLabel = `${formatISTTimeShort(scheduledAtDate)} → ${formatISTTimeShort(dueAtDate)} (${effectiveHoursLabel} • ${pct}%)`;
+      const slotSpanLabel = formatSpanLabel(slotEndMs - slotStartMs);
+      const slotLabel = `${formatISTTimeShort(scheduledAtDate)} → ${formatISTTimeShort(dueAtDate)} (${slotSpanLabel}/task • ${pct}%)`;
 
       result[idx] = {
         ...task,
@@ -770,7 +790,7 @@ const assignPersonalizedScheduleTimings = ({
         dueDate: dueAtDate,
         allocatedWorkingHours: studentHours,
         scheduleSlotLabel: slotLabel,
-        selectionReason: `${task.selectionReason || ''} Schedule (${pct}% • ${effectiveHoursLabel}): ${slotLabel}.`.trim()
+        selectionReason: `${task.selectionReason || ''} Schedule (${pct}% • ${slotSpanLabel}/task): ${slotLabel}.`.trim()
       };
     });
   }

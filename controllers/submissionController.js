@@ -469,7 +469,7 @@ const submitCodingTask = async (req, res) => {
     const {
       taskId,
       files,
-      language = 'python',
+      language = 'java',
       entryFile = '',
       antiCheat = {}
     } = req.body || {};

@@ -263,3 +263,26 @@ test('resolveBatchPeriodSelection defaults to latest saved period without mixing
   assert.equal(resolveBatchPeriodSelection({ requestedPeriodKey: 'cumulative_2026-12-02', availablePeriods }), 'cumulative_2026-12-02');
   assert.equal(resolveBatchPeriodSelection({ requestedPeriodKey: 'all', availablePeriods }), null);
 });
+
+test('calculateTaskAndGradeMetrics skips unsubmitted optional tasks from required assignment counts', () => {
+  const tasks = [
+    { _id: 't1', title: 'Core Task', category: 'CW', isOptional: false, createdAt: new Date('2026-12-01T06:00:00Z'), dueDate: new Date('2026-12-02T18:00:00Z'), maxMarks: 100 },
+    { _id: 't2', title: 'Optional Bonus', category: 'HW', isOptional: true, createdAt: new Date('2026-12-01T06:00:00Z'), dueDate: new Date('2026-12-02T18:00:00Z'), maxMarks: 50 }
+  ];
+  const submissionByTaskId = new Map([
+    ['t1', { _id: 's1', taskId: 't1', status: 'graded', submittedAt: new Date('2026-12-01T12:00:00Z') }]
+  ]);
+
+  const res = calculateTaskAndGradeMetrics({
+    tasks,
+    submissionByTaskId,
+    gradeBySubmissionId: new Map(),
+    effectiveStart: '2026-12-01',
+    effectiveEnd: '2026-12-05'
+  });
+
+  assert.equal(res.tasks.assigned, 1);
+  assert.equal(res.tasks.completed, 1);
+  assert.equal(res.tasks.overdue, 0);
+  assert.equal(res.tasks.completionPercentage, 100);
+});

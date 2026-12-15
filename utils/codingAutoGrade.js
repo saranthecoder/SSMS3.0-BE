@@ -10,7 +10,7 @@ const redactCodingTaskForStudent = (taskObj) => {
   const allCases = Array.isArray(spec.testCases) ? spec.testCases : [];
   const sampleCases = allCases.filter((tc) => tc && tc.isSample !== false);
   const hiddenCount = Math.max(0, allCases.length - sampleCases.length);
-  const defLang = spec.defaultLanguage || (Array.isArray(spec.allowedLanguages) && spec.allowedLanguages[0]) || 'python';
+  const defLang = spec.defaultLanguage || (Array.isArray(spec.allowedLanguages) && spec.allowedLanguages[0]) || 'java';
   const starterFiles = Array.isArray(spec.starterFiles) && spec.starterFiles.length > 0
     ? spec.starterFiles
     : [buildDefaultStarterCode(defLang)];
@@ -37,7 +37,7 @@ const computeCodingAutoGrade = ({
   totalCount = 0,
   maxMarks = 10,
   latePenalty = 0,
-  language = 'python',
+  language = 'java',
   saruComplexity = null
 }) => {
   const safeMax = Number(maxMarks) > 0 ? Number(maxMarks) : 10;

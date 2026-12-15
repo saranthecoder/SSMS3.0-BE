@@ -3,7 +3,7 @@ const MockDriveScore = require('../models/MockDriveScore');
 const Enrollment = require('../models/Enrollment');
 const User = require('../models/User');
 const xlsx = require('xlsx');
-const { matchMockDriveRows, parseMockDriveRow } = require('../utils/mockDriveParser');
+const { matchMockDriveRows, parseMockDriveRow, normalizeMockDrivePercentage } = require('../utils/mockDriveParser');
 
 const https = require('https');
 const http = require('http');
@@ -213,9 +213,11 @@ const saveMockDrive = async (req, res) => {
         matchedStudentIds.add(studentIdStr);
 
         const totalMarksNum = Number(item.rowData.totalMarks) || 0;
-        const calcPct = (item.rowData.percentage && Number(item.rowData.percentage) > 0)
-          ? Number(item.rowData.percentage)
-          : (maxMarks > 0 ? Math.round((totalMarksNum / maxMarks) * 10000) / 100 : 0);
+        const calcPct = normalizeMockDrivePercentage({
+          rawPercentage: item.rowData.percentage,
+          totalMarks: totalMarksNum,
+          maxMarks
+        });
         const isAttended = item.rowData.attended !== undefined ? Boolean(item.rowData.attended) : true;
 
         const scoreRecord = await MockDriveScore.create({
@@ -376,9 +378,11 @@ const getStudentMockDriveScores = async (req, res) => {
     const formattedScores = scores.map(s => {
       const doc = s.toObject();
       const maxMarks = doc.mockDriveId?.maxMarks || 0;
-      if ((!doc.percentage || doc.percentage === 0) && doc.totalMarks > 0 && maxMarks > 0) {
-        doc.percentage = Math.round(((doc.totalMarks / maxMarks) * 100) * 100) / 100;
-      }
+      doc.percentage = normalizeMockDrivePercentage({
+        rawPercentage: doc.percentage,
+        totalMarks: doc.totalMarks,
+        maxMarks
+      });
       return doc;
     });
 
@@ -437,8 +441,14 @@ const updateStudentScoreManually = async (req, res) => {
     scoreRecord.coding = coding !== undefined ? coding : scoreRecord.coding;
     scoreRecord.techHr = techHr !== undefined ? techHr : scoreRecord.techHr;
     scoreRecord.hr = hr !== undefined ? hr : scoreRecord.hr;
+    const mockDriveMeta = await MockDrive.findById(mockDriveId).select('maxMarks').lean();
     scoreRecord.totalMarks = totalMarks !== undefined ? totalMarks : scoreRecord.totalMarks;
-    scoreRecord.percentage = percentage !== undefined ? percentage : scoreRecord.percentage;
+    const rawPctInput = percentage !== undefined ? percentage : scoreRecord.percentage;
+    scoreRecord.percentage = normalizeMockDrivePercentage({
+      rawPercentage: rawPctInput,
+      totalMarks: scoreRecord.totalMarks,
+      maxMarks: mockDriveMeta?.maxMarks || 0
+    });
     scoreRecord.grade = grade !== undefined ? grade : scoreRecord.grade;
     scoreRecord.attended = attended !== undefined ? attended : scoreRecord.attended;
 

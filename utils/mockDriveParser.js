@@ -83,6 +83,37 @@ const extractSheetMaxMarks = (headers = []) => {
   return parsedMaxMarks;
 };
 
+/**
+ * Normalizes a Mock Drive percentage to a 0-100 scale, converting Excel/Sheets
+ * decimal fractions (e.g. 0.9142 -> 91.42) and falling back to totalMarks/maxMarks.
+ */
+const normalizeMockDrivePercentage = ({ rawPercentage, totalMarks = 0, maxMarks = 0 } = {}) => {
+  const tot = Number(totalMarks) || 0;
+  const maxM = Number(maxMarks) || 0;
+  const computedPct = maxM > 0 ? Math.round(((tot / maxM) * 100) * 100) / 100 : null;
+
+  if (rawPercentage === undefined || rawPercentage === null || rawPercentage === '') {
+    return computedPct !== null ? computedPct : 0;
+  }
+
+  const rawNum = Number(String(rawPercentage).replace('%', '').trim());
+  if (isNaN(rawNum) || rawNum <= 0) {
+    return computedPct !== null ? computedPct : 0;
+  }
+
+  if (rawNum <= 1) {
+    if (computedPct !== null && computedPct > 2) {
+      const scaled = Math.round((rawNum * 100) * 100) / 100;
+      return Math.abs(scaled - computedPct) <= Math.abs(rawNum - computedPct) ? scaled : computedPct;
+    }
+    if (maxM === 0 && tot > 1) {
+      return Math.round((rawNum * 100) * 100) / 100;
+    }
+  }
+
+  return Math.round(rawNum * 100) / 100;
+};
+
 const parseMockDriveRow = (row) => {
   let studentName = '';
   let studentEmail = '';
@@ -117,9 +148,13 @@ const parseMockDriveRow = (row) => {
       const parsedTotal = parseScoreCell(value);
       if (parsedTotal) totalMarks = parsedTotal.score;
     } else if (k.includes('percent') || k.includes('%')) {
+      const hasPercentSign = String(value).includes('%');
       const cleanedPct = String(value).replace('%', '').trim();
       const numPct = Number(cleanedPct);
-      if (!isNaN(numPct)) percentage = numPct;
+      if (!isNaN(numPct)) {
+        // Store numeric percentage; post-row check converts raw <= 1 decimals using round maxMarks or controller maxMarks
+        percentage = (!hasPercentSign && numPct > 0 && numPct <= 1) ? numPct : numPct;
+      }
     } else if (k.includes('grade') || k.includes('status') || k.includes('result')) {
       const trimmedGrade = String(value).trim();
       grade = trimmedGrade;
@@ -154,12 +189,12 @@ const parseMockDriveRow = (row) => {
     }
   }
 
-  if (percentage === null || percentage === 0) {
-    const maxFromRounds = roundScores.reduce((sum, r) => sum + (Number(r.maxMarks) || 0), 0);
-    if (maxFromRounds > 0 && totalMarks > 0) {
-      percentage = Math.round((totalMarks / maxFromRounds) * 10000) / 100;
-    }
-  }
+  const maxFromRounds = roundScores.reduce((sum, r) => sum + (Number(r.maxMarks) || 0), 0);
+  percentage = normalizeMockDrivePercentage({
+    rawPercentage: percentage,
+    totalMarks,
+    maxMarks: maxFromRounds
+  });
 
   const attended = explicitAttended !== null
     ? explicitAttended
@@ -230,6 +265,14 @@ const matchMockDriveRows = (rawData = [], students = []) => {
       }
     });
 
+    if (parsedMaxMarks > 0) {
+      parsedData.percentage = normalizeMockDrivePercentage({
+        rawPercentage: parsedData.percentage,
+        totalMarks: parsedData.totalMarks,
+        maxMarks: parsedMaxMarks
+      });
+    }
+
     let matchedStudent = null;
     const cleanRoll = (parsedData.rollNumber || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const normalizedEmail = (parsedData.studentEmail || '').toLowerCase().trim();
@@ -278,6 +321,7 @@ const matchMockDriveRows = (rawData = [], students = []) => {
 
 module.exports = {
   extractSheetMaxMarks,
+  normalizeMockDrivePercentage,
   parseMockDriveRow,
   matchMockDriveRows
 };

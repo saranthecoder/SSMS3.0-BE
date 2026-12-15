@@ -217,7 +217,7 @@ const getLeaderboardData = async (batchId) => {
 };
 
 const { getApprovedBatchIds } = require('../utils/studentBatchCache');
-const { computeStudentAttendanceStats } = require('../utils/studentAttendanceStats');
+const { computeStudentAttendanceStats, buildStudentDateMetaMap } = require('../utils/studentAttendanceStats');
 
 // In-memory cache for student analytics & cluster leaderboard to avoid heavy queries.
 const studentAnalyticsCache = {};
@@ -765,6 +765,7 @@ const getStudentAnalytics = async (req, res) => {
         {
           $group: {
             _id: '$dateStr',
+            nonLeaveCount: { $sum: { $cond: [{ $ne: ['$status', 'Leave'] }, 1, 0] } },
             onsiteAllocated: { $max: '$onsiteAllocated' },
             wfhAllocated: { $max: '$wfhAllocated' },
             maxOnsiteSecs: { $max: '$onsiteDurationSeconds' },
@@ -779,30 +780,6 @@ const getStudentAnalytics = async (req, res) => {
       dwQuery ? DailyWorkload.find(dwQuery).sort({ updatedAt: -1 }).lean() : Promise.resolve([])
     ]);
 
-    const dateMetaMap = new Map();
-    for (const row of batchDateAgg) {
-      if (!row._id) continue;
-      dateMetaMap.set(row._id, {
-        onsiteAllocated: Boolean(row.onsiteAllocated || (row.maxOnsiteSecs || 0) > 0),
-        wfhAllocated: Boolean(row.wfhAllocated || (row.maxWfhSecs || 0) > 0),
-        onsiteMinHours: row.onsiteMinHours || 2,
-        wfhMinHours: row.wfhMinHours || 3,
-        onsiteMaxHours: row.onsiteMaxHours || 10,
-        wfhMaxHours: row.wfhMaxHours || 10
-      });
-    }
-
-    // Group DailyWorkload docs by clusterKey:dateStr so shifted students use historical cluster on each date
-    const wlByKeyDate = new Map();
-    const wlDatesSet = new Set();
-    for (const wl of dailyWorkloads) {
-      if (!wl.dateStr) continue;
-      wlDatesSet.add(wl.dateStr);
-      const cKey = wl.clusterKey || buildClusterKey(wl.clusterId);
-      const mapKey = `${cKey}:${wl.dateStr}`;
-      if (!wlByKeyDate.has(mapKey)) wlByKeyDate.set(mapKey, wl);
-    }
-
     const primaryClusterDoc = primaryEnrollment?.clusterId && typeof primaryEnrollment.clusterId === 'object' && !primaryEnrollment.clusterId.isDeleted
       ? primaryEnrollment.clusterId
       : null;
@@ -811,48 +788,15 @@ const getStudentAnalytics = async (req, res) => {
       ? memberships.filter(m => normalizeIdStr(m.batchId) === normalizeIdStr(primaryBatch._id))
       : [];
 
-    const studentAttDatesSet = new Set(attendanceLogs.map(l => l.dateStr).filter(Boolean));
-    for (const dStr of wlDatesSet) {
-      const dateClusterId = resolveClusterIdForDate({
-        memberships: primaryBatchMemberships,
-        fallbackClusterId: primaryFallbackClusterId,
-        dateStr: dStr
-      });
-      const wl = wlByKeyDate.get(`${buildClusterKey(dateClusterId)}:${dStr}`)
-        || wlByKeyDate.get(`batch:${dStr}`);
-      if (!wl) {
-        if (!studentAttDatesSet.has(dStr)) {
-          dateMetaMap.delete(dStr);
-        }
-        continue;
-      }
-      const existing = dateMetaMap.get(dStr) || {};
-      dateMetaMap.set(dStr, {
-        _fromWorkload: true,
-        onsiteAllocated: Boolean(wl.onsiteAllocated || existing.onsiteAllocated),
-        wfhAllocated: Boolean(wl.wfhAllocated || existing.wfhAllocated),
-        onsiteMinHours: wl.onsiteMinHours || existing.onsiteMinHours || 2,
-        wfhMinHours: wl.wfhMinHours || existing.wfhMinHours || 3,
-        onsiteMaxHours: wl.onsiteMaxHours || existing.onsiteMaxHours || 10,
-        wfhMaxHours: wl.wfhMaxHours || existing.wfhMaxHours || 10
-      });
-    }
-
-    const studentLogsByDate = new Map();
-    for (const log of attendanceLogs) {
-      if (!log.dateStr || studentLogsByDate.has(log.dateStr)) continue;
-      studentLogsByDate.set(log.dateStr, log);
-      if (!dateMetaMap.has(log.dateStr)) {
-        dateMetaMap.set(log.dateStr, {
-          onsiteAllocated: Boolean(log.onsiteAllocated || (log.onsiteDurationSeconds || 0) > 0),
-          wfhAllocated: Boolean(log.wfhAllocated || (log.wfhDurationSeconds || 0) > 0),
-          onsiteMinHours: log.onsiteMinHours || 2,
-          wfhMinHours: log.wfhMinHours || 3,
-          onsiteMaxHours: log.onsiteMaxHours || 10,
-          wfhMaxHours: log.wfhMaxHours || 10
-        });
-      }
-    }
+    const { dateMetaMap, studentLogsByDate } = buildStudentDateMetaMap({
+      batchDateAgg,
+      dailyWorkloads,
+      attendanceLogs,
+      memberships: primaryBatchMemberships,
+      fallbackClusterId: primaryFallbackClusterId,
+      resolveClusterIdForDate,
+      buildClusterKey
+    });
 
     const batchDates = Array.from(dateMetaMap.keys()).sort();
     const attendanceStats = computeStudentAttendanceStats({

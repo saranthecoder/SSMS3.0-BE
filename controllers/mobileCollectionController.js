@@ -15,6 +15,7 @@ const { buildFestivalDateSet, resolveStudentEffectiveDailyWorkload } = require('
 const {
   MOBILE_STATUS,
   CLEARED_STATUSES,
+  hasCompletedInitialMobileClearance,
   normalizeRollNumber,
   generateNonce,
   generateSessionCode,
@@ -160,6 +161,14 @@ const enableDailyCheckInForClearedStudent = async ({
     festivalDateSet
   }) || baseDw;
 
+  // Mobile collection grants Check-In access ONLY for On-Site workload — WFH never needs mobile deposit
+  if (effectivePolicy.holidayExempt) {
+    return { enabled: false, reason: 'Student has festival/Sunday holiday exemption today.' };
+  }
+  if (!effectivePolicy.onsiteAllocated && effectivePolicy.wfhAllocated) {
+    return { enabled: false, reason: 'WFH-only schedule today — mobile deposit check-in grant skipped.' };
+  }
+
   const onsiteMin = Number(effectivePolicy.onsiteMinHours ?? baseDw.onsiteMinHours ?? batch?.onsiteMinHours ?? 4);
   const onsiteMax = Number(effectivePolicy.onsiteMaxHours ?? baseDw.onsiteMaxHours ?? batch?.onsiteMaxHours ?? 10);
   const wfhMin = Number(effectivePolicy.wfhMinHours ?? baseDw.wfhMinHours ?? batch?.wfhMinHours ?? 4);
@@ -257,7 +266,11 @@ const revokeUnsubmittedOnsiteCheckInAccess = async ({ batchId, dateStr }) => {
   const clearedRecords = await MobileCollectionRecord.find({
     batchId,
     dateStr,
-    status: { $in: Array.from(CLEARED_STATUSES) }
+    $or: [
+      { status: { $in: Array.from(CLEARED_STATUSES) } },
+      { initialCheckInGranted: true },
+      { depositCount: { $gte: 1 } }
+    ]
   }).select('studentId').lean();
 
   const clearedIds = clearedRecords.map(r => r.studentId).filter(Boolean);
@@ -505,11 +518,12 @@ const getLiveSessionDashboard = async (req, res) => {
       .sort((a, b) => {
         const rank = (st) => {
           if (st === MOBILE_STATUS.AWAITING_DEPOSIT) return 0;
-          if (st === MOBILE_STATUS.NOT_BROUGHT_PENDING) return 1;
-          if (st === MOBILE_STATUS.DEPOSITED) return 2;
-          if (st === MOBILE_STATUS.NOT_BROUGHT_APPROVED) return 3;
-          if (st === MOBILE_STATUS.NOT_BROUGHT_REJECTED) return 4;
-          return 5;
+          if (st === MOBILE_STATUS.RELEASED_FOR_BREAK) return 1;
+          if (st === MOBILE_STATUS.NOT_BROUGHT_PENDING) return 2;
+          if (st === MOBILE_STATUS.DEPOSITED) return 3;
+          if (st === MOBILE_STATUS.NOT_BROUGHT_APPROVED) return 4;
+          if (st === MOBILE_STATUS.NOT_BROUGHT_REJECTED) return 5;
+          return 6;
         };
         const diff = rank(a.status) - rank(b.status);
         if (diff !== 0) return diff;
@@ -726,6 +740,7 @@ const scanDailyQrCode = async (req, res) => {
         clusterId: cObj?._id || matchedEnrollment.clusterId || null,
         clusterNameSnapshot: cObj?.name || matchedEnrollment.clusterNameSnapshot || '',
         status: MOBILE_STATUS.AWAITING_DEPOSIT,
+        depositCount: 0,
         scannedAt: now,
         scannedNonce: verificationResult.payload.n,
         scanCount: 1,
@@ -744,20 +759,26 @@ const scanDailyQrCode = async (req, res) => {
       });
     } else {
       const prevStatus = record.status;
+      const isRedeposit = prevStatus === MOBILE_STATUS.RELEASED_FOR_BREAK || Boolean(record.initialCheckInGranted) || (record.depositCount || 0) >= 1;
+      const nextRound = (record.depositCount || 0) + 1;
       record.status = MOBILE_STATUS.AWAITING_DEPOSIT;
       record.sessionId = matchedSession._id;
       record.scannedAt = now;
       record.scannedNonce = verificationResult.payload.n;
       record.scanCount = (record.scanCount || 0) + 1;
+      record.returnedAt = null;
+      record.returnedBy = null;
       if (deviceTag) record.deviceTag = String(deviceTag).trim().slice(0, 60);
       record.auditLogs.push({
-        action: 'QR_SCANNED',
+        action: isRedeposit ? 'QR_SCANNED_REDEPOSIT' : 'QR_SCANNED',
         fromStatus: prevStatus,
         toStatus: MOBILE_STATUS.AWAITING_DEPOSIT,
         actorId: actor.actorId,
         actorName: actor.actorName,
         actorRole: actor.actorRole,
-        note: 'Student scanned live QR code after previous status — awaiting physical submission at front bench',
+        note: isRedeposit
+          ? `Round #${nextRound} re-deposit QR scanned after lunch/break — awaiting physical confirmation (workload continues)`
+          : 'Student scanned live QR code after previous status — awaiting physical submission at front bench',
         ipAddress: actor.ipAddress,
         timestamp: now
       });
@@ -771,8 +792,11 @@ const scanDailyQrCode = async (req, res) => {
       dateStr
     });
 
+    const roundNum = (record.depositCount || 0) + 1;
     res.status(200).json({
-      message: 'QR verified! Status set to Awaiting Deposit. Hand over your mobile physically at the front bench for Mentor/Admin confirmation.',
+      message: roundNum > 1
+        ? `Round #${roundNum} re-deposit QR verified! Hand over your mobile at the front bench (your morning On-Site workload continues).`
+        : 'QR verified! Status set to Awaiting Deposit. Hand over your mobile physically at the front bench for Mentor/Admin confirmation.',
       record
     });
   } catch (error) {
@@ -819,6 +843,9 @@ const submitNotBroughtRequest = async (req, res) => {
     if (existing) {
       if (existing.status === MOBILE_STATUS.DEPOSITED) {
         return res.status(409).json({ message: 'Your mobile is already confirmed as Deposited today.' });
+      }
+      if (existing.status === MOBILE_STATUS.RELEASED_FOR_BREAK || (existing.depositCount || 0) >= 1) {
+        return res.status(409).json({ message: 'You already deposited your mobile earlier today and it was released for lunch/break. Please scan the QR code again to re-deposit.' });
       }
       if (existing.status === MOBILE_STATUS.AWAITING_DEPOSIT) {
         return res.status(409).json({ message: 'You already scanned today\'s QR (Awaiting Deposit). Hand over your mobile at the front bench.' });
@@ -994,42 +1021,102 @@ const confirmPhysicalDeposit = async (req, res) => {
     const session = await MobileCollectionSession.findOne({ batchId: resolvedBatchId, dateStr }).lean();
     const confirmedList = [];
     const affectedStudentIds = [];
+    let initialCheckInGrantedCount = 0;
+    let redepositCount = 0;
 
     for (const rec of targetRecords) {
       if (rec.batchId.toString() !== resolvedBatchId.toString()) continue;
       const prevStatus = rec.status;
+      let checkInRes = { enabled: false, continuedExisting: false };
+
       if (prevStatus !== MOBILE_STATUS.DEPOSITED) {
+        const nextCycleNumber = (Number(rec.depositCount || 0)) + 1;
+        // Grant On-Site Check-In access ONLY for the morning initial deposit (Cycle 1), never on 2nd+ re-deposits
+        const shouldGrantInitialCheckIn = !rec.initialCheckInGranted && nextCycleNumber === 1;
+
         rec.status = MOBILE_STATUS.DEPOSITED;
         rec.confirmedAt = now;
         rec.confirmedBy = req.user._id;
+        rec.returnedAt = null;
+        rec.returnedBy = null;
+        rec.depositCount = nextCycleNumber;
+        if (!rec.initialConfirmedAt) {
+          rec.initialConfirmedAt = now;
+        }
         if (deviceTag !== undefined && String(deviceTag).trim()) {
           rec.deviceTag = String(deviceTag).trim().slice(0, 60);
         }
+
+        if (shouldGrantInitialCheckIn) {
+          checkInRes = await enableDailyCheckInForClearedStudent({
+            studentId: rec.studentId,
+            batchId: rec.batchId,
+            dateStr: rec.dateStr,
+            actorUser: req.user,
+            session
+          });
+          if (checkInRes.enabled) {
+            rec.initialCheckInGranted = true;
+            initialCheckInGrantedCount += 1;
+          }
+        } else {
+          redepositCount += 1;
+          checkInRes = {
+            enabled: false,
+            continuedExisting: true,
+            reason: `Round #${nextCycleNumber} re-deposit: continuing existing On-Site workload without issuing another check-in.`
+          };
+        }
+
+        rec.depositCycles.push({
+          cycleNumber: nextCycleNumber,
+          scannedAt: rec.scannedAt || null,
+          confirmedAt: now,
+          confirmedBy: req.user._id,
+          deviceTag: rec.deviceTag || '',
+          checkInGranted: Boolean(checkInRes.enabled)
+        });
+
         rec.auditLogs.push({
-          action: 'PHYSICAL_DEPOSIT_CONFIRMED',
+          action: shouldGrantInitialCheckIn ? 'PHYSICAL_DEPOSIT_CONFIRMED' : 'REDEPOSIT_CONFIRMED',
           fromStatus: prevStatus,
           toStatus: MOBILE_STATUS.DEPOSITED,
           actorId: actor.actorId,
           actorName: actor.actorName,
           actorRole: actor.actorRole,
-          note: note ? String(note).trim() : 'Physical mobile verified and collected at front bench',
+          note: note
+            ? String(note).trim()
+            : shouldGrantInitialCheckIn
+              ? 'Morning deposit #1 confirmed at front bench — initial On-Site check-in enabled'
+              : `Post-lunch re-deposit #${nextCycleNumber} confirmed at front bench — existing On-Site workload continues`,
           ipAddress: actor.ipAddress,
           timestamp: now
         });
         await rec.save();
+      } else {
+        // Legacy idempotent safety: only grant if never granted on initial deposit #1
+        const isFirstDeposit = !rec.initialCheckInGranted && Number(rec.depositCount || 0) <= 1;
+        if (isFirstDeposit) {
+          checkInRes = await enableDailyCheckInForClearedStudent({
+            studentId: rec.studentId,
+            batchId: rec.batchId,
+            dateStr: rec.dateStr,
+            actorUser: req.user,
+            session
+          });
+          if (checkInRes.enabled) {
+            rec.initialCheckInGranted = true;
+            if (!rec.depositCount) rec.depositCount = 1;
+            await rec.save();
+            initialCheckInGrantedCount += 1;
+          }
+        }
       }
-
-      const checkInRes = await enableDailyCheckInForClearedStudent({
-        studentId: rec.studentId,
-        batchId: rec.batchId,
-        dateStr: rec.dateStr,
-        actorUser: req.user,
-        session
-      });
 
       confirmedList.push({
         record: rec,
-        checkInEnabled: Boolean(checkInRes.enabled)
+        checkInEnabled: Boolean(checkInRes.enabled),
+        continuedExistingWorkload: Boolean(checkInRes.continuedExisting)
       });
       affectedStudentIds.push(rec.studentId);
     }
@@ -1039,9 +1126,17 @@ const confirmPhysicalDeposit = async (req, res) => {
       dateStr
     });
 
+    const summaryParts = [];
+    if (initialCheckInGrantedCount > 0) summaryParts.push(`${initialCheckInGrantedCount} initial On-Site check-in(s) enabled`);
+    if (redepositCount > 0) summaryParts.push(`${redepositCount} post-lunch re-deposit(s) confirmed (workload continues)`);
+
     res.status(200).json({
-      message: `Confirmed physical mobile deposit for ${confirmedList.length} student(s) and enabled daily check-in.`,
+      message: summaryParts.length > 0
+        ? `Confirmed deposit for ${confirmedList.length} student(s): ${summaryParts.join('; ')}.`
+        : `Confirmed physical mobile deposit for ${confirmedList.length} student(s).`,
       confirmedCount: confirmedList.length,
+      initialCheckInGrantedCount,
+      redepositCount,
       results: confirmedList
     });
   } catch (error) {
@@ -1084,6 +1179,25 @@ const reviewNotBroughtRequest = async (req, res) => {
     record.adminReviewedAt = now;
     record.adminReviewedBy = req.user._id;
     record.adminReviewNote = note ? String(note).trim() : '';
+
+    let checkInRes = { enabled: false };
+    if (decision === 'approve' && !record.initialCheckInGranted) {
+      const session = await MobileCollectionSession.findOne({
+        batchId: record.batchId,
+        dateStr: record.dateStr
+      }).lean();
+      checkInRes = await enableDailyCheckInForClearedStudent({
+        studentId: record.studentId,
+        batchId: record.batchId,
+        dateStr: record.dateStr,
+        actorUser: req.user,
+        session
+      });
+      if (checkInRes.enabled) {
+        record.initialCheckInGranted = true;
+      }
+    }
+
     record.auditLogs.push({
       action: decision === 'approve' ? 'NOT_BROUGHT_APPROVED' : 'NOT_BROUGHT_REJECTED',
       fromStatus: prevStatus,
@@ -1096,21 +1210,6 @@ const reviewNotBroughtRequest = async (req, res) => {
       timestamp: now
     });
     await record.save();
-
-    let checkInRes = { enabled: false };
-    if (decision === 'approve') {
-      const session = await MobileCollectionSession.findOne({
-        batchId: record.batchId,
-        dateStr: record.dateStr
-      }).lean();
-      checkInRes = await enableDailyCheckInForClearedStudent({
-        studentId: record.studentId,
-        batchId: record.batchId,
-        dateStr: record.dateStr,
-        actorUser: req.user,
-        session
-      });
-    }
 
     emitMobileUpdate(record.batchId, [record.studentId], {
       action: decision === 'approve' ? 'not_brought_approved' : 'not_brought_rejected',
@@ -1130,47 +1229,102 @@ const reviewNotBroughtRequest = async (req, res) => {
   }
 };
 
-// @desc    Mentor/Admin marks deposited phones as physically returned at end of session
-// @route   POST /api/mobile-collection/mark-returned
+// @desc    Mentor/Admin releases deposited phones for lunch/break (re-deposit required) OR marks final return
+// @route   POST /api/mobile-collection/mark-returned (also POST /api/mobile-collection/release)
 // @access  Private (Mentor/Admin)
 const markMobilesReturned = async (req, res) => {
   try {
-    const { recordIds, batchId, note } = req.body;
-    if (!Array.isArray(recordIds) || recordIds.length === 0) {
-      return res.status(400).json({ message: 'recordIds array is required.' });
+    const {
+      recordIds,
+      batchId,
+      mode = 'final_return', // 'lunch_break' | 'final_return'
+      releaseAllDeposited = false,
+      note
+    } = req.body;
+
+    const isLunchRelease = mode === 'lunch_break';
+    const dateStr = getISTDateStr();
+
+    let records = [];
+    if (Array.isArray(recordIds) && recordIds.length > 0) {
+      records = await MobileCollectionRecord.find({
+        _id: { $in: recordIds },
+        status: MOBILE_STATUS.DEPOSITED
+      });
+    } else if ((isLunchRelease || releaseAllDeposited) && batchId) {
+      records = await MobileCollectionRecord.find({
+        batchId,
+        dateStr,
+        status: MOBILE_STATUS.DEPOSITED
+      });
+    } else {
+      return res.status(400).json({ message: 'recordIds array or batchId (for batch release) is required.' });
     }
 
-    const records = await MobileCollectionRecord.find({
-      _id: { $in: recordIds },
-      status: MOBILE_STATUS.DEPOSITED
-    });
-
     if (records.length === 0) {
-      return res.status(404).json({ message: 'No Deposited mobile records found to mark returned.' });
+      return res.status(404).json({ message: 'No currently Deposited mobiles found to release.' });
     }
 
     const targetBatchId = batchId || records[0].batchId;
     const batch = await Batch.findById(targetBatchId).select('_id mentorId mentors');
     if (!batch || !isBatchMentorOrAdmin(req.user, batch)) {
-      return res.status(403).json({ message: 'Not authorized to manage returns for this batch.' });
+      return res.status(403).json({ message: 'Not authorized to release or return mobiles for this batch.' });
     }
 
     const now = new Date();
     const actor = getActorSnapshot(req.user, req);
     const affectedStudentIds = [];
+    const defaultNote = isLunchRelease
+      ? 'Mobiles released for lunch break — students must scan QR & re-deposit upon return (On-Site workload continues)'
+      : 'Mobile physically returned to student after class';
 
     for (const rec of records) {
-      if (rec.returnedAt) continue;
+      if (rec.batchId.toString() !== targetBatchId.toString()) continue;
+      if (!isLunchRelease && rec.returnedAt) continue;
+
+      const prevCycles = Array.isArray(rec.depositCycles) ? rec.depositCycles : [];
+      if (prevCycles.length === 0) {
+        // Backfill morning cycle 1 for records created before depositCycles existed
+        rec.depositCycles.push({
+          cycleNumber: Math.max(1, Number(rec.depositCount || 0)),
+          scannedAt: rec.scannedAt || null,
+          confirmedAt: rec.confirmedAt || now,
+          confirmedBy: rec.confirmedBy || null,
+          deviceTag: rec.deviceTag || '',
+          releasedAt: now,
+          releasedBy: req.user._id,
+          releaseReason: note ? String(note).trim() : (isLunchRelease ? 'Lunch Break' : 'Class End'),
+          checkInGranted: true
+        });
+      } else {
+        const lastCycle = rec.depositCycles[rec.depositCycles.length - 1];
+        if (!lastCycle.releasedAt) {
+          lastCycle.releasedAt = now;
+          lastCycle.releasedBy = req.user._id;
+          lastCycle.releaseReason = note ? String(note).trim() : (isLunchRelease ? 'Lunch Break' : 'Class End');
+        }
+      }
+
+      if (!rec.depositCount || rec.depositCount < 1) {
+        rec.depositCount = 1;
+      }
+      rec.initialCheckInGranted = true;
       rec.returnedAt = now;
       rec.returnedBy = req.user._id;
+
+      if (isLunchRelease) {
+        // Move to released_for_break without revoking existing On-Site CheckInAccess or stopping Attendance timer
+        rec.status = MOBILE_STATUS.RELEASED_FOR_BREAK;
+      }
+
       rec.auditLogs.push({
-        action: 'MOBILE_RETURNED',
+        action: isLunchRelease ? 'MOBILE_RELEASED_FOR_LUNCH' : 'MOBILE_RETURNED',
         fromStatus: MOBILE_STATUS.DEPOSITED,
-        toStatus: MOBILE_STATUS.DEPOSITED,
+        toStatus: rec.status,
         actorId: actor.actorId,
         actorName: actor.actorName,
         actorRole: actor.actorRole,
-        note: note ? String(note).trim() : 'Mobile physically returned to student after class',
+        note: note ? String(note).trim() : defaultNote,
         ipAddress: actor.ipAddress,
         timestamp: now
       });
@@ -1178,9 +1332,15 @@ const markMobilesReturned = async (req, res) => {
       affectedStudentIds.push(rec.studentId);
     }
 
-    emitMobileUpdate(targetBatchId, affectedStudentIds, { action: 'mobile_returned' });
+    emitMobileUpdate(targetBatchId, affectedStudentIds, {
+      action: isLunchRelease ? 'mobile_released_for_lunch' : 'mobile_returned',
+      dateStr
+    });
     res.status(200).json({
-      message: `Marked ${affectedStudentIds.length} mobile(s) as returned.`,
+      message: isLunchRelease
+        ? `Released ${affectedStudentIds.length} mobile(s) for lunch/break. Existing On-Site check-ins continue; students can re-scan QR on return.`
+        : `Marked ${affectedStudentIds.length} mobile(s) as returned.`,
+      mode,
       returnedCount: affectedStudentIds.length
     });
   } catch (error) {
@@ -1284,7 +1444,7 @@ const getMyMobileCollectionStatus = async (req, res) => {
     }
 
     const batchId = primaryBatch._id;
-    const [session, record, checkInAccess, history] = await Promise.all([
+    const [session, record, checkInAccess, history, clusters, batchMeta] = await Promise.all([
       MobileCollectionSession.findOne({ batchId, dateStr })
         .select('dateStr sessionCode isActive isEnforced autoEnableCheckInOnConfirm note createdAt qrRotatedAt')
         .lean(),
@@ -1298,14 +1458,48 @@ const getMyMobileCollectionStatus = async (req, res) => {
         .limit(14)
         .populate('confirmedBy', 'name role')
         .populate('adminReviewedBy', 'name role')
-        .lean()
+        .lean(),
+      Cluster.find({ batchId, isDeleted: false }).select('_id name workloadType').lean(),
+      Batch.findById(batchId).select('onsiteAllocated wfhAllocated festivalDates').lean()
     ]);
+
+    let resolvedAccessMode = checkInAccess?.accessType || null;
+    if (!resolvedAccessMode) {
+      const cObj = primaryEnrollment?.clusterId && typeof primaryEnrollment.clusterId === 'object' && !primaryEnrollment.clusterId.isDeleted
+        ? primaryEnrollment.clusterId
+        : null;
+      const tier = resolveClusterTier(cObj || primaryEnrollment?.clusterNameSnapshot || '');
+      const clusterA = clusters.find(c => resolveClusterTier(c) === 'A') || null;
+      const cKey = buildClusterKey(cObj?._id || primaryEnrollment?.clusterId);
+      let dw = null;
+      if (tier === 'B' && clusterA?._id) {
+        dw = await DailyWorkload.findOne({ batchId, clusterKey: buildClusterKey(clusterA._id), dateStr }).lean();
+      }
+      if (!dw && cKey !== 'batch') {
+        dw = await DailyWorkload.findOne({ batchId, clusterKey: cKey, dateStr }).lean();
+      }
+      if (!dw) {
+        dw = await DailyWorkload.findOne({ batchId, clusterKey: 'batch', dateStr }).lean();
+      }
+      if (dw) {
+        const effDw = resolveStudentEffectiveDailyWorkload({
+          baseWorkload: dw,
+          enrollment: primaryEnrollment,
+          clusterTier: cObj?.workloadType || '',
+          dateStr,
+          festivalDateSet: buildFestivalDateSet(batchMeta?.festivalDates || [])
+        }) || dw;
+        if (!effDw.onsiteAllocated && effDw.wfhAllocated) {
+          resolvedAccessMode = 'wfh';
+        }
+      }
+    }
 
     const restriction = evaluateMobileCheckInRestriction({
       batch: primaryBatch,
       session,
       record,
-      accessType: checkInAccess?.accessType || 'on-site',
+      accessType: resolvedAccessMode || 'on-site',
       isTempAccessWithoutCheckIn: Boolean(req.user.tempAccessWithoutCheckIn)
     });
 
@@ -1319,7 +1513,7 @@ const getMyMobileCollectionStatus = async (req, res) => {
       },
       session: session || null,
       record: record || null,
-      accessType: checkInAccess?.accessType || null,
+      accessType: resolvedAccessMode,
       restriction,
       history
     });
@@ -1485,6 +1679,7 @@ const scanQrByRollNumber = async (req, res) => {
         clusterId: cObj?._id || matchedEnrollment.clusterId || null,
         clusterNameSnapshot: cObj?.name || matchedEnrollment.clusterNameSnapshot || '',
         status: MOBILE_STATUS.AWAITING_DEPOSIT,
+        depositCount: 0,
         scannedAt: now,
         scannedNonce: verificationResult.payload.n,
         scanCount: 1,
@@ -1503,20 +1698,26 @@ const scanQrByRollNumber = async (req, res) => {
       });
     } else {
       const prevStatus = record.status;
+      const isRedeposit = prevStatus === MOBILE_STATUS.RELEASED_FOR_BREAK || Boolean(record.initialCheckInGranted) || (record.depositCount || 0) >= 1;
+      const nextRound = (record.depositCount || 0) + 1;
       record.status = MOBILE_STATUS.AWAITING_DEPOSIT;
       record.sessionId = matchedSession._id;
       record.scannedAt = now;
       record.scannedNonce = verificationResult.payload.n;
       record.scanCount = (record.scanCount || 0) + 1;
+      record.returnedAt = null;
+      record.returnedBy = null;
       if (deviceTag) record.deviceTag = String(deviceTag).trim().slice(0, 60);
       record.auditLogs.push({
-        action: 'QR_SCANNED_ROLL_NUMBER',
+        action: isRedeposit ? 'QR_SCANNED_REDEPOSIT_ROLL_NUMBER' : 'QR_SCANNED_ROLL_NUMBER',
         fromStatus: prevStatus,
         toStatus: MOBILE_STATUS.AWAITING_DEPOSIT,
         actorId: studentUser._id,
         actorName: studentUser.name,
         actorRole: 'student',
-        note: `Submitted via Google Lens / Roll Number (${studentUser.rollNumber}) — awaiting physical deposit at front bench`,
+        note: isRedeposit
+          ? `Round #${nextRound} re-deposit via Google Lens / Roll Number (${studentUser.rollNumber}) — workload continues`
+          : `Submitted via Google Lens / Roll Number (${studentUser.rollNumber}) — awaiting physical deposit at front bench`,
         ipAddress: actorIp,
         timestamp: now
       });
@@ -1530,8 +1731,11 @@ const scanQrByRollNumber = async (req, res) => {
       dateStr
     });
 
+    const roundNum = (record.depositCount || 0) + 1;
     res.status(200).json({
-      message: `Submitted for ${studentUser.name} (${studentUser.rollNumber})! Status is now Awaiting Deposit — please hand over your mobile at the front bench.`,
+      message: roundNum > 1
+        ? `Round #${roundNum} re-deposit scanned for ${studentUser.name} (${studentUser.rollNumber})! Hand over your mobile at the front bench (your morning On-Site workload continues).`
+        : `Submitted for ${studentUser.name} (${studentUser.rollNumber})! Status is now Awaiting Deposit — please hand over your mobile at the front bench.`,
       record,
       student: {
         name: studentUser.name,

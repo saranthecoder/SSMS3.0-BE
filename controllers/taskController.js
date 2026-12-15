@@ -12,14 +12,19 @@ const { buildFestivalDateSet } = require('../utils/workloadPayload');
 const { filterTasksForStudentClusters, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
 const { loadStudentAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
 const { formatClusterBTaskTitle, CLUSTER_B_TITLE_SUFFIX_BY_PERCENT } = require('../utils/saruWorkloadEngine');
-const { parseCodingGoogleSheet, buildDefaultStarterCode } = require('../utils/codingSheetParser');
+const {
+  CODING_SHEET_TEMPLATE,
+  parseCodingFromText,
+  parseCodingGoogleSheet,
+  buildDefaultStarterCode
+} = require('../utils/codingSheetParser');
 const { redactCodingTaskForStudent } = require('../utils/codingAutoGrade');
 
 const sanitizeCodingSpecInput = (spec) => {
   if (!spec || typeof spec !== 'object') return undefined;
   const allowedLangs = Array.isArray(spec.allowedLanguages) && spec.allowedLanguages.length > 0
     ? spec.allowedLanguages
-    : ['python', 'cpp', 'java', 'c', 'javascript'];
+    : ['java'];
   const defaultLanguage = allowedLangs.includes(spec.defaultLanguage) ? spec.defaultLanguage : allowedLangs[0];
   const starterFiles = Array.isArray(spec.starterFiles) && spec.starterFiles.length > 0
     ? spec.starterFiles.map((f) => ({
@@ -1179,12 +1184,22 @@ const parseGoogleSheet = async (req, res) => {
 // @access  Private (Mentor/Admin)
 const parseCodingGoogleSheetEndpoint = async (req, res) => {
   try {
-    const { sheetUrl } = req.body || {};
-    if (!sheetUrl || typeof sheetUrl !== 'string' || !sheetUrl.trim()) {
-      return res.status(400).json({ message: 'Google Sheet URL is required.' });
+    const { sheetUrl, rawText } = req.body || {};
+    const hasRawText = typeof rawText === 'string' && rawText.trim().length > 0;
+    const hasSheetUrl = typeof sheetUrl === 'string' && sheetUrl.trim().length > 0;
+    if (!hasRawText && !hasSheetUrl) {
+      return res.status(400).json({
+        message: 'Provide a Google Sheet URL, pasted CSV/TSV coding table data, or upload a sheet file.'
+      });
     }
-    const parsed = await parseCodingGoogleSheet(sheetUrl.trim());
-    res.json(parsed);
+    const parsed = hasRawText
+      ? parseCodingFromText(rawText)
+      : await parseCodingGoogleSheet(sheetUrl.trim());
+    res.json({
+      ...parsed,
+      source: hasRawText ? 'pasted_or_file' : 'google_sheet',
+      templateFormat: CODING_SHEET_TEMPLATE
+    });
   } catch (error) {
     res.status(400).json({ message: error.message || 'Failed to parse Coding Google Sheet.' });
   }

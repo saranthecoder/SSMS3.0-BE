@@ -10,7 +10,7 @@ const runCodingWorkspace = async (req, res) => {
     const {
       taskId,
       files,
-      language = 'python',
+      language = 'java',
       entryFile = '',
       mode = 'sample',
       customStdin = ''
@@ -93,7 +93,7 @@ const executeIdeTerminal = async (req, res) => {
     const {
       taskId,
       files,
-      language = 'python',
+      language = 'java',
       entryFile = '',
       command = '',
       stdin = ''

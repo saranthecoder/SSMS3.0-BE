@@ -94,7 +94,8 @@ const parseTestCaseString = (raw, { defaultSample = true } = {}) => {
 
 const parseAllowedLanguages = (raw) => {
   const txt = String(raw || '').trim().toLowerCase();
-  if (!txt || txt === 'all') return [...ALLOWED_LANGUAGES];
+  if (!txt) return ['java'];
+  if (txt === 'all') return [...ALLOWED_LANGUAGES];
   const mapped = txt
     .split(/[\s,;|]+/)
     .map((tok) => {
@@ -106,10 +107,10 @@ const parseAllowedLanguages = (raw) => {
       return '';
     })
     .filter(Boolean);
-  return mapped.length > 0 ? [...new Set(mapped)] : [...ALLOWED_LANGUAGES];
+  return mapped.length > 0 ? [...new Set(mapped)] : ['java'];
 };
 
-const buildDefaultStarterCode = (lang = 'python') => {
+const buildDefaultStarterCode = (lang = 'java') => {
   const map = {
     python: {
       filename: 'main.py',
@@ -137,7 +138,7 @@ const buildDefaultStarterCode = (lang = 'python') => {
       content: 'const fs = require("fs");\n\nfunction solve() {\n  const input = fs.readFileSync(0, "utf8").trim();\n  // Write your solution here\n}\n\nsolve();\n'
     }
   };
-  return map[lang] || map.python;
+  return map[lang] || map.java;
 };
 
 /**
@@ -169,19 +170,29 @@ const parseCodingQuestionsFromRows = (rawRows = []) => {
 
     const maxMarks = Math.max(1, Number(pickFirst(lookup, ['maxmarks', 'marks', 'points', 'score'])) || 10);
     const allowedLanguages = parseAllowedLanguages(pickFirst(lookup, ['allowedlanguages', 'languages', 'language', 'lang']));
-    const defaultLanguage = allowedLanguages[0] || 'python';
+    const defaultLanguage = allowedLanguages[0] || 'java';
 
     const expectedTimeComplexity = pickFirst(lookup, [
       'expectedtimecomplexity',
       'timecomplexity',
+      'timecomplexitytc',
       'expectedtc',
+      'tcexpected',
+      'expectedtime',
+      'optimaltc',
+      'besttc',
       'tc',
       'targettimecomplexity'
     ]) || 'O(N)';
     const expectedSpaceComplexity = pickFirst(lookup, [
       'expectedspacecomplexity',
       'spacecomplexity',
+      'spacecomplexitysc',
       'expectedsc',
+      'scexpected',
+      'expectedspace',
+      'optimalsc',
+      'bestsc',
       'sc',
       'targetspacecomplexity'
     ]) || 'O(1)';
@@ -196,8 +207,12 @@ const parseCodingQuestionsFromRows = (rawRows = []) => {
     ]);
 
     const testCases = [];
-    const sampleRaw = pickFirst(lookup, ['sampletestcases', 'samples', 'samplecases', 'visibletestcases']);
-    const hiddenRaw = pickFirst(lookup, ['hiddentestcases', 'testcases', 'cases', 'evaluationcases']);
+    const sampleRaw = preprocessInputOutputBlocks(
+      pickFirst(lookup, ['sampletestcases', 'samples', 'samplecases', 'visibletestcases'])
+    );
+    const hiddenRaw = preprocessInputOutputBlocks(
+      pickFirst(lookup, ['hiddentestcases', 'testcases', 'cases', 'evaluationcases'])
+    );
     testCases.push(...parseTestCaseString(sampleRaw, { defaultSample: true }));
     testCases.push(...parseTestCaseString(hiddenRaw, { defaultSample: false }));
 
@@ -273,6 +288,72 @@ const parseCodingQuestionsFromRows = (rawRows = []) => {
   return { tasks, warnings, totalParsed: tasks.length };
 };
 
+const CODING_SHEET_TEMPLATE = {
+  headers: [
+    'Title',
+    'Description',
+    'Constraints',
+    'Difficulty',
+    'Category',
+    'MaxMarks',
+    'Languages',
+    'ExpectedTimeComplexity',
+    'ExpectedSpaceComplexity',
+    'OptimalApproach',
+    'SampleTestCases',
+    'HiddenTestCases'
+  ],
+  testCaseSyntax: [
+    'Single case: input => expectedOutput (use \\n for multi-line input/output)',
+    'Multiple cases separated by ;; or || or ---: case1_in => case1_out ;; case2_in => case2_out',
+    'Multi-line Input:/Output: blocks: Input:\\n4\\n2 7 11 15\\n9\\nOutput:\\n0 1',
+    'JSON array: [{"input":"5","expectedOutput":"120","isSample":true}]',
+    'Numbered columns also supported: SampleInput1, SampleOutput1, HiddenInput1, HiddenOutput1 ... up to 10'
+  ]
+};
+
+function preprocessInputOutputBlocks(raw) {
+  if (raw === undefined || raw === null) return '';
+  const text = String(raw).replace(/\r\n/g, '\n').trim();
+  if (!text || text.startsWith('[') || text.includes('=>') || text.includes('->')) {
+    return raw;
+  }
+  if (!/(?:^|\n)\s*input\s*:/i.test(text) || !/(?:^|\n)\s*(?:expected\s*)?output\s*:/i.test(text)) {
+    return raw;
+  }
+  const chunks = text
+    .split(/\n\s*(?:---+|;;|\|\|)\s*\n|(?=(?:^|\n)\s*input\s*:)/gi)
+    .map(c => c.trim())
+    .filter(Boolean);
+  const pairs = [];
+  for (const chunk of chunks) {
+    const match = chunk.match(/^\s*input\s*:\s*([\s\S]*?)\n\s*(?:expected\s*)?output\s*:\s*([\s\S]*)$/i);
+    if (match) {
+      pairs.push(`${match[1].trim()} => ${match[2].trim()}`);
+    }
+  }
+  return pairs.length > 0 ? pairs.join(' ;; ') : raw;
+}
+
+const parseCodingFromText = (rawText) => {
+  if (!rawText || typeof rawText !== 'string' || !rawText.trim()) {
+    throw new Error('Pasted sheet or CSV/TSV content is empty.');
+  }
+  const xlsx = require('xlsx');
+  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  const firstNonEmptyLine = normalized.split('\n').find(l => l.trim()) || '';
+  const isTsv = firstNonEmptyLine.includes('\t');
+  const workbook = isTsv
+    ? xlsx.read(normalized, { type: 'string', FS: '\t', raw: true })
+    : xlsx.read(normalized, { type: 'string', raw: true });
+  const sheetName = workbook.SheetNames?.[0];
+  if (!sheetName) {
+    throw new Error('Could not read any rows from the pasted coding table.');
+  }
+  const rows = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
+  return parseCodingQuestionsFromRows(rows);
+};
+
 const parseCodingGoogleSheet = async (sheetUrl) => {
   const rawRows = await fetchGoogleSheetRows(sheetUrl);
   return parseCodingQuestionsFromRows(rawRows);
@@ -280,9 +361,11 @@ const parseCodingGoogleSheet = async (sheetUrl) => {
 
 module.exports = {
   ALLOWED_LANGUAGES,
+  CODING_SHEET_TEMPLATE,
   parseTestCaseString,
   parseAllowedLanguages,
   buildDefaultStarterCode,
   parseCodingQuestionsFromRows,
+  parseCodingFromText,
   parseCodingGoogleSheet
 };

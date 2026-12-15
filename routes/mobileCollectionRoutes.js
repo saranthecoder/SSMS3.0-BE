@@ -27,6 +27,7 @@ router.get('/session/live', protect, mentorOrAdmin, getLiveSessionDashboard);
 router.patch('/session/:id/toggle', protect, mentorOrAdmin, updateSessionSettings);
 router.post('/confirm-deposit', protect, mentorOrAdmin, confirmPhysicalDeposit);
 router.post('/mark-returned', protect, mentorOrAdmin, markMobilesReturned);
+router.post('/release', protect, mentorOrAdmin, markMobilesReturned);
 router.get('/history', protect, mentorOrAdmin, getCollectionHistory);
 
 // Strict Admin-only exception approval ("Mobile Not Brought")

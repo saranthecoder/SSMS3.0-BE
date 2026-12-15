@@ -40,6 +40,49 @@ const recordAuditSchema = new mongoose.Schema({
   }
 }, { _id: false });
 
+const depositCycleSchema = new mongoose.Schema({
+  cycleNumber: {
+    type: Number,
+    required: true
+  },
+  scannedAt: {
+    type: Date,
+    default: null
+  },
+  confirmedAt: {
+    type: Date,
+    default: null
+  },
+  confirmedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  deviceTag: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  releasedAt: {
+    type: Date,
+    default: null
+  },
+  releasedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  releaseReason: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  checkInGranted: {
+    type: Boolean,
+    default: false
+  }
+}, { _id: false });
+
 const mobileCollectionRecordSchema = new mongoose.Schema({
   studentId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -74,6 +117,7 @@ const mobileCollectionRecordSchema = new mongoose.Schema({
     enum: [
       'awaiting_deposit',
       'deposited',
+      'released_for_break',
       'not_brought_pending',
       'not_brought_approved',
       'not_brought_rejected'
@@ -81,6 +125,19 @@ const mobileCollectionRecordSchema = new mongoose.Schema({
     required: true,
     default: 'awaiting_deposit'
   },
+  depositCount: {
+    type: Number,
+    default: 0
+  },
+  initialCheckInGranted: {
+    type: Boolean,
+    default: false
+  },
+  initialConfirmedAt: {
+    type: Date,
+    default: null
+  },
+  depositCycles: [depositCycleSchema],
   scannedAt: {
     type: Date,
     default: null

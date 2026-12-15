@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { normalizeMockDrivePercentage } = require('../utils/mockDriveParser');
 
 const DEFAULT_WEIGHTS = {
   attendance: 20,
@@ -347,6 +348,7 @@ const calculateTaskAndGradeMetrics = ({
     return assignDate >= startDt && assignDate <= endDt;
   });
 
+  let assigned = 0;
   let completed = 0;
   let pending = 0;
   let overdue = 0;
@@ -365,8 +367,14 @@ const calculateTaskAndGradeMetrics = ({
     const dueDate = new Date(t.dueDate);
     const sub = submissionByTaskId.get(tId);
     const subSubmittedAt = sub?.submittedAt ? new Date(sub.submittedAt) : null;
-    const isSubmittedBeforeEnd = sub && subSubmittedAt && subSubmittedAt <= endDt;
+    const isSubmittedBeforeEnd = Boolean(sub && subSubmittedAt && subSubmittedAt <= endDt);
 
+    // Optional tasks that the student chose not to submit never penalize completion %
+    if (t.isOptional && !isSubmittedBeforeEnd) {
+      return;
+    }
+
+    assigned++;
     const cat = t.category || 'General';
     if (!categoryStats[cat]) {
       categoryStats[cat] = { category: cat, assigned: 0, completed: 0, graded: 0, totalPct: 0 };
@@ -444,7 +452,6 @@ const calculateTaskAndGradeMetrics = ({
     });
   });
 
-  const assigned = periodTasks.length;
   const completionPercentage = assigned > 0 ? Number(((completed / assigned) * 100).toFixed(1)) : 0;
   const avgCompletionHours = completionTimeCount > 0
     ? Number(((totalCompletionMs / completionTimeCount) / 3600000).toFixed(1))
@@ -669,13 +676,11 @@ const calculateMockDriveMetrics = ({
       attendedCount++;
       totalMarksObtained += marksObtained;
       totalMaxMarks += maxMarks;
-      if (score.percentage !== undefined && score.percentage !== null && Number(score.percentage) > 0) {
-        pct = Number(Number(score.percentage).toFixed(1));
-      } else if (maxMarks > 0) {
-        pct = Number(((marksObtained / maxMarks) * 100).toFixed(1));
-      } else {
-        pct = 0;
-      }
+      pct = Number(normalizeMockDrivePercentage({
+        rawPercentage: score.percentage,
+        totalMarks: marksObtained,
+        maxMarks
+      }).toFixed(1));
       attendedPercentages.push(pct);
     } else {
       absentCount++;
@@ -921,6 +926,7 @@ const computeBatchPerformanceReports = async ({
     filterTasksForStudentClusters,
     normalizeIdStr
   } = require('../utils/clusterHelper');
+  const { loadBatchAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
 
   const batch = await Batch.findById(batchId).populate('mentorId', 'name email').lean();
   if (!batch) {
@@ -957,7 +963,8 @@ const computeBatchPerformanceReports = async ({
     leetcodeSubs,
     gamificationEvents,
     memberships,
-    mockDrives
+    mockDrives,
+    allocationCtx
   ] = await Promise.all([
     DailyWorkload.find({ batchId, dateStr: { $lte: endDate } }).select('dateStr clusterId clusterKey onsiteAllocated wfhAllocated').lean(),
     Attendance.find({ studentId: { $in: studentIds }, dateStr: { $gte: startDate, $lte: endDate } })
@@ -967,7 +974,7 @@ const computeBatchPerformanceReports = async ({
       .select('studentId leaveType startDate endDate')
       .lean(),
     Task.find({ batchId, status: { $ne: 'draft' }, createdAt: { $lte: endDt } })
-      .select('_id title batchId clusterId clusterNameSnapshot category scheduledAt createdAt dueDate maxMarks')
+      .select('_id title batchId clusterId clusterNameSnapshot category workloadCategory isOptional scheduledAt createdAt dueDate maxMarks')
       .lean(),
     Leetcode.find({ batchId, createdAt: { $lte: endDt } })
       .select('_id title problemLink batchId clusterId clusterNameSnapshot scheduledAt createdAt deadline')
@@ -983,8 +990,9 @@ const computeBatchPerformanceReports = async ({
       .select('batchId studentId clusterId clusterNameSnapshot joinedAt joinedDateStr leftAt leftDateStr shiftReason')
       .lean(),
     MockDrive.find({ batchId })
-      .select('_id title testType maxMarks roundHeaders date createdAt')
-      .lean()
+      .select('_id title testType maxMarks roundHeaders date createdAt hideFromLeaderboard')
+      .lean(),
+    loadBatchAllocationVisibilityContext({ batchId, studentIds })
   ]);
 
   const taskIds = tasks.map(t => t._id);
@@ -1078,9 +1086,30 @@ const computeBatchPerformanceReports = async ({
     periodPointsByStudent.set(sid, (periodPointsByStudent.get(sid) || 0) + pts);
   });
 
-  // Compute snapshot rank across batch
+  // Compute live performance rank across batch (Mock Drive score if visible drives exist, else coins)
+  const visibleMockDriveIds = new Set(
+    (mockDrives || []).filter(md => !md.hideFromLeaderboard).map(md => String(md._id))
+  );
+  const hasVisibleMockDrives = visibleMockDriveIds.size > 0;
+  const studentTotalMockMarks = new Map();
+  if (hasVisibleMockDrives) {
+    for (const ms of mockDriveScores || []) {
+      const mdId = String(ms.mockDriveId || '');
+      if (!visibleMockDriveIds.has(mdId)) continue;
+      const sId = String(ms.studentId || '');
+      studentTotalMockMarks.set(sId, (studentTotalMockMarks.get(sId) || 0) + (Number(ms.totalMarks) || 0));
+    }
+  }
+  const hasAnyMockScores = hasVisibleMockDrives && Array.from(studentTotalMockMarks.values()).some(v => v > 0);
   const snapshotRanking = [...validEnrollments]
-    .sort((a, b) => (b.studentId.coins || 0) - (a.studentId.coins || 0))
+    .sort((a, b) => {
+      if (hasAnyMockScores) {
+        const diff = (studentTotalMockMarks.get(String(b.studentId._id)) || 0)
+          - (studentTotalMockMarks.get(String(a.studentId._id)) || 0);
+        if (diff !== 0) return diff;
+      }
+      return (b.studentId.coins || 0) - (a.studentId.coins || 0);
+    })
     .map((e, idx) => ({ studentId: String(e.studentId._id), rank: idx + 1, coins: e.studentId.coins || 0 }));
   const snapshotRankMap = new Map(snapshotRanking.map(r => [r.studentId, r.rank]));
 
@@ -1129,7 +1158,9 @@ const computeBatchPerformanceReports = async ({
       tasks,
       enrollments: [enr],
       memberships: studentMemberships,
-      submittedTaskIds: Array.from(studentSubMap.keys())
+      submittedTaskIds: Array.from(studentSubMap.keys()),
+      studentTaskAllocations: allocationCtx.allocationsByStudentMap.get(sid) || [],
+      managedTaskIdsByBatch: allocationCtx.managedTaskIdsByBatch
     });
 
     const attendance = calculateAttendanceMetrics({

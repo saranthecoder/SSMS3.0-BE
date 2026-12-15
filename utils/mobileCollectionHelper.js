@@ -4,6 +4,7 @@ const { normalizeIdStr } = require('./clusterHelper');
 const MOBILE_STATUS = {
   AWAITING_DEPOSIT: 'awaiting_deposit',
   DEPOSITED: 'deposited',
+  RELEASED_FOR_BREAK: 'released_for_break',
   NOT_BROUGHT_PENDING: 'not_brought_pending',
   NOT_BROUGHT_APPROVED: 'not_brought_approved',
   NOT_BROUGHT_REJECTED: 'not_brought_rejected'
@@ -13,6 +14,13 @@ const CLEARED_STATUSES = new Set([
   MOBILE_STATUS.DEPOSITED,
   MOBILE_STATUS.NOT_BROUGHT_APPROVED
 ]);
+
+const hasCompletedInitialMobileClearance = (record) => {
+  if (!record) return false;
+  if (CLEARED_STATUSES.has(record.status)) return true;
+  if (record.initialCheckInGranted || (Number(record.depositCount) || 0) >= 1) return true;
+  return false;
+};
 
 const DUPLICATE_SCAN_BLOCKED_STATUSES = new Set([
   MOBILE_STATUS.AWAITING_DEPOSIT,
@@ -249,13 +257,23 @@ const canStudentScanQr = (existingRecord) => {
     };
   }
 
-  // Allow rescanning if previously rejected
+  // Allow scanning when returning from lunch/break or if a Not Brought request was rejected
+  if (
+    existingRecord.status === MOBILE_STATUS.RELEASED_FOR_BREAK ||
+    existingRecord.status === MOBILE_STATUS.NOT_BROUGHT_REJECTED
+  ) {
+    return { allowed: true };
+  }
+
   return { allowed: true };
 };
 
 /**
  * Validates backend check-in restrictions for On-Site attendance against Mobile Collection state.
- * QR scanning alone ("awaiting_deposit") NEVER unlocks check-in.
+ * QR scanning alone ("awaiting_deposit" on Cycle 1) NEVER unlocks initial check-in.
+ * Once Cycle 1 clearance is granted in the morning, continuing workload during lunch release
+ * and Cycle 2+ re-deposits does NOT require/trigger another check-in gate.
+ * WFH mode never requires mobile collection.
  */
 const evaluateMobileCheckInRestriction = ({
   batch = null,
@@ -265,12 +283,12 @@ const evaluateMobileCheckInRestriction = ({
   isTempAccessWithoutCheckIn = false
 }) => {
   if (isTempAccessWithoutCheckIn) {
-    return { allowed: true, bypassed: true, status: record?.status || 'none', message: '' };
+    return { allowed: true, bypassed: true, enforced: false, status: record?.status || 'none', message: '' };
   }
 
   // WFH mode does not require front-bench physical mobile handover
   if (accessType === 'wfh') {
-    return { allowed: true, bypassed: true, status: record?.status || 'none', message: '' };
+    return { allowed: true, bypassed: true, enforced: false, status: record?.status || 'none', message: '' };
   }
 
   const enforced = Boolean(
@@ -284,14 +302,21 @@ const evaluateMobileCheckInRestriction = ({
   }
 
   const status = record?.status || 'not_submitted';
-  if (CLEARED_STATUSES.has(status)) {
+  if (hasCompletedInitialMobileClearance(record)) {
+    let msg = 'Physical mobile submission confirmed.';
+    if (status === MOBILE_STATUS.NOT_BROUGHT_APPROVED) {
+      msg = 'Mobile Not Brought approved by Admin.';
+    } else if (status === MOBILE_STATUS.RELEASED_FOR_BREAK) {
+      msg = 'Mobile released for lunch/break. Scan & re-deposit at the front bench when returning (your On-Site workload continues).';
+    } else if (status === MOBILE_STATUS.AWAITING_DEPOSIT) {
+      msg = 'Re-deposit QR scanned. Hand over your mobile at the front bench (your morning On-Site workload continues).';
+    }
     return {
       allowed: true,
       enforced: true,
+      initialCleared: true,
       status,
-      message: status === MOBILE_STATUS.DEPOSITED
-        ? 'Physical mobile submission confirmed.'
-        : 'Mobile Not Brought approved by Admin.'
+      message: msg
     };
   }
 
@@ -340,6 +365,7 @@ const evaluateMobileCheckInRestriction = ({
 const computeMobileCollectionCounts = ({ totalStudents = 0, records = [] }) => {
   let deposited = 0;
   let awaitingDeposit = 0;
+  let releasedForBreak = 0;
   let notBroughtPending = 0;
   let notBroughtApproved = 0;
   let notBroughtRejected = 0;
@@ -348,9 +374,18 @@ const computeMobileCollectionCounts = ({ totalStudents = 0, records = [] }) => {
   for (const rec of records) {
     if (!rec) continue;
     switch (rec.status) {
-      case MOBILE_STATUS.DEPOSITED:
+      case MOBILE_STATUS.DEPOSITED: {
         deposited += 1;
-        if (rec.returnedAt) returned += 1;
+        const retMs = rec.returnedAt ? new Date(rec.returnedAt).getTime() : NaN;
+        const confMs = rec.confirmedAt ? new Date(rec.confirmedAt).getTime() : NaN;
+        if (Number.isFinite(retMs) && (!Number.isFinite(confMs) || retMs > confMs)) {
+          returned += 1;
+        }
+        break;
+      }
+      case MOBILE_STATUS.RELEASED_FOR_BREAK:
+        releasedForBreak += 1;
+        returned += 1;
         break;
       case MOBILE_STATUS.AWAITING_DEPOSIT:
         awaitingDeposit += 1;
@@ -370,13 +405,14 @@ const computeMobileCollectionCounts = ({ totalStudents = 0, records = [] }) => {
   }
 
   const notBrought = notBroughtPending + notBroughtApproved + notBroughtRejected;
-  const accountCovered = deposited + awaitingDeposit + notBrought;
+  const accountCovered = deposited + releasedForBreak + awaitingDeposit + notBrought;
   const total = Math.max(Number(totalStudents || 0), accountCovered);
   const notScanned = Math.max(0, total - accountCovered);
 
   return {
     totalStudents: total,
     deposited,
+    releasedForBreak,
     awaitingDeposit,
     notBrought,
     notBroughtPending,
@@ -391,6 +427,7 @@ module.exports = {
   MOBILE_STATUS,
   CLEARED_STATUSES,
   DUPLICATE_SCAN_BLOCKED_STATUSES,
+  hasCompletedInitialMobileClearance,
   normalizeRollNumber,
   generateNonce,
   generateSessionCode,

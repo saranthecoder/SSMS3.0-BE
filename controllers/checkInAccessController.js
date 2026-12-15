@@ -504,7 +504,11 @@ const grantAccess = async (req, res) => {
           batchId,
           dateStr,
           studentId: { $in: targetStudentIds },
-          status: { $in: Array.from(CLEARED_STATUSES) }
+          $or: [
+            { status: { $in: Array.from(CLEARED_STATUSES) } },
+            { initialCheckInGranted: true },
+            { depositCount: { $gte: 1 } }
+          ]
         }).select('studentId').lean();
 
         const clearedIdSet = new Set(clearedRecords.map(r => r.studentId.toString()));
@@ -1307,13 +1311,14 @@ const getMyStatus = async (req, res) => {
     if (mobBatchId) {
       const [mobSession, mobRecord] = await Promise.all([
         MobileCollectionSession.findOne({ batchId: mobBatchId, dateStr }).select('sessionCode isActive isEnforced autoEnableCheckInOnConfirm qrRotatedAt').lean(),
-        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: mobBatchId, dateStr }).select('status scannedAt confirmedAt notBroughtReason notBroughtRequestedAt adminReviewNote deviceTag').lean()
+        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: mobBatchId, dateStr }).select('status scannedAt confirmedAt returnedAt depositCount initialCheckInGranted notBroughtReason notBroughtRequestedAt adminReviewNote deviceTag').lean()
       ]);
+      const resolvedMobAccessType = primaryGrant?.accessType || ((!effectiveDw.onsiteAllocated && effectiveDw.wfhAllocated) ? 'wfh' : 'on-site');
       const gate = evaluateMobileCheckInRestriction({
         batch: primaryBatch,
         session: mobSession,
         record: mobRecord,
-        accessType: primaryGrant?.accessType || 'on-site',
+        accessType: resolvedMobAccessType,
         isTempAccessWithoutCheckIn: tempAccess.withoutCheckIn
       });
       mobileCollection = {
@@ -1323,9 +1328,12 @@ const getMyStatus = async (req, res) => {
         batchId: mobBatchId,
         status: mobRecord?.status || (gate.enforced ? 'not_submitted' : 'none'),
         checkInBlocked: Boolean(gate.enforced && !gate.allowed),
+        depositCount: Number(mobRecord?.depositCount || 0),
+        initialCheckInGranted: Boolean(mobRecord?.initialCheckInGranted || gate.initialCleared),
         message: gate.message || '',
         scannedAt: mobRecord?.scannedAt || null,
         confirmedAt: mobRecord?.confirmedAt || null,
+        returnedAt: mobRecord?.returnedAt || null,
         notBroughtReason: mobRecord?.notBroughtReason || '',
         notBroughtRequestedAt: mobRecord?.notBroughtRequestedAt || null,
         adminReviewNote: mobRecord?.adminReviewNote || '',
@@ -1780,6 +1788,7 @@ const saveBulkDailyWorkloads = async (req, res) => {
     const { evaluateAttendanceRecord } = require('./attendanceController');
 
     await DailyWorkload.ensureClusterIndexes();
+    const scalingCtx = await loadBatchScalingContext(batchId);
     const currentISTTime = getISTTimeStr();
     const normalizedEntries = dedupeBulkWorkloads(rawWorkloads, currentISTTime);
     if (normalizedEntries.length === 0) {
@@ -2147,7 +2156,11 @@ const activateDailyWorkload = async (req, res) => {
         batchId,
         dateStr,
         studentId: { $in: studentIds },
-        status: { $in: Array.from(CLEARED_STATUSES) }
+        $or: [
+          { status: { $in: Array.from(CLEARED_STATUSES) } },
+          { initialCheckInGranted: true },
+          { depositCount: { $gte: 1 } }
+        ]
       }).select('studentId').lean();
       mobileClearedSet = new Set(clearedRecs.map(r => r.studentId.toString()));
     }

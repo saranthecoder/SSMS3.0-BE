@@ -64,8 +64,14 @@ const evaluateBatchDayStatus = (record, dateMeta = {}, nowMs = Date.now()) => {
   }
 
   const { onsiteSeconds, wfhSeconds } = getRecordSplitSeconds(record, nowMs);
-  const onsiteAlloc = Boolean(record.onsiteAllocated || dateMeta.onsiteAllocated || onsiteSeconds > 0);
-  const wfhAlloc = Boolean(record.wfhAllocated || dateMeta.wfhAllocated || wfhSeconds > 0);
+  const hasExplicitOnsiteFlag = record.onsiteAllocated !== undefined;
+  const hasExplicitWfhFlag = record.wfhAllocated !== undefined;
+  const onsiteAlloc = hasExplicitOnsiteFlag
+    ? Boolean(record.onsiteAllocated || onsiteSeconds > 0)
+    : Boolean(dateMeta.onsiteAllocated || onsiteSeconds > 0);
+  const wfhAlloc = hasExplicitWfhFlag
+    ? Boolean(record.wfhAllocated || wfhSeconds > 0)
+    : Boolean(dateMeta.wfhAllocated || wfhSeconds > 0);
   const effOnsiteAlloc = onsiteAlloc || (!wfhAlloc && record.accessType !== 'wfh');
   const effWfhAlloc = wfhAlloc || (!onsiteAlloc && record.accessType === 'wfh');
 
@@ -101,7 +107,7 @@ const evaluateBatchDayStatus = (record, dateMeta = {}, nowMs = Date.now()) => {
   if (record.isActive) {
     return 'In Progress';
   }
-  if (record.status === 'Present' && bothMet) {
+  if (record.status === 'Present') {
     return 'Present';
   }
   return record.isLeave ? 'Leave' : 'Absent';
@@ -163,9 +169,104 @@ const computeStudentAttendanceStats = ({
   };
 };
 
+/**
+ * Builds per-date batch/cluster attendance requirement metadata for a student without
+ * letting Leave-only holidays or stray peer records override DailyWorkload exclusions.
+ */
+const buildStudentDateMetaMap = ({
+  batchDateAgg = [],
+  dailyWorkloads = [],
+  attendanceLogs = [],
+  memberships = [],
+  fallbackClusterId = null,
+  resolveClusterIdForDate,
+  buildClusterKey
+}) => {
+  const dateMetaMap = new Map();
+  for (const row of batchDateAgg) {
+    if (!row?._id) continue;
+    const hasWorkloadOrActivity = Boolean(
+      row.onsiteAllocated ||
+      row.wfhAllocated ||
+      (row.maxOnsiteSecs || 0) > 0 ||
+      (row.maxWfhSecs || 0) > 0
+    );
+    const hasNonLeaveRecords = row.nonLeaveCount === undefined ? true : row.nonLeaveCount > 0;
+    // Skip dates that only hold unallocated Leave rows (e.g. holidays/saturdays with 0 DailyWorkload)
+    if (!hasNonLeaveRecords && !hasWorkloadOrActivity) continue;
+
+    dateMetaMap.set(row._id, {
+      onsiteAllocated: Boolean(row.onsiteAllocated || (row.maxOnsiteSecs || 0) > 0),
+      wfhAllocated: Boolean(row.wfhAllocated || (row.maxWfhSecs || 0) > 0),
+      onsiteMinHours: row.onsiteMinHours || 2,
+      wfhMinHours: row.wfhMinHours || 3,
+      onsiteMaxHours: row.onsiteMaxHours || 10,
+      wfhMaxHours: row.wfhMaxHours || 10
+    });
+  }
+
+  const keyFn = typeof buildClusterKey === 'function'
+    ? buildClusterKey
+    : (cid) => (cid ? String(cid) : 'batch');
+
+  const wlByKeyDate = new Map();
+  const wlDatesSet = new Set();
+  for (const wl of dailyWorkloads) {
+    if (!wl?.dateStr) continue;
+    wlDatesSet.add(wl.dateStr);
+    const cKey = wl.clusterKey || keyFn(wl.clusterId);
+    const mapKey = `${cKey}:${wl.dateStr}`;
+    if (!wlByKeyDate.has(mapKey)) wlByKeyDate.set(mapKey, wl);
+  }
+
+  const studentAttDatesSet = new Set(attendanceLogs.map(l => l.dateStr).filter(Boolean));
+  for (const dStr of wlDatesSet) {
+    const dateClusterId = typeof resolveClusterIdForDate === 'function'
+      ? resolveClusterIdForDate({ memberships, fallbackClusterId, dateStr: dStr })
+      : fallbackClusterId;
+    const wl = wlByKeyDate.get(`${keyFn(dateClusterId)}:${dStr}`) || wlByKeyDate.get(`batch:${dStr}`);
+    if (!wl) {
+      if (!studentAttDatesSet.has(dStr)) {
+        dateMetaMap.delete(dStr);
+      }
+      continue;
+    }
+    const existing = dateMetaMap.get(dStr) || {};
+    dateMetaMap.set(dStr, {
+      _fromWorkload: true,
+      // Respect DailyWorkload allocation flags strictly instead of OR-ing across batch peers
+      onsiteAllocated: Boolean(wl.onsiteAllocated),
+      wfhAllocated: Boolean(wl.wfhAllocated),
+      onsiteMinHours: wl.onsiteMinHours || existing.onsiteMinHours || 2,
+      wfhMinHours: wl.wfhMinHours || existing.wfhMinHours || 3,
+      onsiteMaxHours: wl.onsiteMaxHours || existing.onsiteMaxHours || 10,
+      wfhMaxHours: wl.wfhMaxHours || existing.wfhMaxHours || 10
+    });
+  }
+
+  const studentLogsByDate = new Map();
+  for (const log of attendanceLogs) {
+    if (!log?.dateStr || studentLogsByDate.has(log.dateStr)) continue;
+    studentLogsByDate.set(log.dateStr, log);
+    if (!dateMetaMap.has(log.dateStr)) {
+      dateMetaMap.set(log.dateStr, {
+        onsiteAllocated: Boolean(log.onsiteAllocated || (log.onsiteDurationSeconds || 0) > 0),
+        wfhAllocated: Boolean(log.wfhAllocated || (log.wfhDurationSeconds || 0) > 0),
+        onsiteMinHours: log.onsiteMinHours || 2,
+        wfhMinHours: log.wfhMinHours || 3,
+        onsiteMaxHours: log.onsiteMaxHours || 10,
+        wfhMaxHours: log.wfhMaxHours || 10
+      });
+    }
+  }
+
+  return { dateMetaMap, studentLogsByDate };
+};
+
 module.exports = {
   reconcileSplitSeconds,
   getRecordSplitSeconds,
   evaluateBatchDayStatus,
-  computeStudentAttendanceStats
+  computeStudentAttendanceStats,
+  buildStudentDateMetaMap
 };

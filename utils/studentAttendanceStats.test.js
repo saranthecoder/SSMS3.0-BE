@@ -4,7 +4,8 @@ const {
   reconcileSplitSeconds,
   getRecordSplitSeconds,
   evaluateBatchDayStatus,
-  computeStudentAttendanceStats
+  computeStudentAttendanceStats,
+  buildStudentDateMetaMap
 } = require('./studentAttendanceStats');
 
 describe('studentAttendanceStats helper parity with AttendanceTracker', () => {
@@ -169,5 +170,72 @@ describe('studentAttendanceStats helper parity with AttendanceTracker', () => {
       wfhMinHours: 3
     };
     assert.equal(evaluateBatchDayStatus(rec, fallbackAggMeta), 'Present');
+  });
+
+  it('respects explicit per-record wfhAllocated=false and DailyWorkload exclusions against peer activity', () => {
+    // Reproduces 2026-11-24 (record wfhAllocated=false) and 2026-11-26/29/30 (DailyWorkload onsiteAllocated=false)
+    // plus 2026-12-12 (Leave-only unscheduled date with 0 non-leave records).
+    const batchDateAgg = [
+      { _id: '2026-11-24', nonLeaveCount: 49, onsiteAllocated: true, wfhAllocated: true, maxOnsiteSecs: 28206, maxWfhSecs: 21017 },
+      { _id: '2026-11-26', nonLeaveCount: 49, onsiteAllocated: true, wfhAllocated: true, maxOnsiteSecs: 14400, maxWfhSecs: 30254 },
+      { _id: '2026-12-12', nonLeaveCount: 0, onsiteAllocated: false, wfhAllocated: false, maxOnsiteSecs: 0, maxWfhSecs: 0 }
+    ];
+    const dailyWorkloads = [
+      { dateStr: '2026-11-24', clusterKey: 'batch', onsiteAllocated: true, wfhAllocated: true, onsiteMinHours: 2, wfhMinHours: 3 },
+      { dateStr: '2026-11-26', clusterKey: 'batch', onsiteAllocated: false, wfhAllocated: true, onsiteMinHours: 4, wfhMinHours: 8 }
+    ];
+    const attendanceLogs = [
+      { dateStr: '2026-11-24', status: 'Present', isActive: false, onsiteAllocated: true, wfhAllocated: false, onsiteDurationSeconds: 15823, wfhDurationSeconds: 0 },
+      { dateStr: '2026-11-26', status: 'Present', isActive: false, onsiteAllocated: false, wfhAllocated: true, onsiteDurationSeconds: 0, wfhDurationSeconds: 29045 }
+    ];
+
+    const { dateMetaMap, studentLogsByDate } = buildStudentDateMetaMap({
+      batchDateAgg,
+      dailyWorkloads,
+      attendanceLogs
+    });
+
+    assert.equal(dateMetaMap.has('2026-12-12'), false);
+    assert.equal(dateMetaMap.get('2026-11-26').onsiteAllocated, false);
+
+    const stats = computeStudentAttendanceStats({
+      batchDates: Array.from(dateMetaMap.keys()).sort(),
+      studentLogsByDate,
+      dateMetaMap,
+      todayStr: '2026-12-15'
+    });
+
+    assert.deepEqual(stats, {
+      present: 2,
+      absent: 0,
+      leave: 0,
+      inProgress: 0,
+      invalid: 0,
+      total: 2,
+      percentage: 100
+    });
+  });
+
+  it('keeps finalized Present status when DailyWorkload was updated after checkout', () => {
+    // Student checked out cleanly as Present before workload min changed or single-mode on WFH-only day
+    const rec = {
+      status: 'Present',
+      manualOverride: false,
+      isActive: false,
+      onsiteDurationSeconds: 23400, // 6.5h
+      wfhDurationSeconds: 11160,    // 3.1h (min later raised to 4h)
+      onsiteAllocated: true,
+      wfhAllocated: true
+    };
+    const dateMeta = {
+      _fromWorkload: true,
+      onsiteAllocated: true,
+      wfhAllocated: true,
+      onsiteMinHours: 6,
+      wfhMinHours: 4,
+      onsiteMaxHours: 10,
+      wfhMaxHours: 10
+    };
+    assert.equal(evaluateBatchDayStatus(rec, dateMeta), 'Present');
   });
 });

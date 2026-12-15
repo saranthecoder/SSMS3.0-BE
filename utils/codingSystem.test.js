@@ -1,13 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  CODING_SHEET_TEMPLATE,
   parseTestCaseString,
-  parseCodingQuestionsFromRows
+  parseCodingQuestionsFromRows,
+  parseCodingFromText
 } = require('./codingSheetParser');
 const {
   runAgainstTestCases,
   runTerminalCommand,
-  sanitizeWorkspaceFiles
+  sanitizeWorkspaceFiles,
+  prepareWandboxJavaMain
 } = require('./codeExecutionService');
 const { analyzeStudentCodeComplexity } = require('./saruCodeAnalyzer');
 const {
@@ -113,6 +116,32 @@ test('codeExecutionService compiles & executes C++17 STL (#include <bits/stdc++.
   });
   assert.equal(javaRes.compiled, true, javaRes.compileError);
   assert.equal(javaRes.passedCount, 1);
+
+  // Non-public custom main class inside Main.java + java.util collections (ArrayDeque, Map)
+  const customJavaRes = await runAgainstTestCases({
+    language: 'java',
+    files: [
+      {
+        filename: 'Main.java',
+        content: 'import java.util.*; class Solution { public static void main(String[] args) { Scanner sc = new Scanner(System.in); String s = sc.next(); Deque<Character> st = new ArrayDeque<>(); Map<Character, Character> pairs = Map.of(\')\', \'(\', \']\', \'[\', \'}\', \'{\'); boolean ok = true; for (char ch : s.toCharArray()) { if (pairs.containsValue(ch)) st.push(ch); else if (st.isEmpty() || st.pop() != pairs.get(ch)) { ok = false; break; } } System.out.println(ok && st.isEmpty()); } }\n'
+      }
+    ],
+    testCases: [
+      { input: '()[]{}', expectedOutput: 'true', isSample: true },
+      { input: '([)]', expectedOutput: 'false', isSample: true }
+    ]
+  });
+  assert.equal(customJavaRes.compiled, true, customJavaRes.compileError);
+  assert.equal(customJavaRes.passedCount, 2);
+
+  // prepareWandboxJavaMain prepares Java sources safely for cloud compilation (drops package/public class while preserving `public static void main`)
+  const rewritten = prepareWandboxJavaMain(
+    'package demo;\nimport java.util.*;\npublic class Main { public static void main(String[] args) {} }',
+    'Main'
+  );
+  assert.doesNotMatch(rewritten, /package\s+demo/);
+  assert.match(rewritten, /^import java\.util\.\*;\nclass Main \{/m);
+  assert.match(rewritten, /public static void main/);
 });
 
 test('codeExecutionService terminal enforces sandbox rules and blocks path traversal', async () => {
@@ -216,4 +245,41 @@ test('codingAutoGrade redacts hidden test cases for students and computes propor
   assert.equal(graded.finalMarks, 9);
   assert.match(graded.feedback, /SaRu AI Coding Auto-Grader/);
   assert.match(graded.feedback, /2\/3 Test Cases/);
+});
+
+test('parseCodingFromText parses pasted TSV and Input:/Output: blocks with OptimalTC/OptimalSC aliases', () => {
+  assert.ok(Array.isArray(CODING_SHEET_TEMPLATE.headers));
+  assert.ok(CODING_SHEET_TEMPLATE.headers.includes('ExpectedTimeComplexity'));
+
+  const sampleInputBlock = 'Input:\n4\n2 7 11 15\n9\nOutput:\n0 1\n---\nInput:\n3\n3 2 4\n6\nExpected Output:\n1 2';
+  const tsv = [
+    'Title\tDescription\tOptimalTC\tOptimalSC\tMaxMarks\tSampleTestCases\tHiddenTestCases',
+    `Two Sum\tFind pair summing to k\tO(N)\tO(N)\t25\t"${sampleInputBlock}"\t"2\\n3 3\\n6 => 0 1"`
+  ].join('\n');
+
+  const parsedTsv = parseCodingFromText(tsv);
+  assert.equal(parsedTsv.tasks.length, 1);
+  const task = parsedTsv.tasks[0];
+  assert.equal(task.title, 'Two Sum');
+  assert.equal(task.maxMarks, 25);
+  assert.equal(task.codingSpec.expectedTimeComplexity, 'O(N)');
+  assert.equal(task.codingSpec.expectedSpaceComplexity, 'O(N)');
+  assert.equal(task.codingSpec.testCases.length, 3);
+  assert.equal(task.codingSpec.testCases[0].isSample, true);
+  assert.equal(task.codingSpec.testCases[0].input, '4\n2 7 11 15\n9');
+  assert.equal(task.codingSpec.testCases[0].expectedOutput, '0 1');
+  assert.equal(task.codingSpec.testCases[1].isSample, true);
+  assert.equal(task.codingSpec.testCases[1].expectedOutput, '1 2');
+  assert.equal(task.codingSpec.testCases[2].isSample, false);
+
+  const csv = 'Title,Description,TC,SC,SampleTestCases,HiddenTestCases\nPalindrome,Check palindrome,O(N),O(1),racecar => true,hello => false\nSum,Add two nums,O(1),O(1),1 2 => 3,5 6 => 11';
+  const parsedCsv = parseCodingFromText(csv);
+  assert.equal(parsedCsv.tasks.length, 2);
+  assert.equal(parsedCsv.tasks[0].codingSpec.expectedTimeComplexity, 'O(N)');
+  assert.equal(parsedCsv.tasks[0].codingSpec.expectedSpaceComplexity, 'O(1)');
+  assert.equal(parsedCsv.tasks[0].codingSpec.testCases.length, 2);
+  assert.equal(parsedCsv.tasks[1].codingSpec.testCases[0].input, '1 2');
+  assert.equal(parsedCsv.tasks[1].codingSpec.testCases[0].expectedOutput, '3');
+  assert.equal(parsedCsv.tasks[1].codingSpec.testCases[1].input, '5 6');
+  assert.equal(parsedCsv.tasks[1].codingSpec.testCases[1].expectedOutput, '11');
 });

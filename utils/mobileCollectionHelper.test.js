@@ -213,7 +213,8 @@ describe('Daily Mobile Collection Helper & Security Suite', () => {
       totalStudents: 10,
       records: [
         { status: MOBILE_STATUS.DEPOSITED, returnedAt: null },
-        { status: MOBILE_STATUS.DEPOSITED, returnedAt: new Date() },
+        { status: MOBILE_STATUS.DEPOSITED, confirmedAt: new Date(1000), returnedAt: new Date(2000) },
+        { status: MOBILE_STATUS.DEPOSITED, confirmedAt: new Date(3000), returnedAt: new Date(2000) },
         { status: MOBILE_STATUS.AWAITING_DEPOSIT },
         { status: MOBILE_STATUS.AWAITING_DEPOSIT },
         { status: MOBILE_STATUS.AWAITING_DEPOSIT },
@@ -224,14 +225,14 @@ describe('Daily Mobile Collection Helper & Security Suite', () => {
     });
 
     assert.equal(counts.totalStudents, 10);
-    assert.equal(counts.deposited, 2);
+    assert.equal(counts.deposited, 3);
     assert.equal(counts.returned, 1);
     assert.equal(counts.awaitingDeposit, 3);
     assert.equal(counts.notBrought, 3);
     assert.equal(counts.notBroughtPending, 1);
     assert.equal(counts.notBroughtApproved, 1);
     assert.equal(counts.notBroughtRejected, 1);
-    assert.equal(counts.notScanned, 2);
+    assert.equal(counts.notScanned, 1);
   });
 
   it('rejects unauthorized student-side deposit confirmation and non-admin Not Brought approvals', async () => {
@@ -292,5 +293,72 @@ describe('Daily Mobile Collection Helper & Security Suite', () => {
     const resMissingRoll = makeRes();
     await scanQrByRollNumber({ body: { token: 'abc.def', rollNumber: ' ' } }, resMissingRoll);
     assert.equal(resMissingRoll.state.statusCode, 400);
+  });
+
+  it('supports lunch release, Cycle 2+ re-scan/re-deposit continuation, and WFH bypass cleanly', () => {
+    const activeSession = { isActive: true, isEnforced: true };
+
+    // Released for lunch allows re-scanning QR while continuing morning On-Site workload
+    const releasedRec = {
+      status: MOBILE_STATUS.RELEASED_FOR_BREAK,
+      depositCount: 1,
+      initialCheckInGranted: true
+    };
+    assert.equal(canStudentScanQr(releasedRec).allowed, true);
+    const gateDuringLunch = evaluateMobileCheckInRestriction({
+      session: activeSession,
+      record: releasedRec,
+      accessType: 'on-site'
+    });
+    assert.equal(gateDuringLunch.allowed, true);
+    assert.equal(gateDuringLunch.initialCleared, true);
+
+    // Cycle 2 awaiting deposit continues existing morning On-Site workload, but blocks duplicate QR scan
+    const cycle2Awaiting = {
+      status: MOBILE_STATUS.AWAITING_DEPOSIT,
+      depositCount: 1,
+      initialCheckInGranted: true
+    };
+    assert.equal(canStudentScanQr(cycle2Awaiting).allowed, false);
+    const gateCycle2Awaiting = evaluateMobileCheckInRestriction({
+      session: activeSession,
+      record: cycle2Awaiting,
+      accessType: 'on-site'
+    });
+    assert.equal(gateCycle2Awaiting.allowed, true);
+
+    // Cycle 1 awaiting deposit STILL strictly blocks check-in
+    const cycle1Awaiting = {
+      status: MOBILE_STATUS.AWAITING_DEPOSIT,
+      depositCount: 0,
+      initialCheckInGranted: false
+    };
+    assert.equal(
+      evaluateMobileCheckInRestriction({ session: activeSession, record: cycle1Awaiting, accessType: 'on-site' }).allowed,
+      false
+    );
+
+    // WFH never requires mobile collection
+    const wfhGate = evaluateMobileCheckInRestriction({
+      session: activeSession,
+      record: null,
+      accessType: 'wfh'
+    });
+    assert.equal(wfhGate.allowed, true);
+    assert.equal(wfhGate.enforced, false);
+
+    // Dashboard counts track releasedForBreak cleanly without inflating notScanned
+    const counts = computeMobileCollectionCounts({
+      totalStudents: 5,
+      records: [
+        { status: MOBILE_STATUS.DEPOSITED },
+        { status: MOBILE_STATUS.RELEASED_FOR_BREAK, returnedAt: new Date() },
+        { status: MOBILE_STATUS.AWAITING_DEPOSIT }
+      ]
+    });
+    assert.equal(counts.deposited, 1);
+    assert.equal(counts.releasedForBreak, 1);
+    assert.equal(counts.awaitingDeposit, 1);
+    assert.equal(counts.notScanned, 2);
   });
 });

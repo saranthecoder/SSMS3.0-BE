@@ -7,6 +7,8 @@ const MAX_FILES = 20;
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const MAX_TIMEOUT_MS = 8000;
+const CLOUD_TIMEOUT_MS = 12000;
+const localCompilerCache = new Map();
 
 const LANGUAGE_ALIASES = {
   py: 'python',
@@ -53,8 +55,26 @@ const BITS_STDC_SHIM = `#pragma once
 #include <tuple>
 `;
 
-const normalizeLanguage = (lang = 'python') =>
-  LANGUAGE_ALIASES[String(lang || '').trim().toLowerCase()] || 'python';
+const normalizeLanguage = (lang = 'java') =>
+  LANGUAGE_ALIASES[String(lang || '').trim().toLowerCase()] || 'java';
+
+const hasLocalRuntime = async (language) => {
+  const norm = normalizeLanguage(language);
+  if (localCompilerCache.has(norm)) return localCompilerCache.get(norm);
+  const probeMap = {
+    java: ['javac', ['-version']],
+    python: ['python3', ['--version']],
+    javascript: ['node', ['--version']],
+    cpp: ['g++', ['--version']],
+    c: ['gcc', ['--version']]
+  };
+  const probe = probeMap[norm];
+  if (!probe) return false;
+  const res = await runSpawnCommand(probe[0], probe[1], { cwd: os.tmpdir(), timeoutMs: 3000 });
+  const available = !/is not installed on this server/i.test(res.stderr || '') && res.exitCode === 0;
+  localCompilerCache.set(norm, available);
+  return available;
+};
 
 const normalizeOutput = (text = '') =>
   String(text || '')
@@ -239,6 +259,236 @@ const executeViaRemotePiston = async ({ language, files, stdin = '', timeoutMs =
   };
 };
 
+const prepareWandboxJavaMain = (code = '', classNameHint = 'Main') => {
+  // Wandbox compiles main file as prog.java, so top-level `public class Main` fails unless `public` is dropped on the main class
+  let cleaned = String(code || '').replace(/^\s*package\s+[a-zA-Z0-9_.]+\s*;\s*/gm, '');
+  const escaped = classNameHint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  cleaned = cleaned.replace(
+    new RegExp(`\\bpublic\\s+((?:(?:final|abstract)\\s+)?class\\s+${escaped}\\b)`),
+    '$1'
+  );
+  // Fallback if any other top-level public class exists in main buffer
+  cleaned = cleaned.replace(/\bpublic\s+((?:final\s+|abstract\s+)?class\s+)/, '$1');
+  return cleaned;
+};
+
+const executeSingleCaseViaWandbox = async ({ language, files, entryFile, stdin = '', timeoutMs = 5000 }) => {
+  const compilerMap = {
+    java: 'openjdk-jdk-21+35',
+    python: 'cpython-3.12.7',
+    javascript: 'nodejs-20.17.0',
+    cpp: 'gcc-head',
+    c: 'gcc-head-c'
+  };
+  const compiler = compilerMap[language];
+  if (!compiler) return null;
+
+  const entry = pickEntryFile(files, language, entryFile);
+  const entryObj = files.find((f) => f.filename === entry) || files[0];
+  const extras = files.filter((f) => f.filename !== entryObj.filename);
+  const mainClassHint = entryObj.filename.replace(/\.java$/i, '');
+
+  const payload = {
+    compiler,
+    code: language === 'java' ? prepareWandboxJavaMain(entryObj.content, mainClassHint) : entryObj.content,
+    stdin: String(stdin || ''),
+    'compiler-option-raw': language === 'cpp' ? '-std=c++17\n-O2' : '',
+    codes: extras.map((f) => ({ file: f.filename, code: f.content }))
+  };
+
+  const start = Date.now();
+  const resp = await fetch('https://wandbox.org/api/compile.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(Math.max(CLOUD_TIMEOUT_MS, timeoutMs + 5000))
+  });
+  if (!resp.ok) {
+    throw new Error(`Wandbox compiler HTTP ${resp.status}`);
+  }
+  const data = await resp.json();
+  const rawCompilerErr = String(data.compiler_error || data.compiler_message || '').trim();
+  const compilerErr = rawCompilerErr.replace(/\bprog\.java\b/g, entryObj.filename);
+  const exitStatus = Number(data.status ?? 0);
+  const hasOutputOrRuntime = Boolean(data.program_output || data.program_error || data.program_message);
+
+  // If compiler_error is populated and no program ran, treat as compilation error
+  if (compilerErr && !hasOutputOrRuntime && exitStatus !== 0) {
+    return {
+      compiled: false,
+      compileError: compilerErr,
+      exitCode: exitStatus || 1,
+      stdout: '',
+      stderr: '',
+      runtimeMs: Date.now() - start,
+      timedOut: false,
+      engine: 'wandbox'
+    };
+  }
+
+  return {
+    compiled: true,
+    compileError: '',
+    exitCode: exitStatus,
+    stdout: String(data.program_output || ''),
+    stderr: String(data.program_error || ''),
+    runtimeMs: Date.now() - start,
+    timedOut: String(data.signal || '').toUpperCase().includes('KILL'),
+    engine: 'wandbox'
+  };
+};
+
+const executeSingleCaseViaJudge0 = async ({ language, files, entryFile, stdin = '', timeoutMs = 5000 }) => {
+  // Judge0 single-file public CE endpoint (used when 1 source file and compiler supports single-buffer)
+  if (!Array.isArray(files) || files.length !== 1) return null;
+  const langIdMap = {
+    java: 91,       // Java (JDK 17.0.6)
+    python: 71,     // Python (3.8.1)
+    javascript: 93, // JavaScript (Node.js 18.15.0)
+    cpp: 54,        // C++ (GCC 9.2.0)
+    c: 50           // C (GCC 9.2.0)
+  };
+  const languageId = langIdMap[language];
+  if (!languageId) return null;
+
+  const entryObj = files.find((f) => f.filename === entryFile) || files[0];
+  const cpuLimit = Math.min(10, Math.max(2, Math.ceil((Number(timeoutMs) || 5000) / 1000)));
+  const baseUrl = String(process.env.JUDGE0_API_URL || 'https://ce.judge0.com').trim().replace(/\/$/, '');
+
+  const start = Date.now();
+  const resp = await fetch(`${baseUrl}/submissions?base64_encoded=false&wait=true`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source_code: entryObj.content,
+      language_id: languageId,
+      stdin: String(stdin || ''),
+      cpu_time_limit: cpuLimit
+    }),
+    signal: AbortSignal.timeout(Math.max(CLOUD_TIMEOUT_MS, timeoutMs + 5000))
+  });
+  if (!resp.ok) {
+    throw new Error(`Judge0 compiler HTTP ${resp.status}`);
+  }
+  const data = await resp.json();
+  const statusId = Number(data?.status?.id || 0);
+  if (statusId === 6) {
+    return {
+      compiled: false,
+      compileError: String(data.compile_output || data.message || 'Compilation failed'),
+      exitCode: 1,
+      stdout: '',
+      stderr: '',
+      runtimeMs: Date.now() - start,
+      timedOut: false,
+      engine: 'judge0'
+    };
+  }
+  const timedOut = statusId === 5;
+  const isSuccess = statusId === 3;
+  return {
+    compiled: true,
+    compileError: '',
+    exitCode: isSuccess ? 0 : (statusId || 1),
+    stdout: String(data.stdout || ''),
+    stderr: timedOut ? `Time Limit Exceeded (${timeoutMs}ms)` : String(data.stderr || data.message || ''),
+    runtimeMs: data.time ? Math.round(Number(data.time) * 1000) : (Date.now() - start),
+    timedOut,
+    engine: 'judge0'
+  };
+};
+
+const executeViaCloudFallback = async ({ language, files, entryFile, testCases = [], timeLimitMs = 5000 }) => {
+  const results = [];
+  let passedCount = 0;
+  let totalRuntimeMs = 0;
+  let engineUsed = 'cloud-sandbox';
+
+  for (let i = 0; i < testCases.length; i += 1) {
+    const tc = testCases[i];
+    let res = null;
+    let lastErr = null;
+
+    // Try Wandbox first for multi-file or Java 21 (matches JDK 21), then Judge0 CE as resilient backup
+    const providers = files.length === 1 && language !== 'java'
+      ? [executeSingleCaseViaJudge0, executeSingleCaseViaWandbox]
+      : [executeSingleCaseViaWandbox, executeSingleCaseViaJudge0];
+
+    for (const runProvider of providers) {
+      try {
+        res = await runProvider({
+          language,
+          files,
+          entryFile,
+          stdin: tc.input || '',
+          timeoutMs: timeLimitMs
+        });
+        if (res) {
+          engineUsed = res.engine || engineUsed;
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    if (!res) {
+      throw new Error(
+        `No local ${language} compiler is installed on this server and cloud fallback failed (${lastErr?.message || 'network unavailable'}).`
+      );
+    }
+
+    if (!res.compiled) {
+      return {
+        compiled: false,
+        compileError: res.compileError,
+        engine: engineUsed,
+        passedCount: 0,
+        totalCount: testCases.length,
+        totalRuntimeMs: res.runtimeMs || 0,
+        peakMemoryKb: 0,
+        results: []
+      };
+    }
+
+    const actualNorm = normalizeOutput(res.stdout);
+    const expectedNorm = normalizeOutput(tc.expectedOutput);
+    const passed = res.exitCode === 0 && actualNorm === expectedNorm;
+    if (passed) passedCount += 1;
+    totalRuntimeMs += res.runtimeMs || 0;
+
+    results.push({
+      index: i + 1,
+      isSample: tc.isSample !== false,
+      input: tc.input || '',
+      expectedOutput: tc.expectedOutput || '',
+      actualOutput: res.stdout || '',
+      stderr: res.stderr || '',
+      exitCode: res.exitCode,
+      runtimeMs: res.runtimeMs || 0,
+      passed,
+      status: res.timedOut
+        ? 'Time Limit Exceeded'
+        : res.exitCode !== 0
+          ? 'Runtime Error'
+          : passed
+            ? 'Accepted'
+            : 'Wrong Answer'
+    });
+  }
+
+  return {
+    compiled: true,
+    compileError: '',
+    engine: engineUsed,
+    passedCount,
+    totalCount: testCases.length,
+    totalRuntimeMs,
+    peakMemoryKb: 0,
+    results
+  };
+};
+
 const writeWorkspaceToTempDir = async (files) => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'srsms-ide-'));
   for (const f of files) {
@@ -313,8 +563,18 @@ const prepareLocalExecution = async ({ tmpDir, files, language, entryFile, timeo
     if (comp.exitCode !== 0) {
       return { compiled: false, compileError: comp.stderr || comp.stdout || 'Java compilation failed' };
     }
-    const mainFile = files.find((f) => /public\s+static\s+void\s+main/.test(f.content) && f.filename.endsWith('.java'));
-    const mainClass = (mainFile ? mainFile.filename : entry).replace(/\.java$/i, '');
+    const mainFile = files.find((f) => /public\s+static\s+void\s+main\s*\(/.test(f.content) && /\.java$/i.test(f.filename));
+    let mainClass = (mainFile ? mainFile.filename : entry).replace(/\.java$/i, '');
+    if (mainFile) {
+      // Handle cases where a student declares non-public `class Solution { public static void main... }` inside Main.java
+      const beforeMain = mainFile.content.split(/public\s+static\s+void\s+main\s*\(/)[0] || '';
+      const classMatches = [...beforeMain.matchAll(/(?:public\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)/g)];
+      if (classMatches.length > 0) {
+        const declared = classMatches[classMatches.length - 1][1];
+        const declaredExists = await fs.access(path.join(tmpDir, `${declared}.class`)).then(() => true).catch(() => false);
+        if (declaredExists) mainClass = declared;
+      }
+    }
     return { compiled: true, compileError: '', cmd: 'java', args: ['-Xmx256m', '-cp', '.', mainClass] };
   }
 
@@ -394,6 +654,18 @@ const runAgainstTestCases = async ({
     };
   }
 
+  // If local compiler binary is missing (common on Render/Vercel/cloud Node deployments), automatically run via cloud compiler fallback
+  const localAvailable = await hasLocalRuntime(normLang);
+  if (!localAvailable) {
+    return executeViaCloudFallback({
+      language: normLang,
+      files: orderedFiles,
+      entryFile,
+      testCases,
+      timeLimitMs
+    });
+  }
+
   let tmpDir = null;
   try {
     tmpDir = await writeWorkspaceToTempDir(orderedFiles);
@@ -405,6 +677,16 @@ const runAgainstTestCases = async ({
       timeoutMs: timeLimitMs
     });
     if (!prep.compiled) {
+      if (/is not installed on this server/i.test(prep.compileError || '')) {
+        localCompilerCache.set(normLang, false);
+        return executeViaCloudFallback({
+          language: normLang,
+          files: orderedFiles,
+          entryFile,
+          testCases,
+          timeLimitMs
+        });
+      }
       return {
         compiled: false,
         compileError: prep.compileError,
@@ -568,7 +850,12 @@ const runTerminalCommand = async ({
   } else if (head === 'javac' || head === 'java') {
     inferredLang = 'java';
     const javaArg = tokens.find((t) => /\.java$/i.test(t));
-    if (javaArg && cleanFiles.some((f) => f.filename === javaArg)) targetEntry = javaArg;
+    if (javaArg && cleanFiles.some((f) => f.filename === javaArg)) {
+      targetEntry = javaArg;
+    } else if (head === 'java' && tokens[1]) {
+      const candidate = `${tokens[1].replace(/\.class$/i, '')}.java`;
+      if (cleanFiles.some((f) => f.filename === candidate)) targetEntry = candidate;
+    }
   } else {
     return {
       exitCode: 127,
@@ -603,6 +890,9 @@ module.exports = {
   normalizeLanguage,
   normalizeOutput,
   sanitizeWorkspaceFiles,
+  hasLocalRuntime,
+  prepareWandboxJavaMain,
+  executeViaCloudFallback,
   runAgainstTestCases,
   runTerminalCommand
 };

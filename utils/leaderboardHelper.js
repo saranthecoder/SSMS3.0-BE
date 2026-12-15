@@ -1,4 +1,5 @@
 const { normalizeIdStr } = require('./clusterHelper');
+const { normalizeMockDrivePercentage } = require('./mockDriveParser');
 
 const roundTwo = (val) => Math.round(((Number(val) || 0) + Number.EPSILON) * 100) / 100;
 
@@ -118,6 +119,7 @@ const aggregateVisibleMockData = ({ mockDrives = [], mockDriveScores = [], requi
   const totalMaxMockMarks = roundTwo(
     visibleDrives.reduce((sum, d) => sum + (Number(d.maxMarks) || 0), 0)
   );
+  const maxMarksByDriveId = new Map(visibleDrives.map(d => [d.driveId, d.maxMarks]));
   const totals = {};
   const byDriveByStudent = {};
 
@@ -135,10 +137,15 @@ const aggregateVisibleMockData = ({ mockDrives = [], mockDriveScores = [], requi
     const marks = roundTwo(score.totalMarks || 0);
     totals[sId] = roundTwo((totals[sId] || 0) + marks);
 
+    const maxM = driveObj?.maxMarks || maxMarksByDriveId.get(driveId) || 0;
     if (!byDriveByStudent[sId]) byDriveByStudent[sId] = {};
     byDriveByStudent[sId][driveId] = {
       totalMarks: marks,
-      percentage: roundTwo(score.percentage || 0),
+      percentage: roundTwo(normalizeMockDrivePercentage({
+        rawPercentage: score.percentage,
+        totalMarks: marks,
+        maxMarks: maxM
+      })),
       attended: score.attended !== false
     };
   }

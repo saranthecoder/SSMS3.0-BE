@@ -486,24 +486,24 @@ test('assignPersonalizedScheduleTimings splits Cluster B task timings evenly acr
   const p50 = plan.studentPlans.find(sp => sp.studentId.toString() === s50.toString());
   const p25 = plan.studentPlans.find(sp => sp.studentId.toString() === s25.toString());
 
-  // 100% -> 4 tasks preserving exact Cluster A timings (starts 09:00 AM IST, last ends 17:00 PM IST)
+  // 100% -> 4 tasks preserving exact Cluster A timings (2h/task: starts 09:00 AM IST, last ends 17:00 PM IST)
   assert.equal(p100.selectedTasks.length, 4);
   assert.equal(new Date(p100.selectedTasks[0].scheduledAt).getTime(), dbTasks[0].scheduledAt.getTime());
   assert.equal(new Date(p100.selectedTasks[3].dueDate).getTime(), dbTasks[3].dueDate.getTime());
 
-  // 50% -> 2 tasks across 4h working window (09:00->11:00 and 11:00->13:00 IST)
+  // 50% -> 2 tasks with inverse deadline scaling (2h * 100/50 = 4h/task -> 09:00->13:00 and 13:00->17:00 IST)
   assert.equal(p50.selectedTasks.length, 2);
   assert.equal(new Date(p50.selectedTasks[0].scheduledAt).getTime(), new Date('2026-12-15T09:00:00+05:30').getTime());
-  assert.equal(new Date(p50.selectedTasks[0].dueDate).getTime(), new Date('2026-12-15T11:00:00+05:30').getTime());
-  assert.equal(new Date(p50.selectedTasks[1].scheduledAt).getTime(), new Date('2026-12-15T11:00:00+05:30').getTime());
-  assert.equal(new Date(p50.selectedTasks[1].dueDate).getTime(), new Date('2026-12-15T13:00:00+05:30').getTime());
+  assert.equal(new Date(p50.selectedTasks[0].dueDate).getTime(), new Date('2026-12-15T13:00:00+05:30').getTime());
+  assert.equal(new Date(p50.selectedTasks[1].scheduledAt).getTime(), new Date('2026-12-15T13:00:00+05:30').getTime());
+  assert.equal(new Date(p50.selectedTasks[1].dueDate).getTime(), new Date('2026-12-15T17:00:00+05:30').getTime());
 
-  // 25% -> 1 task across 2h working window (09:00->11:00 IST)
+  // 25% -> 1 task with inverse deadline scaling (2h * 100/25 = 8h/task -> 09:00->17:00 IST)
   assert.equal(p25.selectedTasks.length, 1);
   assert.equal(new Date(p25.selectedTasks[0].scheduledAt).getTime(), new Date('2026-12-15T09:00:00+05:30').getTime());
-  assert.equal(new Date(p25.selectedTasks[0].dueDate).getTime(), new Date('2026-12-15T11:00:00+05:30').getTime());
+  assert.equal(new Date(p25.selectedTasks[0].dueDate).getTime(), new Date('2026-12-15T17:00:00+05:30').getTime());
 
-  // Daily explicit task-window scaling: Mentor schedules 4 Cluster A tasks across 09:00->13:00 (4h explicit window)
+  // Daily explicit task-window scaling: Mentor schedules 4 Cluster A tasks across 09:00->13:00 (1h/task baseline)
   const tightTasks = [0, 1, 2, 3].map(i => ({
     _id: oid(),
     batchId,
@@ -531,14 +531,15 @@ test('assignPersonalizedScheduleTimings splits Cluster B task timings evenly acr
   });
   const tp50 = tightPlan.studentPlans.find(sp => sp.studentId.toString() === s50.toString());
   const tp25 = tightPlan.studentPlans.find(sp => sp.studentId.toString() === s25.toString());
-  // 50% of 4h window = 2h -> ends at 11:00 AM IST strictly inside their 50% workload time
+  // 50% of 1h baseline = 2h/task -> 2 tasks cleanly occupy 09:00->13:00 IST (each task twice as relaxed as 100%)
   assert.equal(tp50.selectedTasks.length, 2);
   assert.equal(new Date(tp50.selectedTasks[0].scheduledAt).getTime(), new Date('2026-12-15T09:00:00+05:30').getTime());
-  assert.equal(new Date(tp50.selectedTasks[1].dueDate).getTime(), new Date('2026-12-15T11:00:00+05:30').getTime());
-  // 25% of 4h window = 1h -> ends at 10:00 AM IST strictly inside their 25% workload time
+  assert.equal(new Date(tp50.selectedTasks[0].dueDate).getTime(), new Date('2026-12-15T11:00:00+05:30').getTime());
+  assert.equal(new Date(tp50.selectedTasks[1].dueDate).getTime(), new Date('2026-12-15T13:00:00+05:30').getTime());
+  // 25% of 1h baseline = 4h/task -> 1 task spans 09:00->13:00 IST (4x more relaxed than 100%)
   assert.equal(tp25.selectedTasks.length, 1);
   assert.equal(new Date(tp25.selectedTasks[0].scheduledAt).getTime(), new Date('2026-12-15T09:00:00+05:30').getTime());
-  assert.equal(new Date(tp25.selectedTasks[0].dueDate).getTime(), new Date('2026-12-15T10:00:00+05:30').getTime());
+  assert.equal(new Date(tp25.selectedTasks[0].dueDate).getTime(), new Date('2026-12-15T13:00:00+05:30').getTime());
 
   // Unique percentage tier suffixes: 100%->1, 75%->2, 50%->3, 25%->4 while source title stays intact
   assert.equal(formatClusterBTaskTitle('W4D2T1C_A', 100), 'W4D2T1C_A1');
@@ -568,7 +569,7 @@ test('assignPersonalizedScheduleTimings splits Cluster B task timings evenly acr
   assert.ok(t50.selectedTasks.every(t => t.allocatedTitle === `${t.title}3`));
   assert.ok(t25.selectedTasks.every(t => t.allocatedTitle === `${t.title}4`));
 
-  // Custom Start/End Window override (09:00 -> 17:00 IST scaled across 100/75/50/25%) & summarizePlanByPercentTier
+  // Custom Start/End Window override (09:00 -> 17:00 IST, 4 tasks -> per-task duration scales inversely: 2h, 2.67h, 4h, 8h)
   const customPlan = generateClusterBWorkloadPreview({
     publication: tightPub,
     dbTasks: tightTasks,
@@ -591,12 +592,40 @@ test('assignPersonalizedScheduleTimings splits Cluster B task timings evenly acr
   assert.equal(sum75.suffixDigit, '2');
   assert.equal(sum50.suffixDigit, '3');
   assert.equal(sum25.suffixDigit, '4');
+  const slotMs = (t) => new Date(t.dueDate).getTime() - new Date(t.scheduledAt).getTime();
+  assert.ok(slotMs(sum75.tasks[0]) > slotMs(sum100.tasks[0]));
+  assert.ok(slotMs(sum50.tasks[0]) > slotMs(sum75.tasks[0]));
+  assert.ok(slotMs(sum25.tasks[0]) > slotMs(sum50.tasks[0]));
   assert.equal(new Date(sum100.windowEnd).getTime(), new Date('2026-12-15T17:00:00+05:30').getTime());
-  assert.equal(new Date(sum75.windowEnd).getTime(), new Date('2026-12-15T15:00:00+05:30').getTime());
-  assert.equal(new Date(sum50.windowEnd).getTime(), new Date('2026-12-15T13:00:00+05:30').getTime());
-  assert.equal(new Date(sum25.windowEnd).getTime(), new Date('2026-12-15T11:00:00+05:30').getTime());
+  assert.equal(new Date(sum75.windowEnd).getTime(), new Date('2026-12-15T17:00:00+05:30').getTime());
+  assert.equal(new Date(sum50.windowEnd).getTime(), new Date('2026-12-15T17:00:00+05:30').getTime());
+  assert.equal(new Date(sum25.windowEnd).getTime(), new Date('2026-12-15T17:00:00+05:30').getTime());
 
-  // Workload Hours % mode with batch onsiteMinHours=8 starting at 10:00
+  // 2-task case (like Two Sum + Valid Parentheses over 09:00->17:00): 75% gets LONGER per-task deadline than 100% (5h20m vs 4h)
+  const twoTasks = tightTasks.slice(0, 2);
+  const twoPub = { ...tightPub, _id: oid(), tasks: twoTasks.map(t => ({ taskId: t._id, title: t.title, workloadCategory: t.workloadCategory, taskCategory: 'CW', maxMarks: 10, scheduledAt: t.scheduledAt, dueDate: t.dueDate })) };
+  const twoPlan = generateClusterBWorkloadPreview({
+    publication: twoPub,
+    dbTasks: twoTasks,
+    clusterBEnrollments: [
+      { ...enrollments[0], studentId: { _id: s100B, name: 'Stu 100' }, clusterPreferences: { workloadPercent: 100 } },
+      { ...enrollments[0], studentId: { _id: s75, name: 'Stu 75' }, clusterPreferences: { workloadPercent: 75 } },
+      ...enrollments
+    ],
+    roundingRule: 'ceil',
+    workingHoursContext: { checkInTime: '09:00', onsiteMinHours: 8 },
+    scheduleOverride: { mode: 'custom_window', dateStr: '2026-12-15', startTime: '09:00', endTime: '17:00' }
+  });
+  const twoSumms = summarizePlanByPercentTier(twoPlan);
+  const two100 = twoSumms.find(s => s.percent === 100);
+  const two75 = twoSumms.find(s => s.percent === 75);
+  const two50 = twoSumms.find(s => s.percent === 50);
+  const two25 = twoSumms.find(s => s.percent === 25);
+  assert.ok(slotMs(two75.tasks[0]) > slotMs(two100.tasks[0]));
+  assert.ok(slotMs(two50.tasks[0]) > slotMs(two75.tasks[0]));
+  assert.ok(slotMs(two25.tasks[0]) > slotMs(two50.tasks[0]));
+
+  // Workload Hours % mode with batch onsiteMinHours=8 starting at 10:00 -> 50% gets 4h/task across 2 tasks (10:00 -> 18:00)
   const hoursPlan = generateClusterBWorkloadPreview({
     publication: tightPub,
     dbTasks: tightTasks,
@@ -607,5 +636,6 @@ test('assignPersonalizedScheduleTimings splits Cluster B task timings evenly acr
   });
   const hp50 = hoursPlan.studentPlans.find(sp => sp.studentId.toString() === s50.toString());
   assert.equal(new Date(hp50.selectedTasks[0].scheduledAt).getTime(), new Date('2026-12-15T10:00:00+05:30').getTime());
-  assert.equal(new Date(hp50.selectedTasks[1].dueDate).getTime(), new Date('2026-12-15T14:00:00+05:30').getTime());
+  assert.equal(new Date(hp50.selectedTasks[0].dueDate).getTime(), new Date('2026-12-15T14:00:00+05:30').getTime());
+  assert.equal(new Date(hp50.selectedTasks[1].dueDate).getTime(), new Date('2026-12-15T18:00:00+05:30').getTime());
 });
