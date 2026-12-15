@@ -505,7 +505,20 @@ const getTaskById = async (req, res) => {
           requiredLinks: []
         });
       }
-      res.json(req.user.role === 'student' ? redactCodingTaskForStudent(task) : task);
+      if (req.user.role === 'student') {
+        let revealHidden = false;
+        if (task.taskType === 'coding') {
+          revealHidden = Boolean(
+            await Submission.exists({
+              taskId: task._id,
+              studentId: req.user._id,
+              status: { $ne: 'resubmit' }
+            })
+          );
+        }
+        return res.json(redactCodingTaskForStudent(task, { revealHidden }));
+      }
+      res.json(task);
     } else {
       res.status(404).json({ message: 'Task not found' });
     }

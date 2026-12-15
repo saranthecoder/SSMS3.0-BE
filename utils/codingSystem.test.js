@@ -229,6 +229,12 @@ test('codingAutoGrade redacts hidden test cases for students and computes propor
   assert.equal(redacted.codingSpec.totalTestCases, 3);
   assert.equal(redacted.codingSpec.optimalApproach, undefined);
 
+  const revealedAfterSubmit = redactCodingTaskForStudent(task, { revealHidden: true });
+  assert.equal(revealedAfterSubmit.codingSpec.testCases.length, 3);
+  assert.equal(revealedAfterSubmit.codingSpec.hiddenCount, 2);
+  assert.equal(revealedAfterSubmit.codingSpec.testCases[1].input, '999');
+  assert.equal(revealedAfterSubmit.codingSpec.optimalApproach, undefined);
+
   const graded = computeCodingAutoGrade({
     passedCount: 2,
     totalCount: 3,

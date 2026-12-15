@@ -1,4 +1,5 @@
 const Task = require('../models/Task');
+const Submission = require('../models/Submission');
 const { runAgainstTestCases, runTerminalCommand, normalizeLanguage, sanitizeWorkspaceFiles } = require('../utils/codeExecutionService');
 const { analyzeStudentCodeComplexity } = require('../utils/saruCodeAnalyzer');
 
@@ -42,20 +43,15 @@ const runCodingWorkspace = async (req, res) => {
       casesToRun = [{ input: String(customStdin || ''), expectedOutput: '', isSample: true }];
     } else {
       const allCases = Array.isArray(codingSpec.testCases) ? codingSpec.testCases : [];
-      if (mode === 'all' && req.user?.role !== 'student') {
+      if (allCases.length > 0) {
+        // Evaluate all sample + hidden test cases while running; hidden case inputs/outputs stay redacted before final submission
         casesToRun = allCases;
       } else {
-        casesToRun = allCases.filter((tc) => tc && tc.isSample !== false);
-        if (casesToRun.length === 0 && allCases.length > 0) {
-          casesToRun = allCases.slice(0, 1);
-        }
-      }
-      if (casesToRun.length === 0) {
         casesToRun = [{ input: String(customStdin || ''), expectedOutput: '', isSample: true }];
       }
     }
 
-    const [execRes, saruComplexity] = await Promise.all([
+    const [execRes, saruComplexity, hasLockedSubmission] = await Promise.all([
       runAgainstTestCases({
         files: cleanFiles,
         language: normLang,
@@ -71,11 +67,31 @@ const runCodingWorkspace = async (req, res) => {
           expectedSpaceComplexity: codingSpec.expectedSpaceComplexity || 'O(1)',
           optimalApproach: codingSpec.optimalApproach || ''
         })
-      )
+      ),
+      task && req.user?.role === 'student'
+        ? Submission.exists({ taskId: task._id, studentId: req.user._id, status: { $ne: 'resubmit' } })
+        : Promise.resolve(false)
     ]);
+
+    const redactHidden = req.user?.role === 'student' && !hasLockedSubmission;
+    const safeResults = Array.isArray(execRes.results)
+      ? execRes.results.map((r) =>
+          redactHidden && r.isSample === false
+            ? {
+                index: r.index,
+                isSample: false,
+                passed: r.passed,
+                status: r.status,
+                runtimeMs: r.runtimeMs,
+                stderr: r.stderr || ''
+              }
+            : r
+        )
+      : [];
 
     res.json({
       ...execRes,
+      results: safeResults,
       language: normLang,
       mode,
       saruComplexity

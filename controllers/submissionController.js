@@ -632,7 +632,7 @@ const submitCodingTask = async (req, res) => {
         passed: r.passed,
         runtimeMs: r.runtimeMs || 0,
         status: r.status || 'Accepted',
-        actualOutput: r.isSample ? r.actualOutput : '',
+        actualOutput: r.actualOutput || '',
         error: r.stderr || ''
       })),
       runtimeMs: execRes.totalRuntimeMs || 0,
@@ -730,8 +730,10 @@ const submitCodingTask = async (req, res) => {
           passed: r.passed,
           status: r.status,
           runtimeMs: r.runtimeMs,
-          stderr: r.stderr || '',
-          ...(r.isSample ? { input: r.input, expectedOutput: r.expectedOutput, actualOutput: r.actualOutput } : {})
+          input: r.input,
+          expectedOutput: r.expectedOutput,
+          actualOutput: r.actualOutput,
+          stderr: r.stderr || ''
         }))
       },
       saruComplexity,

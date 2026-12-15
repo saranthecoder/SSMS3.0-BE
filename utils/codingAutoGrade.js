@@ -1,10 +1,10 @@
 const { buildDefaultStarterCode } = require('./codingSheetParser');
 
 /**
- * Strip hidden test case raw input/expectedOutput before returning coding tasks to students,
- * while preserving sample cases and summary counts.
+ * Strip hidden test case raw input/expectedOutput before returning coding tasks to students
+ * prior to submission, while preserving sample cases and summary counts (or revealing all after submit).
  */
-const redactCodingTaskForStudent = (taskObj) => {
+const redactCodingTaskForStudent = (taskObj, { revealHidden = false } = {}) => {
   if (!taskObj || taskObj.taskType !== 'coding' || !taskObj.codingSpec) return taskObj;
   const spec = taskObj.codingSpec;
   const allCases = Array.isArray(spec.testCases) ? spec.testCases : [];
@@ -21,7 +21,7 @@ const redactCodingTaskForStudent = (taskObj) => {
       ...spec,
       starterFiles,
       optimalApproach: undefined, // Revealed selectively by SaRu AI coaching feedback
-      testCases: sampleCases,
+      testCases: revealHidden ? allCases : sampleCases,
       sampleCount: sampleCases.length,
       hiddenCount,
       totalTestCases: allCases.length
