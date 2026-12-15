@@ -485,6 +485,39 @@ const grantAccess = async (req, res) => {
       }
     }
 
+    // When Daily Mobile Collection is enforced today for this batch, ONLY students who submitted their mobile
+    // (Deposited or Admin-approved Mobile Not Brought) may receive On-Site check-in access.
+    if (type === 'on-site' && targetStudentIds.length > 0) {
+      const Batch = require('../models/Batch');
+      const MobileCollectionSession = require('../models/MobileCollectionSession');
+      const MobileCollectionRecord = require('../models/MobileCollectionRecord');
+      const { CLEARED_STATUSES } = require('../utils/mobileCollectionHelper');
+
+      const [mobBatch, mobSession] = await Promise.all([
+        Batch.findById(batchId).select('requireMobileCollection').lean(),
+        MobileCollectionSession.findOne({ batchId, dateStr }).select('isEnforced').lean()
+      ]);
+
+      const mobileEnforcedToday = Boolean(mobBatch?.requireMobileCollection || (mobSession && mobSession.isEnforced !== false));
+      if (mobileEnforcedToday) {
+        const clearedRecords = await MobileCollectionRecord.find({
+          batchId,
+          dateStr,
+          studentId: { $in: targetStudentIds },
+          status: { $in: Array.from(CLEARED_STATUSES) }
+        }).select('studentId').lean();
+
+        const clearedIdSet = new Set(clearedRecords.map(r => r.studentId.toString()));
+        const filtered = targetStudentIds.filter(id => clearedIdSet.has(id.toString()));
+        if (filtered.length === 0) {
+          return res.status(400).json({
+            message: 'On-Site check-in access can only be granted to students who have physically submitted their mobile (Deposited) or have Admin-approved Mobile Not Brought today.'
+          });
+        }
+        targetStudentIds = filtered;
+      }
+    }
+
     const effWorkHours = (workHours !== undefined && workHours !== null && workHours !== '')
       ? Number(workHours)
       : 4;
@@ -1333,9 +1366,10 @@ const getMyStatus = async (req, res) => {
     const isWfh = primaryGrant.accessType === 'wfh';
     const effMin = primaryGrant.minHours || primaryGrant.workHours || (isWfh ? policy.wfhMinHours : policy.onsiteMinHours);
     const effMax = primaryGrant.maxHours || (isWfh ? policy.wfhMaxHours : policy.onsiteMaxHours);
+    const effectiveHasAccess = isWfh ? true : !mobileCollection.checkInBlocked;
 
     res.status(200).json({
-      hasAccess: true,
+      hasAccess: effectiveHasAccess,
       tempAccess,
       mobileCollection,
       accessType: primaryGrant.accessType,
@@ -2099,9 +2133,29 @@ const activateDailyWorkload = async (req, res) => {
     }).lean();
     const leaveStudentSet = new Set(approvedLeaves.map(l => l.studentId.toString()));
 
+    const MobileCollectionSession = require('../models/MobileCollectionSession');
+    const MobileCollectionRecord = require('../models/MobileCollectionRecord');
+    const { CLEARED_STATUSES } = require('../utils/mobileCollectionHelper');
+    const [mobBatchDoc, mobSessionDoc] = await Promise.all([
+      Batch.findById(batchId).select('requireMobileCollection').lean(),
+      MobileCollectionSession.findOne({ batchId, dateStr }).select('isEnforced').lean()
+    ]);
+    const mobileEnforcedToday = Boolean(mobBatchDoc?.requireMobileCollection || (mobSessionDoc && mobSessionDoc.isEnforced !== false));
+    let mobileClearedSet = null;
+    if (mobileEnforcedToday) {
+      const clearedRecs = await MobileCollectionRecord.find({
+        batchId,
+        dateStr,
+        studentId: { $in: studentIds },
+        status: { $in: Array.from(CLEARED_STATUSES) }
+      }).select('studentId').lean();
+      mobileClearedSet = new Set(clearedRecs.map(r => r.studentId.toString()));
+    }
+
     const activatedIds = [];
     let skippedLeaveCount = 0;
     let skippedHolidayCount = 0;
+    let skippedMobileCount = 0;
 
     for (const rawId of studentIds) {
       const sIdStr = rawId.toString();
@@ -2115,6 +2169,12 @@ const activateDailyWorkload = async (req, res) => {
 
       if (isLeave && !policy.studentWfh) {
         skippedLeaveCount += 1;
+        continue;
+      }
+
+      // Only grant On-Site CheckInAccess to students who have physically deposited their mobile (or Admin-approved Not Brought)
+      if (mobileEnforcedToday && policy.studentAccessType === 'on-site' && mobileClearedSet && !mobileClearedSet.has(sIdStr)) {
+        skippedMobileCount += 1;
         continue;
       }
 
@@ -2143,10 +2203,17 @@ const activateDailyWorkload = async (req, res) => {
     }
 
     if (activatedIds.length === 0) {
-      const reasonMsg = skippedHolidayCount > 0 && skippedLeaveCount === 0
+      const reasonMsg = skippedMobileCount > 0 && skippedHolidayCount === 0 && skippedLeaveCount === 0
+        ? 'Daily Workload saved, but On-Site Check-In access is withheld until students submit their mobiles (Deposited / Admin-approved Not Brought).'
+        : skippedHolidayCount > 0 && skippedLeaveCount === 0
         ? 'All selected students are exempt today under Sunday/Festival holiday preferences.'
         : 'All selected students are on approved leave or holiday exemption today.';
-      return res.status(400).json({ message: reasonMsg });
+      return res.status(skippedMobileCount > 0 ? 200 : 400).json({
+        success: skippedMobileCount > 0,
+        activatedCount: 0,
+        skippedMobileCount,
+        message: reasonMsg
+      });
     }
 
     // Sync Attendance records strictly for activated selected students

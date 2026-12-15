@@ -14,6 +14,7 @@ const { buildClusterKey, normalizeIdStr, resolveClusterTier, isBatchMentorOrAdmi
 const { buildFestivalDateSet, resolveStudentEffectiveDailyWorkload } = require('../utils/workloadPayload');
 const {
   MOBILE_STATUS,
+  CLEARED_STATUSES,
   normalizeRollNumber,
   generateNonce,
   generateSessionCode,
@@ -114,9 +115,6 @@ const enableDailyCheckInForClearedStudent = async ({
   }
 
   const existing = await CheckInAccess.findOne({ studentId, batchId, dateStr });
-  if (existing) {
-    return { enabled: true, existing: true, access: existing };
-  }
 
   const [batch, enrollment, clusters] = await Promise.all([
     Batch.findById(batchId).select('onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours festivalDates').lean(),
@@ -167,30 +165,61 @@ const enableDailyCheckInForClearedStudent = async ({
   const wfhMin = Number(effectivePolicy.wfhMinHours ?? baseDw.wfhMinHours ?? batch?.wfhMinHours ?? 4);
   const wfhMax = Number(effectivePolicy.wfhMaxHours ?? baseDw.wfhMaxHours ?? batch?.wfhMaxHours ?? 10);
 
-  const created = await CheckInAccess.findOneAndUpdate(
-    { studentId, batchId, dateStr },
-    {
-      $setOnInsert: {
-        studentId,
-        batchId,
-        dateStr,
-        accessType: 'on-site',
-        workHours: onsiteMin,
-        minHours: onsiteMin,
-        maxHours: onsiteMax,
-        onsiteAllocated: true,
-        onsiteMinHours: onsiteMin,
-        onsiteMaxHours: onsiteMax,
-        wfhAllocated: Boolean(effectivePolicy.wfhAllocated),
-        wfhMinHours: wfhMin,
-        wfhMaxHours: wfhMax,
-        clusterId: cDoc?._id || enrollment?.clusterId || null,
-        clusterNameSnapshot: cDoc?.name || enrollment?.clusterNameSnapshot || '',
-        grantedBy: actorUser?._id || null
-      }
-    },
-    { upsert: true, returnDocument: 'after' }
-  );
+  let created = existing;
+  if (created) {
+    let changed = false;
+    if (created.accessType !== 'on-site') {
+      created.accessType = 'on-site';
+      changed = true;
+    }
+    if (!created.onsiteAllocated) {
+      created.onsiteAllocated = true;
+      changed = true;
+    }
+    if (!created.workHours || created.workHours !== onsiteMin) {
+      created.workHours = onsiteMin;
+      created.minHours = onsiteMin;
+      created.maxHours = onsiteMax;
+      changed = true;
+    }
+    if (!created.onsiteMinHours) {
+      created.onsiteMinHours = onsiteMin;
+      created.onsiteMaxHours = onsiteMax;
+      changed = true;
+    }
+    if (actorUser?._id && !created.grantedBy) {
+      created.grantedBy = actorUser._id;
+      changed = true;
+    }
+    if (changed) {
+      await created.save();
+    }
+  } else {
+    created = await CheckInAccess.findOneAndUpdate(
+      { studentId, batchId, dateStr },
+      {
+        $setOnInsert: {
+          studentId,
+          batchId,
+          dateStr,
+          accessType: 'on-site',
+          workHours: onsiteMin,
+          minHours: onsiteMin,
+          maxHours: onsiteMax,
+          onsiteAllocated: true,
+          onsiteMinHours: onsiteMin,
+          onsiteMaxHours: onsiteMax,
+          wfhAllocated: Boolean(effectivePolicy.wfhAllocated),
+          wfhMinHours: wfhMin,
+          wfhMaxHours: wfhMax,
+          clusterId: cDoc?._id || enrollment?.clusterId || null,
+          clusterNameSnapshot: cDoc?.name || enrollment?.clusterNameSnapshot || '',
+          grantedBy: actorUser?._id || null
+        }
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+  }
 
   try {
     await DailyWorkload.findOneAndUpdate(
@@ -219,10 +248,35 @@ const enableDailyCheckInForClearedStudent = async ({
   return { enabled: true, existing: false, access: created };
 };
 
+/**
+ * Revokes On-Site CheckInAccess for any batch student who has NOT yet submitted/cleared their mobile today,
+ * ensuring ONLY students with confirmed mobile deposit (or Admin-approved Not Brought) hold On-Site access.
+ */
+const revokeUnsubmittedOnsiteCheckInAccess = async ({ batchId, dateStr }) => {
+  if (!batchId || !dateStr) return 0;
+  const clearedRecords = await MobileCollectionRecord.find({
+    batchId,
+    dateStr,
+    status: { $in: Array.from(CLEARED_STATUSES) }
+  }).select('studentId').lean();
+
+  const clearedIds = clearedRecords.map(r => r.studentId).filter(Boolean);
+  const delRes = await CheckInAccess.deleteMany({
+    batchId,
+    dateStr,
+    accessType: 'on-site',
+    ...(clearedIds.length > 0 ? { studentId: { $nin: clearedIds } } : {})
+  });
+  return delRes?.deletedCount || 0;
+};
+
 const emitMobileUpdate = (batchId, studentIds = [], eventPayload = {}) => {
   try {
     if (batchId) {
       socketHandlers.emitToBatch(batchId, 'mobile-collection-updated', { batchId, ...eventPayload });
+      if (eventPayload.action === 'session_updated' || eventPayload.action === 'session_toggled') {
+        socketHandlers.emitToBatch(batchId, 'checkin-access-updated', { batchId, ...eventPayload });
+      }
     }
     for (const sId of studentIds) {
       socketHandlers.emitToUser(sId, 'mobile-collection-updated', { batchId, ...eventPayload });
@@ -312,6 +366,10 @@ const generateDailySession = async (req, res) => {
         details: shouldRotate ? 'Dynamic QR token regenerated' : 'Session settings updated'
       });
       await session.save();
+    }
+
+    if (session.isEnforced !== false) {
+      await revokeUnsubmittedOnsiteCheckInAccess({ batchId, dateStr });
     }
 
     const qr = buildSessionQrPayload(session, req);
@@ -551,6 +609,10 @@ const updateSessionSettings = async (req, res) => {
       details: changes.join(', ') || 'Settings updated'
     });
     await session.save();
+
+    if (session.isEnforced !== false) {
+      await revokeUnsubmittedOnsiteCheckInAccess({ batchId: session.batchId, dateStr: session.dateStr });
+    }
 
     const qr = buildSessionQrPayload(session, req);
     emitMobileUpdate(session.batchId, [], { action: 'session_toggled', dateStr: session.dateStr });
