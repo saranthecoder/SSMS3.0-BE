@@ -272,6 +272,9 @@ const prepareWandboxJavaMain = (code = '', classNameHint = 'Main') => {
   return cleaned;
 };
 
+const isCloudSandboxInfraError = (msg = '') =>
+  /oci runtime error|crun:|runc:|clone:|resource temporarily unavailable|cannot allocate memory|unable to create|box failed|internal error/i.test(String(msg || ''));
+
 const executeSingleCaseViaWandbox = async ({ language, files, entryFile, stdin = '', timeoutMs = 5000 }) => {
   const compilerMap = {
     java: 'openjdk-jdk-21+35',
@@ -296,50 +299,62 @@ const executeSingleCaseViaWandbox = async ({ language, files, entryFile, stdin =
     codes: extras.map((f) => ({ file: f.filename, code: f.content }))
   };
 
-  const start = Date.now();
-  const resp = await fetch('https://wandbox.org/api/compile.json', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(Math.max(CLOUD_TIMEOUT_MS, timeoutMs + 5000))
-  });
-  if (!resp.ok) {
-    throw new Error(`Wandbox compiler HTTP ${resp.status}`);
-  }
-  const data = await resp.json();
-  const rawCompilerErr = String(data.compiler_error || data.compiler_message || '').trim();
-  const compilerErr = rawCompilerErr.replace(/\bprog\.java\b/g, entryObj.filename);
-  const exitStatus = Number(data.status ?? 0);
-  const hasOutputOrRuntime = Boolean(data.program_output || data.program_error || data.program_message);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const start = Date.now();
+    const resp = await fetch('https://wandbox.org/api/compile.json', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(Math.max(CLOUD_TIMEOUT_MS, timeoutMs + 5000))
+    });
+    if (!resp.ok) {
+      throw new Error(`Wandbox compiler HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    const rawCompilerErr = String(data.compiler_error || data.compiler_message || '').trim();
+    const compilerErr = rawCompilerErr.replace(/\bprog\.java\b/g, entryObj.filename);
+    const progErr = String(data.program_error || '').trim();
 
-  // If compiler_error is populated and no program ran, treat as compilation error
-  if (compilerErr && !hasOutputOrRuntime && exitStatus !== 0) {
+    // OCI/crun sandbox failures are transient server issues, NOT student compilation errors
+    if (isCloudSandboxInfraError(compilerErr) || isCloudSandboxInfraError(progErr)) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      throw new Error(compilerErr || progErr || 'Wandbox OCI sandbox temporarily unavailable');
+    }
+
+    const exitStatus = Number(data.status ?? 0);
+    const hasOutputOrRuntime = Boolean(data.program_output || data.program_error || data.program_message);
+
+    if (compilerErr && !hasOutputOrRuntime && exitStatus !== 0) {
+      return {
+        compiled: false,
+        compileError: compilerErr,
+        exitCode: exitStatus || 1,
+        stdout: '',
+        stderr: '',
+        runtimeMs: Date.now() - start,
+        timedOut: false,
+        engine: 'wandbox'
+      };
+    }
+
     return {
-      compiled: false,
-      compileError: compilerErr,
-      exitCode: exitStatus || 1,
-      stdout: '',
-      stderr: '',
+      compiled: true,
+      compileError: '',
+      exitCode: exitStatus,
+      stdout: String(data.program_output || ''),
+      stderr: String(data.program_error || ''),
       runtimeMs: Date.now() - start,
-      timedOut: false,
+      timedOut: String(data.signal || '').toUpperCase().includes('KILL'),
       engine: 'wandbox'
     };
   }
-
-  return {
-    compiled: true,
-    compileError: '',
-    exitCode: exitStatus,
-    stdout: String(data.program_output || ''),
-    stderr: String(data.program_error || ''),
-    runtimeMs: Date.now() - start,
-    timedOut: String(data.signal || '').toUpperCase().includes('KILL'),
-    engine: 'wandbox'
-  };
+  throw new Error('Wandbox compiler unavailable');
 };
 
-const executeSingleCaseViaJudge0 = async ({ language, files, entryFile, stdin = '', timeoutMs = 5000 }) => {
-  // Judge0 single-file public CE endpoint (used when 1 source file and compiler supports single-buffer)
+const executeBatchViaJudge0 = async ({ language, files, entryFile, testCases = [], timeLimitMs = 5000 }) => {
   if (!Array.isArray(files) || files.length !== 1) return null;
   const langIdMap = {
     java: 91,       // Java (JDK 17.0.6)
@@ -352,141 +367,247 @@ const executeSingleCaseViaJudge0 = async ({ language, files, entryFile, stdin = 
   if (!languageId) return null;
 
   const entryObj = files.find((f) => f.filename === entryFile) || files[0];
-  const cpuLimit = Math.min(10, Math.max(2, Math.ceil((Number(timeoutMs) || 5000) / 1000)));
+  const cpuLimit = Math.min(10, Math.max(2, Math.ceil((Number(timeoutMsOrDefault(timeLimitMs)) || 5000) / 1000)));
   const baseUrl = String(process.env.JUDGE0_API_URL || 'https://ce.judge0.com').trim().replace(/\/$/, '');
 
-  const start = Date.now();
-  const resp = await fetch(`${baseUrl}/submissions?base64_encoded=false&wait=true`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      source_code: entryObj.content,
-      language_id: languageId,
-      stdin: String(stdin || ''),
-      cpu_time_limit: cpuLimit
-    }),
-    signal: AbortSignal.timeout(Math.max(CLOUD_TIMEOUT_MS, timeoutMs + 5000))
-  });
-  if (!resp.ok) {
-    throw new Error(`Judge0 compiler HTTP ${resp.status}`);
-  }
-  const data = await resp.json();
-  const statusId = Number(data?.status?.id || 0);
-  if (statusId === 6) {
-    return {
-      compiled: false,
-      compileError: String(data.compile_output || data.message || 'Compilation failed'),
-      exitCode: 1,
-      stdout: '',
-      stderr: '',
-      runtimeMs: Date.now() - start,
-      timedOut: false,
-      engine: 'judge0'
-    };
-  }
-  const timedOut = statusId === 5;
-  const isSuccess = statusId === 3;
-  return {
-    compiled: true,
-    compileError: '',
-    exitCode: isSuccess ? 0 : (statusId || 1),
-    stdout: String(data.stdout || ''),
-    stderr: timedOut ? `Time Limit Exceeded (${timeoutMs}ms)` : String(data.stderr || data.message || ''),
-    runtimeMs: data.time ? Math.round(Number(data.time) * 1000) : (Date.now() - start),
-    timedOut,
-    engine: 'judge0'
-  };
-};
-
-const executeViaCloudFallback = async ({ language, files, entryFile, testCases = [], timeLimitMs = 5000 }) => {
   const results = [];
   let passedCount = 0;
   let totalRuntimeMs = 0;
-  let engineUsed = 'cloud-sandbox';
 
-  for (let i = 0; i < testCases.length; i += 1) {
-    const tc = testCases[i];
-    let res = null;
-    let lastErr = null;
+  // Chunk into batches of up to 20 submissions so even 10-20 test cases finish in 1 round-trip
+  const chunkSize = 20;
+  for (let startIdx = 0; startIdx < testCases.length; startIdx += chunkSize) {
+    const slice = testCases.slice(startIdx, startIdx + chunkSize);
+    const submissionsPayload = slice.map((tc) => ({
+      source_code: entryObj.content,
+      language_id: languageId,
+      stdin: String(tc.input || ''),
+      cpu_time_limit: cpuLimit
+    }));
 
-    // Try Wandbox first for multi-file or Java 21 (matches JDK 21), then Judge0 CE as resilient backup
-    const providers = files.length === 1 && language !== 'java'
-      ? [executeSingleCaseViaJudge0, executeSingleCaseViaWandbox]
-      : [executeSingleCaseViaWandbox, executeSingleCaseViaJudge0];
+    const t0 = Date.now();
+    const createResp = await fetch(`${baseUrl}/submissions/batch?base64_encoded=false`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ submissions: submissionsPayload }),
+      signal: AbortSignal.timeout(Math.max(CLOUD_TIMEOUT_MS, timeLimitMs + 7000))
+    });
+    if (!createResp.ok) {
+      throw new Error(`Judge0 batch create HTTP ${createResp.status}`);
+    }
+    const created = await createResp.json();
+    const tokens = Array.isArray(created) ? created.map((c) => c?.token).filter(Boolean) : [];
+    if (tokens.length !== slice.length) {
+      throw new Error('Judge0 batch did not return expected tokens.');
+    }
 
-    for (const runProvider of providers) {
-      try {
-        res = await runProvider({
-          language,
-          files,
-          entryFile,
-          stdin: tc.input || '',
-          timeoutMs: timeLimitMs
-        });
-        if (res) {
-          engineUsed = res.engine || engineUsed;
-          break;
-        }
-      } catch (err) {
-        lastErr = err;
+    let finalItems = null;
+    for (let poll = 0; poll < 25; poll += 1) {
+      await new Promise((r) => setTimeout(r, poll === 0 ? 600 : 500));
+      const pollResp = await fetch(
+        `${baseUrl}/submissions/batch?tokens=${encodeURIComponent(tokens.join(','))}&base64_encoded=false`,
+        { signal: AbortSignal.timeout(CLOUD_TIMEOUT_MS) }
+      );
+      if (!pollResp.ok) {
+        throw new Error(`Judge0 batch poll HTTP ${pollResp.status}`);
+      }
+      const pollData = await pollResp.json();
+      const items = Array.isArray(pollData?.submissions) ? pollData.submissions : [];
+      if (items.length === slice.length && items.every((it) => Number(it?.status?.id || 0) > 2)) {
+        finalItems = items;
+        break;
       }
     }
 
-    if (!res) {
-      throw new Error(
-        `No local ${language} compiler is installed on this server and cloud fallback failed (${lastErr?.message || 'network unavailable'}).`
-      );
+    if (!finalItems) {
+      throw new Error('Judge0 batch execution timed out.');
     }
 
-    if (!res.compiled) {
-      return {
-        compiled: false,
-        compileError: res.compileError,
-        engine: engineUsed,
-        passedCount: 0,
-        totalCount: testCases.length,
-        totalRuntimeMs: res.runtimeMs || 0,
-        peakMemoryKb: 0,
-        results: []
-      };
+    for (let j = 0; j < slice.length; j += 1) {
+      const tc = slice[j];
+      const data = finalItems[j] || {};
+      const statusId = Number(data?.status?.id || 0);
+      const compileOut = String(data.compile_output || data.message || '');
+
+      if (statusId >= 13 || isCloudSandboxInfraError(compileOut) || isCloudSandboxInfraError(data.stderr)) {
+        throw new Error(compileOut || data?.status?.description || 'Judge0 internal sandbox error');
+      }
+
+      if (statusId === 6) {
+        return {
+          compiled: false,
+          compileError: compileOut || 'Compilation failed',
+          engine: 'judge0',
+          passedCount: 0,
+          totalCount: testCases.length,
+          totalRuntimeMs: Date.now() - t0,
+          peakMemoryKb: 0,
+          results: []
+        };
+      }
+
+      const timedOut = statusId === 5;
+      const isSuccess = statusId === 3;
+      const stdout = String(data.stdout || '');
+      const stderr = timedOut ? `Time Limit Exceeded (${timeLimitMs}ms)` : String(data.stderr || data.message || '');
+      const runtimeMs = data.time ? Math.round(Number(data.time) * 1000) : Math.round((Date.now() - t0) / slice.length);
+      const actualNorm = normalizeOutput(stdout);
+      const expectedNorm = normalizeOutput(tc.expectedOutput);
+      const passed = isSuccess && actualNorm === expectedNorm;
+      if (passed) passedCount += 1;
+      totalRuntimeMs += runtimeMs;
+
+      results.push({
+        index: startIdx + j + 1,
+        isSample: tc.isSample !== false,
+        input: tc.input || '',
+        expectedOutput: tc.expectedOutput || '',
+        actualOutput: stdout,
+        stderr,
+        exitCode: isSuccess ? 0 : (statusId || 1),
+        runtimeMs,
+        passed,
+        status: timedOut
+          ? 'Time Limit Exceeded'
+          : !isSuccess
+            ? 'Runtime Error'
+            : passed
+              ? 'Accepted'
+              : 'Wrong Answer'
+      });
     }
-
-    const actualNorm = normalizeOutput(res.stdout);
-    const expectedNorm = normalizeOutput(tc.expectedOutput);
-    const passed = res.exitCode === 0 && actualNorm === expectedNorm;
-    if (passed) passedCount += 1;
-    totalRuntimeMs += res.runtimeMs || 0;
-
-    results.push({
-      index: i + 1,
-      isSample: tc.isSample !== false,
-      input: tc.input || '',
-      expectedOutput: tc.expectedOutput || '',
-      actualOutput: res.stdout || '',
-      stderr: res.stderr || '',
-      exitCode: res.exitCode,
-      runtimeMs: res.runtimeMs || 0,
-      passed,
-      status: res.timedOut
-        ? 'Time Limit Exceeded'
-        : res.exitCode !== 0
-          ? 'Runtime Error'
-          : passed
-            ? 'Accepted'
-            : 'Wrong Answer'
-    });
   }
 
   return {
     compiled: true,
     compileError: '',
-    engine: engineUsed,
+    engine: 'judge0',
     passedCount,
     totalCount: testCases.length,
     totalRuntimeMs,
     peakMemoryKb: 0,
     results
   };
+};
+
+function timeoutMsOrDefault(val) {
+  return Number(val) > 0 ? Number(val) : 5000;
+}
+
+const executeViaCloudFallback = async ({ language, files, entryFile, testCases = [], timeLimitMs = 5000 }) => {
+  let lastErr = null;
+
+  // 1. Primary cloud engine for single-file workspaces: Judge0 CE Batch (compiles & runs all cases in 1 fast round-trip, immune to Wandbox OCI crun limits)
+  if (Array.isArray(files) && files.length === 1) {
+    try {
+      const j0Res = await executeBatchViaJudge0({ language, files, entryFile, testCases, timeLimitMs });
+      if (j0Res) return j0Res;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  // 2. Backup & multi-file cloud engine: Wandbox (JDK 21) with controlled concurrency (max 2 concurrent) to avoid OCI crun fork limits
+  if (testCases.length === 0) {
+    return {
+      compiled: true,
+      compileError: '',
+      engine: 'wandbox',
+      passedCount: 0,
+      totalCount: 0,
+      totalRuntimeMs: 0,
+      peakMemoryKb: 0,
+      results: []
+    };
+  }
+
+  try {
+    const first = await executeSingleCaseViaWandbox({
+      language,
+      files,
+      entryFile,
+      stdin: testCases[0].input || '',
+      timeoutMs: timeLimitMs
+    });
+    if (!first.compiled) {
+      return {
+        compiled: false,
+        compileError: first.compileError,
+        engine: 'wandbox',
+        passedCount: 0,
+        totalCount: testCases.length,
+        totalRuntimeMs: first.runtimeMs || 0,
+        peakMemoryKb: 0,
+        results: []
+      };
+    }
+
+    const rawOutputs = new Array(testCases.length);
+    rawOutputs[0] = first;
+    for (let idx = 1; idx < testCases.length; idx += 2) {
+      const pair = testCases.slice(idx, idx + 2);
+      const settled = await Promise.all(
+        pair.map((tc) =>
+          executeSingleCaseViaWandbox({
+            language,
+            files,
+            entryFile,
+            stdin: tc.input || '',
+            timeoutMs: timeLimitMs
+          })
+        )
+      );
+      settled.forEach((resItem, offset) => {
+        rawOutputs[idx + offset] = resItem;
+      });
+    }
+
+    let passedCount = 0;
+    let totalRuntimeMs = 0;
+    const results = testCases.map((tc, i) => {
+      const r = rawOutputs[i];
+      const actualNorm = normalizeOutput(r.stdout);
+      const expectedNorm = normalizeOutput(tc.expectedOutput);
+      const passed = r.exitCode === 0 && actualNorm === expectedNorm;
+      if (passed) passedCount += 1;
+      totalRuntimeMs += r.runtimeMs || 0;
+      return {
+        index: i + 1,
+        isSample: tc.isSample !== false,
+        input: tc.input || '',
+        expectedOutput: tc.expectedOutput || '',
+        actualOutput: r.stdout || '',
+        stderr: r.stderr || '',
+        exitCode: r.exitCode,
+        runtimeMs: r.runtimeMs || 0,
+        passed,
+        status: r.timedOut
+          ? 'Time Limit Exceeded'
+          : r.exitCode !== 0
+            ? 'Runtime Error'
+            : passed
+              ? 'Accepted'
+              : 'Wrong Answer'
+      };
+    });
+
+    return {
+      compiled: true,
+      compileError: '',
+      engine: 'wandbox',
+      passedCount,
+      totalCount: testCases.length,
+      totalRuntimeMs,
+      peakMemoryKb: 0,
+      results
+    };
+  } catch (err) {
+    lastErr = err;
+  }
+
+  throw new Error(
+    `No local ${language} compiler is installed on this server and cloud fallback failed (${lastErr?.message || 'network unavailable'}).`
+  );
 };
 
 const writeWorkspaceToTempDir = async (files) => {
@@ -677,7 +798,7 @@ const runAgainstTestCases = async ({
       timeoutMs: timeLimitMs
     });
     if (!prep.compiled) {
-      if (/is not installed on this server/i.test(prep.compileError || '')) {
+      if (/is not installed on this server/i.test(prep.compileError || '') || isCloudSandboxInfraError(prep.compileError)) {
         localCompilerCache.set(normLang, false);
         return executeViaCloudFallback({
           language: normLang,
@@ -892,6 +1013,7 @@ module.exports = {
   sanitizeWorkspaceFiles,
   hasLocalRuntime,
   prepareWandboxJavaMain,
+  isCloudSandboxInfraError,
   executeViaCloudFallback,
   runAgainstTestCases,
   runTerminalCommand

@@ -10,7 +10,9 @@ const {
   runAgainstTestCases,
   runTerminalCommand,
   sanitizeWorkspaceFiles,
-  prepareWandboxJavaMain
+  prepareWandboxJavaMain,
+  isCloudSandboxInfraError,
+  executeViaCloudFallback
 } = require('./codeExecutionService');
 const { analyzeStudentCodeComplexity } = require('./saruCodeAnalyzer');
 const {
@@ -282,4 +284,120 @@ test('parseCodingFromText parses pasted TSV and Input:/Output: blocks with Optim
   assert.equal(parsedCsv.tasks[1].codingSpec.testCases[0].expectedOutput, '3');
   assert.equal(parsedCsv.tasks[1].codingSpec.testCases[1].input, '5 6');
   assert.equal(parsedCsv.tasks[1].codingSpec.testCases[1].expectedOutput, '11');
+});
+
+test('isCloudSandboxInfraError detects crun/OCI errors and executeViaCloudFallback fails over cleanly', async () => {
+  assert.equal(
+    isCloudSandboxInfraError('Error: OCI runtime error: crun: clone: Resource temporarily unavailable'),
+    true
+  );
+  assert.equal(
+    isCloudSandboxInfraError('Main.java:7: error: incompatible types: unexpected return value'),
+    false
+  );
+
+  const originalFetch = global.fetch;
+  try {
+    // Mock Judge0 batch returning Accepted for 2 cases so failover/batch never hits live internet during unit test
+    let pollCalls = 0;
+    global.fetch = async (url) => {
+      const target = String(url);
+      if (target.includes('/submissions/batch') && !target.includes('tokens=')) {
+        return {
+          ok: true,
+          json: async () => [{ token: 'tok-1' }, { token: 'tok-2' }]
+        };
+      }
+      if (target.includes('/submissions/batch?tokens=')) {
+        pollCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            submissions: [
+              { token: 'tok-1', status: { id: 3, description: 'Accepted' }, stdout: '12\n', time: '0.045', memory: 31000 },
+              { token: 'tok-2', status: { id: 3, description: 'Accepted' }, stdout: '-50\n', time: '0.042', memory: 31000 }
+            ]
+          })
+        };
+      }
+      throw new Error(`Unexpected Wandbox/HTTP call when Judge0 succeeds: ${target}`);
+    };
+
+    const res = await executeViaCloudFallback({
+      language: 'java',
+      files: [
+        {
+          filename: 'Main.java',
+          content: 'import java.util.*; public class Main { public static void main(String[] args) { Scanner sc = new Scanner(System.in); System.out.println(sc.nextInt() * sc.nextInt()); } }'
+        }
+      ],
+      entryFile: 'Main.java',
+      testCases: [
+        { input: '3 4', expectedOutput: '12', isSample: true },
+        { input: '-5 10', expectedOutput: '-50', isSample: false }
+      ],
+      timeLimitMs: 5000
+    });
+
+    assert.equal(res.compiled, true, res.compileError);
+    assert.equal(res.engine, 'judge0');
+    assert.equal(res.passedCount, 2);
+    assert.equal(pollCalls, 1);
+
+    // Verify if Wandbox returns OCI infra error after Judge0 fails, executeViaCloudFallback throws rather than misreporting OCI crash as student syntax error
+    global.fetch = async (url) => {
+      const target = String(url);
+      if (target.includes('judge0')) {
+        return { ok: false, status: 503 };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          status: '1',
+          compiler_error: 'Error: OCI runtime error: crun: clone: Resource temporarily unavailable\n'
+        })
+      };
+    };
+
+    await assert.rejects(
+      () =>
+        executeViaCloudFallback({
+          language: 'java',
+          files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] args) {} }' }],
+          entryFile: 'Main.java',
+          testCases: [{ input: '1 2', expectedOutput: '2', isSample: true }],
+          timeLimitMs: 5000
+        }),
+      /cloud fallback failed/i
+    );
+
+    // Verify if Judge0 fails cleanly (e.g. 503), failover automatically runs on Wandbox and succeeds
+    global.fetch = async (url) => {
+      const target = String(url);
+      if (target.includes('judge0')) {
+        return { ok: false, status: 503 };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          status: '0',
+          program_output: '12\n',
+          program_error: ''
+        })
+      };
+    };
+
+    const wandboxFallbackRes = await executeViaCloudFallback({
+      language: 'java',
+      files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] args) {} }' }],
+      entryFile: 'Main.java',
+      testCases: [{ input: '3 4', expectedOutput: '12', isSample: true }],
+      timeLimitMs: 5000
+    });
+    assert.equal(wandboxFallbackRes.compiled, true);
+    assert.equal(wandboxFallbackRes.engine, 'wandbox');
+    assert.equal(wandboxFallbackRes.passedCount, 1);
+  } finally {
+    global.fetch = originalFetch;
+  }
 });
