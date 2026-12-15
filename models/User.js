@@ -25,8 +25,9 @@ const userSchema = new mongoose.Schema({
   lastLeetcodeSubmissionDate: { type: Date, default: null },
   totalLeetcodeSubmissions: { type: Number, default: 0 },
 
-  // ─── Gamification Core ───
+  // ─── Gamification Core & SR Bank of India ───
   coins: { type: Number, default: 0 },
+  bankVaultBalance: { type: Number, default: 0 },
   points: { type: Number, default: 0 },
   level: { type: Number, default: 1 },
   league: { type: String, default: 'Bronze', enum: ['Bronze','Silver','Gold','Platinum','Diamond','Master','Grandmaster','Legend'] },
@@ -162,7 +163,13 @@ const userSchema = new mongoose.Schema({
   tempAccessWithoutCheckIn: { type: Boolean, default: false },
   tempAccessReason: { type: String, default: '' },
   tempAccessGrantedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
-  tempAccessGrantedAt: { type: Date, default: null }
+  tempAccessGrantedAt: { type: Date, default: null },
+
+  // ─── SR Bank Account Freeze Control ───
+  isBankFrozen: { type: Boolean, default: false },
+  bankFrozenReason: { type: String, default: '' },
+  bankFrozenAt: { type: Date, default: null },
+  bankFrozenBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
 }, {
   timestamps: true
 });

@@ -14,7 +14,8 @@ const {
   getReportJobStatus,
   getReportConfig,
   updateReportConfig,
-  getAdminReportsOverview
+  getAdminReportsOverview,
+  getClusterWorkloadAnalytics
 } = require('../controllers/reportController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
@@ -22,6 +23,7 @@ router.get('/my', protect, getMyReports);
 router.get('/config', protect, admin, getReportConfig);
 router.put('/config', protect, admin, updateReportConfig);
 router.get('/admin/overview', protect, admin, getAdminReportsOverview);
+router.get('/cluster-analytics', protect, mentorOrAdmin, getClusterWorkloadAnalytics);
 router.post('/generate', protect, mentorOrAdmin, generateReports);
 router.post('/release', protect, mentorOrAdmin, releaseReports);
 router.post('/bulk-delete', protect, mentorOrAdmin, deleteReportsBulk);

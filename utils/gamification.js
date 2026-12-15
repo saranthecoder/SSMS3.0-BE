@@ -182,12 +182,13 @@ const addRewardHistory = (user, type, amount, reason) => {
   }
 };
 
-// ─── Treasure Chests ───
+// ─── Treasure Chests / Mystery Boxes ───
 const CHEST_TYPES = {
-  Bronze:    { coins: [50, 150],   xp: [0, 0],   rareDrop: 0.05 },
-  Silver:    { coins: [300, 700],  xp: [0, 0],   rareDrop: 0.10 },
-  Gold:      { coins: [1000, 2500], xp: [0, 0],  rareDrop: 0.20 },
-  Legendary: { coins: [0, 0],      xp: [0, 0],   rareDrop: 1.00 }
+  Bronze:    { coins: [250, 600],    xp: [80, 180],    rareDrop: 0.15 },
+  Silver:    { coins: [1200, 2800],  xp: [250, 500],   rareDrop: 0.25 },
+  Gold:      { coins: [4000, 9000],  xp: [600, 1200],  rareDrop: 0.40 },
+  Diamond:   { coins: [9000, 18000], xp: [1200, 2500], rareDrop: 0.65 },
+  Legendary: { coins: [18000, 35000], xp: [2500, 5000], rareDrop: 1.00 }
 };
 
 const openChest = (chestType) => {
@@ -196,24 +197,27 @@ const openChest = (chestType) => {
   const xp = randomInRange(chest.xp[0], chest.xp[1]);
   const rewards = { coins, xp, items: [] };
 
-  if (chestType === 'Legendary') {
-    // Guaranteed drops
-    const legendaryItems = [
+  if (chestType === 'Legendary' || chestType === 'Diamond') {
+    const eliteItems = [
+      { type: 'pet', name: 'Kurama Fox Pet', icon: '🦊', value: 'Kurama' },
       { type: 'pet', name: 'Phoenix Pet', icon: '🐦', value: 'Phoenix' },
-      { type: 'border', name: 'Galaxy Border', icon: '🖼️', value: 'galaxy-swirl' },
-      { type: 'badge', name: 'Legendary Opener', icon: '🏆', description: 'Opened a Legendary Chest!' }
+      { type: 'border', name: 'Void Obsidian Ring', icon: '🖼️', value: 'void-obsidian' },
+      { type: 'border', name: 'Phantom Flame Ring', icon: '🖼️', value: 'phantom-flame' },
+      { type: 'effect', name: 'Domain Expansion Void', icon: '✨', value: 'domain-expansion' },
+      { type: 'title', name: 'Shadow Monarch', icon: '🏆', value: 'Shadow Monarch' },
+      { type: 'badge', name: 'Legendary Opener', icon: '🏆', description: 'Opened a High-Tier Mystery Box!' }
     ];
-    rewards.items.push(legendaryItems[Math.floor(Math.random() * legendaryItems.length)]);
-  } else {
-    // Chance for rare item drop
-    if (Math.random() < chest.rareDrop) {
-      const rareItems = [
-        { type: 'spinTicket', name: 'Spin Ticket', icon: '🎟️' },
-        { type: 'title', name: getRandomTitle(), icon: '🏷️' },
-        { type: 'border', name: getRandomBorder(), icon: '🖼️' }
-      ];
-      rewards.items.push(rareItems[Math.floor(Math.random() * rareItems.length)]);
+    if (chestType === 'Legendary' || Math.random() < chest.rareDrop) {
+      rewards.items.push(eliteItems[Math.floor(Math.random() * eliteItems.length)]);
     }
+  } else if (Math.random() < chest.rareDrop) {
+    const rareItems = [
+      { type: 'spinTicket', name: 'Spin Ticket', icon: '🎟️' },
+      { type: 'title', name: getRandomTitle(), icon: '🏷️' },
+      { type: 'border', name: getRandomBorder(), icon: '🖼️' },
+      { type: 'effect', name: 'Aurora Veil Aura', icon: '🌌', value: 'aurora-veil' }
+    ];
+    rewards.items.push(rareItems[Math.floor(Math.random() * rareItems.length)]);
   }
   return rewards;
 };
@@ -221,25 +225,25 @@ const openChest = (chestType) => {
 const randomInRange = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
 
 const getRandomTitle = () => {
-  const titles = ['Problem Solver', 'React Ninja', 'Bug Hunter', 'Night Owl', 'Early Bird', 'Code Wizard'];
+  const titles = ['Problem Solver', 'React Ninja', 'Bug Hunter', 'Hokage Coder', 'Pirate King', 'Code Optimizer'];
   return titles[Math.floor(Math.random() * titles.length)];
 };
 
 const getRandomBorder = () => {
-  const borders = ['bronze-glow', 'silver-pulse', 'gold-shimmer', 'fire-ring', 'lightning-arc', 'galaxy-swirl'];
+  const borders = ['bronze-glow', 'silver-pulse', 'gold-shimmer', 'fire-ring', 'lightning-arc', 'galaxy-swirl', 'solar-eclipse', 'prism-matrix'];
   return borders[Math.floor(Math.random() * borders.length)];
 };
 
 // ─── Spin Wheel ───
 const SPIN_WHEEL_SEGMENTS = [
-  { label: '10 Coins',   reward: { coins: 10 },   weight: 25, color: '#3B82F6' },
-  { label: '20 Coins',   reward: { coins: 20 },   weight: 20, color: '#8B5CF6' },
-  { label: '50 Coins',   reward: { coins: 50 },   weight: 12, color: '#F59E0B' },
-  { label: '100 Coins',  reward: { coins: 100 },  weight: 5,  color: '#EF4444' },
-  { label: '25 XP',      reward: { xp: 25 },      weight: 18, color: '#10B981' },
-  { label: '50 XP',      reward: { xp: 50 },      weight: 10, color: '#06B6D4' },
-  { label: 'Spin Ticket', reward: { spinTicket: 1 }, weight: 3, color: '#EC4899' },
-  { label: 'Nothing 😅',  reward: {},               weight: 7, color: '#6B7280' }
+  { label: '150 Coins',  reward: { coins: 150 },   weight: 22, color: '#3B82F6' },
+  { label: '350 Coins',  reward: { coins: 350 },   weight: 16, color: '#8B5CF6' },
+  { label: '750 Coins',  reward: { coins: 750 },   weight: 9,  color: '#F59E0B' },
+  { label: '1500 Coins', reward: { coins: 1500 },  weight: 4,  color: '#EF4444' },
+  { label: '100 XP',     reward: { xp: 100 },      weight: 18, color: '#10B981' },
+  { label: '250 XP',     reward: { xp: 250 },      weight: 10, color: '#06B6D4' },
+  { label: 'Spin Ticket', reward: { spinTicket: 1 }, weight: 10, color: '#EC4899' },
+  { label: 'Mystery Box', reward: { chest: 'Bronze' }, weight: 11, color: '#6366F1' }
 ];
 
 const spinWheel = () => {

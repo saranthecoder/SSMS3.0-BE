@@ -7,7 +7,11 @@ const {
   dedupeBulkWorkloads,
   buildWorkloadsByClusterMap,
   resolveOverridePolicyForStudent,
-  hasAssignedAttendanceRecord
+  hasAssignedAttendanceRecord,
+  scaleClusterBHours,
+  buildFestivalDateSet,
+  resolveStudentEffectiveDailyWorkload,
+  deriveClusterBWorkloadFromSource
 } = require('./workloadPayload');
 
 test('parseWorkloadHours preserves valid numeric values including 0 and falls back on invalid/blank', () => {
@@ -240,4 +244,155 @@ test('hasAssignedAttendanceRecord excludes untouched leave placeholders but incl
     onsiteDurationSeconds: 0,
     wfhDurationSeconds: 0
   }), true);
+});
+
+test('scaleClusterBHours scales hours to nearest 0.5h across 100/75/50/25%', () => {
+  assert.equal(scaleClusterBHours(8, 100), 8);
+  assert.equal(scaleClusterBHours(8, 75), 6);
+  assert.equal(scaleClusterBHours(8, 50), 4);
+  assert.equal(scaleClusterBHours(8, 25), 2);
+  assert.equal(scaleClusterBHours(3, 50), 1.5);
+  assert.equal(scaleClusterBHours(1, 25), 0.5);
+  assert.equal(scaleClusterBHours(0, 50), 0);
+});
+
+test('resolveStudentEffectiveDailyWorkload keeps Cluster A unchanged and scales Cluster B preferences + festival/Sunday exclusions', () => {
+  const baseWorkload = {
+    onsiteAllocated: true,
+    onsiteMinHours: 8,
+    onsiteMaxHours: 10,
+    wfhAllocated: true,
+    wfhMinHours: 4,
+    wfhMaxHours: 8,
+    autoWfhEnabled: true,
+    autoWfhTime: '19:00',
+    autoOnsiteCheckoutEnabled: true,
+    autoOnsiteCheckoutTime: '17:00'
+  };
+  const festivalDateSet = buildFestivalDateSet([
+    { dateStr: '2026-12-25', name: 'Christmas' }
+  ]);
+
+  // Cluster A unaffected even on Christmas or Sunday
+  const clusterA = resolveStudentEffectiveDailyWorkload({
+    baseWorkload,
+    enrollment: {
+      clusterId: { name: 'Cluster A', workloadType: 'A' },
+      clusterPreferences: { workloadPercent: 25, excludeFestivalWorkload: true, excludeSundayWorkload: true, excludeDailyWfhWorkload: true }
+    },
+    dateStr: '2026-12-25',
+    festivalDateSet
+  });
+  assert.equal(clusterA.onsiteMinHours, 8);
+  assert.equal(clusterA.wfhMinHours, 4);
+  assert.equal(clusterA.holidayExempt, false);
+
+  // Cluster B 50% on regular day keeps On-Site unchanged (8h) and scales only WFH (2h)
+  const clusterB50WithWfh = resolveStudentEffectiveDailyWorkload({
+    baseWorkload,
+    enrollment: {
+      clusterId: { name: 'Cluster B', workloadType: 'B' },
+      clusterPreferences: { workloadPercent: 50, excludeDailyWfhWorkload: false }
+    },
+    dateStr: '2026-12-14', // Monday
+    festivalDateSet
+  });
+  assert.equal(clusterB50WithWfh.holidayExempt, false);
+  assert.equal(clusterB50WithWfh.onsiteMinHours, 8);
+  assert.equal(clusterB50WithWfh.wfhAllocated, true);
+  assert.equal(clusterB50WithWfh.wfhMinHours, 2);
+
+  // Cluster B 50% + No Daily WFH on regular day keeps On-Site unchanged (8h) and sets WFH off (0h)
+  const clusterB50 = resolveStudentEffectiveDailyWorkload({
+    baseWorkload,
+    enrollment: {
+      clusterId: { name: 'Cluster B', workloadType: 'B' },
+      clusterPreferences: { workloadPercent: 50, excludeDailyWfhWorkload: true }
+    },
+    dateStr: '2026-12-14', // Monday
+    festivalDateSet
+  });
+  assert.equal(clusterB50.holidayExempt, false);
+  assert.equal(clusterB50.onsiteMinHours, 8);
+  assert.equal(clusterB50.wfhAllocated, false);
+  assert.equal(clusterB50.wfhMinHours, 0);
+  assert.equal(clusterB50.autoOnsiteCheckoutTime, '17:00');
+  assert.equal(clusterB50.autoWfhTime, '19:00');
+  assert.equal(clusterB50.appliedWorkloadPercent, 50);
+
+  // Cluster B 75% with No Festival on Christmas -> 0 hours holiday exempt
+  const clusterBFest = resolveStudentEffectiveDailyWorkload({
+    baseWorkload,
+    enrollment: {
+      clusterId: { name: 'Cluster B', workloadType: 'B' },
+      clusterPreferences: { workloadPercent: 75, excludeFestivalWorkload: true }
+    },
+    dateStr: '2026-12-25',
+    festivalDateSet
+  });
+  assert.equal(clusterBFest.holidayExempt, true);
+  assert.equal(clusterBFest.onsiteAllocated, false);
+  assert.equal(clusterBFest.wfhAllocated, false);
+  assert.equal(clusterBFest.onsiteMinHours, 0);
+
+  // Cluster B 25% with No Sunday on Sunday 2026-12-13 -> holiday exempt
+  const clusterBSun = resolveStudentEffectiveDailyWorkload({
+    baseWorkload,
+    enrollment: {
+      clusterId: { name: 'Cluster B', workloadType: 'B' },
+      clusterPreferences: { workloadPercent: 25, excludeSundayWorkload: true }
+    },
+    dateStr: '2026-12-13',
+    festivalDateSet
+  });
+  assert.equal(clusterBSun.holidayExempt, true);
+  assert.equal(clusterBSun.onsiteMinHours, 0);
+});
+
+test('deriveClusterBWorkloadFromSource keeps On-Site fixed and scales WFH + preserves CO/Auto overrides', () => {
+  const source = {
+    onsiteAllocated: true,
+    onsiteMinHours: 8,
+    onsiteMaxHours: 10,
+    wfhAllocated: true,
+    wfhMinHours: 4,
+    wfhMaxHours: 6,
+    autoWfhEnabled: true,
+    autoWfhTime: '19:00',
+    autoOnsiteCheckoutEnabled: true,
+    autoOnsiteCheckoutTime: '17:00'
+  };
+  const derived = deriveClusterBWorkloadFromSource({
+    sourceWorkload: source,
+    clusterBId: '65a00000000000000000000b',
+    clusterBEnrollments: [
+      { clusterPreferences: { workloadPercent: 50 } },
+      { clusterPreferences: { workloadPercent: 25 } }
+    ],
+    dateStr: '2026-12-14',
+    festivalDateSet: new Set()
+  });
+  assert.equal(derived.clusterId, '65a00000000000000000000b');
+  assert.equal(derived.onsiteMinHours, 8); // On-Site stays identical to Cluster A
+  assert.equal(derived.wfhMinHours, 2);    // 50% of 4h WFH
+  assert.equal(derived.autoOnsiteCheckoutTime, '17:00');
+  assert.equal(derived.autoWfhTime, '19:00');
+
+  const derivedWithCustomSchedule = deriveClusterBWorkloadFromSource({
+    sourceWorkload: source,
+    clusterBId: '65a00000000000000000000b',
+    clusterBEnrollments: [{ clusterPreferences: { workloadPercent: 50 } }],
+    existingClusterBWorkload: {
+      autoOnsiteCheckoutEnabled: true,
+      autoOnsiteCheckoutTime: '16:30',
+      autoWfhEnabled: false,
+      autoWfhTime: '18:30'
+    },
+    dateStr: '2026-12-14',
+    festivalDateSet: new Set()
+  });
+  assert.equal(derivedWithCustomSchedule.autoOnsiteCheckoutEnabled, true);
+  assert.equal(derivedWithCustomSchedule.autoOnsiteCheckoutTime, '16:30');
+  assert.equal(derivedWithCustomSchedule.autoWfhEnabled, false);
+  assert.equal(derivedWithCustomSchedule.autoWfhTime, '18:30');
 });

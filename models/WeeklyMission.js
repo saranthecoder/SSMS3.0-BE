@@ -17,7 +17,9 @@ const weeklyMissionSchema = new mongoose.Schema({
   startDate: { type: Date, required: true },
   endDate: { type: Date, required: true },
   isActive: { type: Boolean, default: true },
-  scope: { type: String, default: 'weekly', enum: ['weekly', 'monthly', 'semester'] },
+  scope: { type: String, default: 'weekly', enum: ['daily', 'weekly', 'monthly', 'semester'] },
+  dayStr: { type: String, default: '' },
+  questKey: { type: String, default: '' },
   participants: [{
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     progress: { type: Number, default: 0 },

@@ -7,6 +7,7 @@ const {
   updateCluster,
   addOrShiftStudentsToCluster,
   removeStudentFromCluster,
+  resetBatchStudentClusters,
   getStudentClusterHistory,
   deleteCluster,
   getAvailableClustersForStudent,
@@ -14,24 +15,35 @@ const {
   cancelClusterRequest,
   getClusterRequestsForMentor,
   approveClusterRequest,
-  rejectClusterRequest
+  rejectClusterRequest,
+  bulkReviewClusterRequests,
+  getClusterManagementOverview,
+  updateStudentClusterPreferences,
+  getClusterApplicationHistory
 } = require('../controllers/clusterController');
 
 router.use(protect);
 
+// Centralized Cluster Management overview route
+router.get('/management/overview', mentorOrAdmin, getClusterManagementOverview);
+
 // Student & Mentor cluster join/shift request routes (placed before /:clusterId param routes)
 router.get('/student/available', getAvailableClustersForStudent);
 router.get('/requests', mentorOrAdmin, getClusterRequestsForMentor);
+router.get('/requests/:requestId/history', mentorOrAdmin, getClusterApplicationHistory);
 router.post('/requests', createClusterRequest);
+router.post('/requests/bulk-review', mentorOrAdmin, bulkReviewClusterRequests);
 router.put('/requests/:requestId/approve', mentorOrAdmin, approveClusterRequest);
 router.put('/requests/:requestId/reject', mentorOrAdmin, rejectClusterRequest);
 router.delete('/requests/:requestId', cancelClusterRequest);
 
 router.get('/history/:studentId', getStudentClusterHistory);
+router.post('/reset', mentorOrAdmin, resetBatchStudentClusters);
 router.get('/', mentorOrAdmin, getClustersByBatch);
 router.post('/', mentorOrAdmin, createCluster);
 router.put('/:clusterId', mentorOrAdmin, updateCluster);
 router.post('/:clusterId/students', mentorOrAdmin, addOrShiftStudentsToCluster);
+router.put('/:clusterId/students/:studentId/preferences', mentorOrAdmin, updateStudentClusterPreferences);
 router.delete('/:clusterId/students/:studentId', mentorOrAdmin, removeStudentFromCluster);
 router.delete('/:clusterId', mentorOrAdmin, deleteCluster);
 

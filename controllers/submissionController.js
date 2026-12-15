@@ -7,6 +7,7 @@ const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../u
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache } = require('./analyticsController');
 const { validateTaskSubmissionPayload } = require('../utils/submissionValidation');
+const { formatClusterBTaskTitle } = require('../utils/saruWorkloadEngine');
 
 // @desc    Submit a task
 // @route   POST /api/submissions
@@ -18,6 +19,45 @@ const submitTask = async (req, res) => {
     const task = await Task.findById(taskId);
     if (!task || task.status === 'draft') {
       return res.status(404).json({ message: 'Task not submitted: Task could not be found or is still a draft.' });
+    }
+
+    let studentAllocRecord = null;
+    if (req.user?.role === 'student') {
+      const Enrollment = require('../models/Enrollment');
+      const ClusterMembership = require('../models/ClusterMembership');
+      const { filterTasksForStudentClusters, normalizeIdStr } = require('../utils/clusterHelper');
+      const { loadStudentAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
+
+      const [studentEnrollments, memberships, allocCtx] = await Promise.all([
+        Enrollment.find({ studentId: req.user._id, batchId: task.batchId, status: 'approved' })
+          .populate('clusterId', 'name color workloadType isDeleted')
+          .select('batchId clusterId clusterNameSnapshot clusterAssignedAt')
+          .lean(),
+        ClusterMembership.find({ studentId: req.user._id, batchId: task.batchId }).lean(),
+        loadStudentAllocationVisibilityContext({ studentId: req.user._id, batchIds: [task.batchId] })
+      ]);
+
+      if (studentEnrollments.length === 0) {
+        return res.status(403).json({ message: 'Not authorized to submit tasks for this batch.' });
+      }
+      const allowed = filterTasksForStudentClusters({
+        tasks: [task],
+        enrollments: studentEnrollments,
+        memberships,
+        submittedTaskIds: [],
+        studentTaskAllocations: allocCtx.studentTaskAllocations,
+        managedTaskIdsByBatch: allocCtx.managedTaskIdsByBatch
+      });
+      // Also allow legitimate resubmission of an already-existing submission
+      const hasExisting = await Submission.exists({ taskId, studentId: req.user._id });
+      if (allowed.length === 0 && !hasExisting) {
+        return res.status(403).json({ message: 'Task is not allocated to your active cluster workload.' });
+      }
+      studentAllocRecord = allocCtx.allocationByTaskIdMap.get(normalizeIdStr(task._id)) || null;
+      const effectiveScheduledAt = studentAllocRecord?.scheduledAt || task.scheduledAt;
+      if (effectiveScheduledAt && new Date(effectiveScheduledAt).getTime() > Date.now() && !hasExisting) {
+        return res.status(403).json({ message: 'Task is locked until your scheduled release time.' });
+      }
     }
 
     const validation = validateTaskSubmissionPayload({
@@ -48,8 +88,9 @@ const submitTask = async (req, res) => {
     let delayHours = 0;
     let latePenalty = 0;
 
-    if (task.dueDate) {
-      const dueMs = new Date(task.dueDate).getTime();
+    const effectiveDueDate = studentAllocRecord?.dueDate || task.dueDate;
+    if (effectiveDueDate) {
+      const dueMs = new Date(effectiveDueDate).getTime();
       const currentMs = submitTime.getTime();
       if (currentMs > dueMs) {
         isLate = true;
@@ -60,13 +101,16 @@ const submitTask = async (req, res) => {
     }
 
     // Calculate 10x coins & 15x XP per effective mark after deducting late penalty (1 mark per hour delay)
+    const effectiveTaskTitle = studentAllocRecord
+      ? (studentAllocRecord.taskTitleSnapshot || formatClusterBTaskTitle(task.title, studentAllocRecord.approvedWorkloadPercent))
+      : task.title;
     const taskMarks = (task.maxMarks !== undefined && Number(task.maxMarks) > 0) ? Number(task.maxMarks) : 10;
     const effectiveMarks = Math.max(0, taskMarks - latePenalty);
     const coinsToAward = Math.round(effectiveMarks * 10);
     const xpToAward = Math.round(effectiveMarks * 15);
     const coinReason = latePenalty > 0
-      ? `Task Submission: "${task.title}" (${effectiveMarks}/${taskMarks} marks after -${latePenalty} late penalty)`
-      : `Task Submission: "${task.title}" (${taskMarks} marks)`;
+      ? `Task Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks after -${latePenalty} late penalty)`
+      : `Task Submission: "${effectiveTaskTitle}" (${taskMarks} marks)`;
 
     if (submissionExists) {
       if (submissionExists.status === 'resubmit') {
@@ -92,18 +136,18 @@ const submitTask = async (req, res) => {
               coinsChange: coinsGivenOnResubmit,
               xpChange: xpGivenOnResubmit,
               reason: coinReason,
-              metadata: { taskId: task._id, taskTitle: task.title, maxMarks: taskMarks, effectiveMarks, latePenalty, coinsAwarded: coinsGivenOnResubmit, xpAwarded: xpGivenOnResubmit }
+              metadata: { taskId: task._id, taskTitle: effectiveTaskTitle, maxMarks: taskMarks, effectiveMarks, latePenalty, coinsAwarded: coinsGivenOnResubmit, xpAwarded: xpGivenOnResubmit }
             });
 
             try {
               socketHandlers.emitToUser(studentUser._id.toString(), 'coins-received', {
-                sender: { name: 'SSMS Tasks' },
+                sender: { name: 'SRSMS Tasks' },
                 amount: coinsGivenOnResubmit,
                 xpAmount: xpGivenOnResubmit,
                 newCoins: studentUser.coins,
                 reason: latePenalty > 0
-                  ? `Earned +${coinsGivenOnResubmit} coins & +${xpGivenOnResubmit} XP for submitting "${task.title}" late (-${latePenalty} mark penalty).`
-                  : `Earned +${coinsGivenOnResubmit} coins & +${xpGivenOnResubmit} XP for submitting "${task.title}"!`
+                  ? `Earned +${coinsGivenOnResubmit} coins & +${xpGivenOnResubmit} XP for submitting "${effectiveTaskTitle}" late (-${latePenalty} mark penalty).`
+                  : `Earned +${coinsGivenOnResubmit} coins & +${xpGivenOnResubmit} XP for submitting "${effectiveTaskTitle}"!`
               });
             } catch (sockErr) {
               console.warn('Real-time coins-received socket warning:', sockErr.message);
@@ -167,7 +211,7 @@ const submitTask = async (req, res) => {
           reason: coinReason,
           metadata: {
             taskId: task._id,
-            taskTitle: task.title,
+            taskTitle: effectiveTaskTitle,
             maxMarks: taskMarks,
             effectiveMarks,
             latePenalty,
@@ -179,13 +223,13 @@ const submitTask = async (req, res) => {
         // Real-time socket notification to the student
         try {
           socketHandlers.emitToUser(studentUser._id.toString(), 'coins-received', {
-            sender: { name: 'SSMS Tasks' },
+            sender: { name: 'SRSMS Tasks' },
             amount: actualCoinsAwarded,
             xpAmount: actualXpAwarded,
             newCoins: studentUser.coins,
             reason: latePenalty > 0
-              ? `Earned +${actualCoinsAwarded} coins & +${actualXpAwarded} XP for submitting "${task.title}" late (-${latePenalty} mark penalty).`
-              : `Earned +${actualCoinsAwarded} coins & +${actualXpAwarded} XP for submitting "${task.title}"!`
+              ? `Earned +${actualCoinsAwarded} coins & +${actualXpAwarded} XP for submitting "${effectiveTaskTitle}" late (-${latePenalty} mark penalty).`
+              : `Earned +${actualCoinsAwarded} coins & +${actualXpAwarded} XP for submitting "${effectiveTaskTitle}"!`
           });
         } catch (sockErr) {
           console.warn('Real-time coins-received socket warning:', sockErr.message);
@@ -417,8 +461,290 @@ const requestResubmit = async (req, res) => {
   }
 };
 
+// @desc    Submit multi-file Coding IDE solution, evaluate all test cases + SaRu AI TC/SC & Auto-Grade
+// @route   POST /api/submissions/coding
+// @access  Private (Student)
+const submitCodingTask = async (req, res) => {
+  try {
+    const {
+      taskId,
+      files,
+      language = 'python',
+      entryFile = '',
+      antiCheat = {}
+    } = req.body || {};
+
+    const task = await Task.findById(taskId);
+    if (!task || task.status === 'draft' || task.taskType !== 'coding') {
+      return res.status(404).json({ message: 'Coding task not found or unavailable for submission.' });
+    }
+
+    const { runAgainstTestCases, normalizeLanguage, sanitizeWorkspaceFiles } = require('../utils/codeExecutionService');
+    const { analyzeStudentCodeComplexity } = require('../utils/saruCodeAnalyzer');
+    const { computeCodingAutoGrade } = require('../utils/codingAutoGrade');
+
+    let cleanFiles;
+    try {
+      cleanFiles = sanitizeWorkspaceFiles(files);
+    } catch (fileErr) {
+      return res.status(400).json({ message: fileErr.message });
+    }
+
+    let studentAllocRecord = null;
+    if (req.user?.role === 'student') {
+      const Enrollment = require('../models/Enrollment');
+      const ClusterMembership = require('../models/ClusterMembership');
+      const { filterTasksForStudentClusters, normalizeIdStr } = require('../utils/clusterHelper');
+      const { loadStudentAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
+
+      const [studentEnrollments, memberships, allocCtx] = await Promise.all([
+        Enrollment.find({ studentId: req.user._id, batchId: task.batchId, status: 'approved' })
+          .populate('clusterId', 'name color workloadType isDeleted')
+          .select('batchId clusterId clusterNameSnapshot clusterAssignedAt')
+          .lean(),
+        ClusterMembership.find({ studentId: req.user._id, batchId: task.batchId }).lean(),
+        loadStudentAllocationVisibilityContext({ studentId: req.user._id, batchIds: [task.batchId] })
+      ]);
+
+      if (studentEnrollments.length === 0) {
+        return res.status(403).json({ message: 'Not authorized to submit tasks for this batch.' });
+      }
+      const allowed = filterTasksForStudentClusters({
+        tasks: [task],
+        enrollments: studentEnrollments,
+        memberships,
+        submittedTaskIds: [],
+        studentTaskAllocations: allocCtx.studentTaskAllocations,
+        managedTaskIdsByBatch: allocCtx.managedTaskIdsByBatch
+      });
+      const hasExisting = await Submission.exists({ taskId, studentId: req.user._id });
+      if (allowed.length === 0 && !hasExisting) {
+        return res.status(403).json({ message: 'Task is not allocated to your active cluster workload.' });
+      }
+      studentAllocRecord = allocCtx.allocationByTaskIdMap.get(normalizeIdStr(task._id)) || null;
+      const effectiveScheduledAt = studentAllocRecord?.scheduledAt || task.scheduledAt;
+      if (effectiveScheduledAt && new Date(effectiveScheduledAt).getTime() > Date.now() && !hasExisting) {
+        return res.status(403).json({ message: 'Task is locked until your scheduled release time.' });
+      }
+    }
+
+    const existingSub = await Submission.findOne({ taskId, studentId: req.user._id });
+    if (existingSub && existingSub.status !== 'resubmit') {
+      return res.status(400).json({ message: 'You have already submitted and received an auto-grade for this coding challenge.' });
+    }
+
+    const codingSpec = task.codingSpec || {};
+    const normLang = normalizeLanguage(language);
+    const allCases = Array.isArray(codingSpec.testCases) && codingSpec.testCases.length > 0
+      ? codingSpec.testCases
+      : [{ input: '', expectedOutput: '', isSample: true }];
+
+    // Authoritatively compile & evaluate all test cases + compute SaRu AI complexity on server
+    const [execRes, saruComplexity] = await Promise.all([
+      runAgainstTestCases({
+        files: cleanFiles,
+        language: normLang,
+        entryFile,
+        testCases: allCases,
+        timeLimitMs: codingSpec.timeLimitMs || 5000
+      }),
+      Promise.resolve(
+        analyzeStudentCodeComplexity({
+          files: cleanFiles,
+          language: normLang,
+          expectedTimeComplexity: codingSpec.expectedTimeComplexity || 'O(N)',
+          expectedSpaceComplexity: codingSpec.expectedSpaceComplexity || 'O(1)',
+          optimalApproach: codingSpec.optimalApproach || ''
+        })
+      )
+    ]);
+
+    if (!execRes.compiled) {
+      return res.status(400).json({
+        message: 'Compilation failed — fix compiler errors before submitting.',
+        compileError: execRes.compileError,
+        saruComplexity
+      });
+    }
+
+    const submitTime = new Date();
+    let isLate = false;
+    let delayHours = 0;
+    let latePenalty = 0;
+    const effectiveDueDate = studentAllocRecord?.dueDate || task.dueDate;
+    if (effectiveDueDate && submitTime.getTime() > new Date(effectiveDueDate).getTime()) {
+      isLate = true;
+      delayHours = Math.ceil((submitTime.getTime() - new Date(effectiveDueDate).getTime()) / (1000 * 60 * 60));
+      latePenalty = delayHours * 1;
+    }
+
+    const taskMarks = Number(task.maxMarks) > 0 ? Number(task.maxMarks) : 10;
+    const autoGrade = computeCodingAutoGrade({
+      passedCount: execRes.passedCount,
+      totalCount: execRes.totalCount,
+      maxMarks: taskMarks,
+      latePenalty,
+      language: normLang,
+      saruComplexity
+    });
+
+    const primaryFile = cleanFiles.find((f) => f.filename === entryFile) || cleanFiles[0];
+    const effectiveTaskTitle = studentAllocRecord
+      ? (studentAllocRecord.taskTitleSnapshot || formatClusterBTaskTitle(task.title, studentAllocRecord.approvedWorkloadPercent))
+      : task.title;
+
+    const targetCoins = Math.round(autoGrade.finalMarks * 10);
+    const targetXP = Math.round(autoGrade.finalMarks * 15);
+    const priorCoins = existingSub?.coinsAwarded || 0;
+    const priorXP = existingSub?.xpAwarded || 0;
+    const deltaCoins = Math.max(0, targetCoins - priorCoins);
+    const deltaXP = Math.max(0, targetXP - priorXP);
+
+    let actualCoinsGiven = 0;
+    let actualXpGiven = 0;
+    const studentUser = await User.findById(req.user._id);
+    if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
+      const reason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases): "${effectiveTaskTitle}"`;
+      if (deltaCoins > 0) actualCoinsGiven = awardCoinsWithCap(studentUser, deltaCoins, reason, true);
+      if (deltaXP > 0) actualXpGiven = (awardXPWithCap(studentUser, deltaXP, reason, true))?.actual || 0;
+      checkAndAwardBadges(studentUser);
+      await studentUser.save();
+
+      await GamificationEvent.create({
+        userId: studentUser._id,
+        eventType: 'coins_earned',
+        coinsChange: actualCoinsGiven,
+        xpChange: actualXpGiven,
+        reason,
+        metadata: { taskId: task._id, finalMarks: autoGrade.finalMarks, maxMarks: taskMarks }
+      });
+    }
+
+    const codingResultPayload = {
+      language: normLang,
+      entryFile: primaryFile.filename,
+      files: cleanFiles,
+      passedTestCases: execRes.passedCount,
+      totalTestCases: execRes.totalCount,
+      testCaseDetails: (execRes.results || []).map((r) => ({
+        index: r.index,
+        isSample: r.isSample,
+        passed: r.passed,
+        runtimeMs: r.runtimeMs || 0,
+        status: r.status || 'Accepted',
+        actualOutput: r.isSample ? r.actualOutput : '',
+        error: r.stderr || ''
+      })),
+      runtimeMs: execRes.totalRuntimeMs || 0,
+      memoryKb: execRes.peakMemoryKb || 0,
+      saruComplexity: {
+        timeComplexity: saruComplexity.timeComplexity,
+        spaceComplexity: saruComplexity.spaceComplexity,
+        timeExplanation: saruComplexity.timeExplanation,
+        spaceExplanation: saruComplexity.spaceExplanation,
+        meetsExpectedTC: saruComplexity.meetsExpectedTC,
+        meetsExpectedSC: saruComplexity.meetsExpectedSC,
+        recommendation: saruComplexity.recommendation
+      },
+      antiCheat: {
+        keystrokeCount: Math.max(0, Number(antiCheat.keystrokeCount) || 0),
+        pasteBlockedCount: Math.max(0, Number(antiCheat.pasteBlockedCount) || 0),
+        runCount: Math.max(0, Number(antiCheat.runCount) || 0)
+      }
+    };
+
+    let savedSubmission;
+    if (existingSub) {
+      existingSub.submissionType = 'coding';
+      existingSub.textContent = primaryFile.content;
+      existingSub.codingResult = codingResultPayload;
+      existingSub.status = 'graded';
+      existingSub.submittedAt = submitTime;
+      existingSub.isLate = isLate;
+      existingSub.delayHours = delayHours;
+      existingSub.latePenalty = latePenalty;
+      existingSub.coinsAwarded = priorCoins + actualCoinsGiven;
+      existingSub.xpAwarded = priorXP + actualXpGiven;
+      savedSubmission = await existingSub.save();
+    } else {
+      savedSubmission = await Submission.create({
+        taskId,
+        studentId: req.user._id,
+        submissionType: 'coding',
+        textContent: primaryFile.content,
+        codingResult: codingResultPayload,
+        status: 'graded',
+        submittedAt: submitTime,
+        isLate,
+        delayHours,
+        latePenalty,
+        coinsAwarded: actualCoinsGiven,
+        xpAwarded: actualXpGiven
+      });
+    }
+
+    const gradeDoc = await Grade.findOneAndUpdate(
+      { submissionId: savedSubmission._id },
+      {
+        submissionId: savedSubmission._id,
+        marksObtained: autoGrade.finalMarks,
+        rawMarks: autoGrade.rawMarks,
+        latePenalty,
+        delayHours,
+        feedback: autoGrade.feedback,
+        reviewedBy: task.createdBy || req.user._id,
+        reviewedAt: new Date()
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+
+    const { invalidateLeaderboardCache } = require('./analyticsController');
+    invalidateStudentAnalyticsCache(req.user._id);
+    invalidateLeaderboardCache();
+
+    try {
+      socketHandlers.emitToUser(String(req.user._id), 'task-graded', {
+        taskId: task._id,
+        taskTitle: effectiveTaskTitle,
+        marksObtained: autoGrade.finalMarks,
+        maxMarks: taskMarks,
+        coinsAwarded: actualCoinsGiven,
+        xpAwarded: actualXpGiven,
+        gradedBy: 'SaRu AI'
+      });
+    } catch {}
+
+    res.status(existingSub ? 200 : 201).json({
+      success: true,
+      submission: savedSubmission,
+      grade: gradeDoc,
+      autoGrade,
+      execRes: {
+        compiled: true,
+        passedCount: execRes.passedCount,
+        totalCount: execRes.totalCount,
+        totalRuntimeMs: execRes.totalRuntimeMs,
+        results: (execRes.results || []).map((r) => ({
+          index: r.index,
+          isSample: r.isSample,
+          passed: r.passed,
+          status: r.status,
+          runtimeMs: r.runtimeMs,
+          ...(r.isSample ? { input: r.input, expectedOutput: r.expectedOutput, actualOutput: r.actualOutput } : {})
+        }))
+      },
+      saruComplexity,
+      coinsAwarded: actualCoinsGiven,
+      xpAwarded: actualXpGiven
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message || 'Coding submission failed.' });
+  }
+};
+
 module.exports = {
   submitTask,
+  submitCodingTask,
   getSubmissions,
   getSubmissionById,
   requestResubmit

@@ -20,8 +20,27 @@ const clusterRequestSchema = new mongoose.Schema({
   },
   requestType: {
     type: String,
-    enum: ['join', 'shift'],
+    enum: ['join', 'shift', 'preference_update'],
     required: true
+  },
+  requestedPreferences: {
+    workloadPercent: {
+      type: Number,
+      enum: [25, 50, 75, 100],
+      default: 100
+    },
+    excludeSundayWorkload: {
+      type: Boolean,
+      default: false
+    },
+    excludeFestivalWorkload: {
+      type: Boolean,
+      default: false
+    },
+    excludeDailyWfhWorkload: {
+      type: Boolean,
+      default: false
+    }
   },
   fromClusterId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -75,11 +94,52 @@ const clusterRequestSchema = new mongoose.Schema({
     trim: true,
     maxlength: 300,
     default: ''
-  }
+  },
+  approvedPreferences: {
+    workloadPercent: { type: Number, enum: [25, 50, 75, 100], default: 100 },
+    excludeSundayWorkload: { type: Boolean, default: false },
+    excludeFestivalWorkload: { type: Boolean, default: false },
+    excludeDailyWfhWorkload: { type: Boolean, default: false }
+  },
+  modifiedBeforeApproval: {
+    type: Boolean,
+    default: false
+  },
+  effectiveFromDateStr: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  effectiveCycleMode: {
+    type: String,
+    enum: ['next_day', 'next_week', 'custom_date'],
+    default: 'next_day'
+  },
+  auditLogs: [{
+    action: {
+      type: String,
+      enum: ['submitted', 'modified_and_approved', 'approved', 'rejected', 'cancelled'],
+      required: true
+    },
+    performedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    performedByName: { type: String, default: '' },
+    performedByRole: { type: String, default: '' },
+    note: { type: String, default: '' },
+    previousPreferences: { type: mongoose.Schema.Types.Mixed, default: null },
+    requestedPreferences: { type: mongoose.Schema.Types.Mixed, default: null },
+    approvedPreferences: { type: mongoose.Schema.Types.Mixed, default: null },
+    modifiedBeforeApproval: { type: Boolean, default: false },
+    effectiveFromDateStr: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now }
+  }]
 }, { timestamps: true });
 
 clusterRequestSchema.index({ batchId: 1, status: 1, createdAt: -1 });
 clusterRequestSchema.index({ studentId: 1, batchId: 1, status: 1, createdAt: -1 });
 clusterRequestSchema.index({ studentId: 1, batchId: 1, requestType: 1, status: 1, requestMonthKey: 1 });
+clusterRequestSchema.index(
+  { studentId: 1, batchId: 1 },
+  { unique: true, partialFilterExpression: { status: 'pending' } }
+);
 
 module.exports = mongoose.model('ClusterRequest', clusterRequestSchema);

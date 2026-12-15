@@ -7,6 +7,7 @@ const Leave = require('../models/Leave');
 const DailyWorkload = require('../models/DailyWorkload');
 const Cluster = require('../models/Cluster');
 const WarningCard = require('../models/WarningCard');
+const DisciplinaryFine = require('../models/DisciplinaryFine');
 const WarningPoolDistribution = require('../models/WarningPoolDistribution');
 const DisciplinaryAppeal = require('../models/DisciplinaryAppeal');
 const DisciplinaryPolicy = require('../models/DisciplinaryPolicy');
@@ -26,13 +27,49 @@ const {
 } = require('../utils/disciplinaryPolicy');
 
 /**
+ * One-time idempotent upgrade for legacy DisciplinaryPolicy documents created when
+ * the default warning block threshold was 3 instead of 5.
+ */
+const upgradeLegacyPolicyIfNeeded = async (policyDoc) => {
+  if (!policyDoc || (policyDoc.policyVersion || 1) >= 2) {
+    return policyDoc;
+  }
+
+  const updateSet = { policyVersion: 2 };
+  const nextSections = Array.isArray(policyDoc.sections) ? [...policyDoc.sections] : [];
+  if (policyDoc.maxWarningsBeforeBlock === 3) {
+    updateSet.maxWarningsBeforeBlock = 5;
+  }
+  if (
+    nextSections[0] &&
+    /3rd Card|3 active warning/i.test(`${nextSections[0].badge || ''} ${nextSections[0].summary || ''} ${(nextSections[0].clauses || []).join(' ')}`)
+  ) {
+    const defaultSec1 = buildDefaultPolicyTemplate().sections[0];
+    nextSections[0] = {
+      ...nextSections[0],
+      badge: defaultSec1.badge,
+      summary: defaultSec1.summary,
+      clauses: defaultSec1.clauses
+    };
+    updateSet.sections = nextSections;
+  }
+
+  const updated = await DisciplinaryPolicy.findByIdAndUpdate(
+    policyDoc._id,
+    { $set: updateSet },
+    { new: true }
+  ).lean();
+  return updated || { ...policyDoc, ...updateSet };
+};
+
+/**
  * Load batch-specific policy if defined, otherwise fall back to the 'global' policy
  * (seeding the global policy document cleanly on first access).
  */
 const resolveDisciplinaryPolicy = async (batchId = null) => {
   if (batchId && batchId !== 'all') {
     const batchPolicy = await DisciplinaryPolicy.findOne({ scopeKey: `batch_${batchId}` }).lean();
-    if (batchPolicy) return batchPolicy;
+    if (batchPolicy) return upgradeLegacyPolicyIfNeeded(batchPolicy);
   }
 
   let globalPolicy = await DisciplinaryPolicy.findOne({ scopeKey: 'global' }).lean();
@@ -40,7 +77,7 @@ const resolveDisciplinaryPolicy = async (batchId = null) => {
     const created = await DisciplinaryPolicy.create(buildDefaultPolicyTemplate());
     globalPolicy = created.toObject();
   }
-  return globalPolicy;
+  return upgradeLegacyPolicyIfNeeded(globalPolicy);
 };
 
 /**
@@ -251,12 +288,13 @@ const resetDisciplinaryRules = async (req, res) => {
 // @access  Private (Student)
 const getMyDisciplinaryStatus = async (req, res) => {
   try {
-    const [student, batchInfo, warningCards, appeals] = await Promise.all([
+    const [student, batchInfo, warningCards, fines, appeals] = await Promise.all([
       User.findById(req.user._id)
         .select('name email rollNumber role coins points isBlocked blockType blockReason blockedForDateStr blockedAt activeWarningCount totalWarningCount isSuspended suspendedUntil suspensionReason')
         .lean(),
       resolveStudentBatchInfo(req.user._id),
       WarningCard.find({ studentId: req.user._id }).sort({ createdAt: -1 }).lean(),
+      DisciplinaryFine.find({ studentId: req.user._id }).sort({ createdAt: -1 }).lean(),
       DisciplinaryAppeal.find({ studentId: req.user._id }).sort({ createdAt: -1 }).lean()
     ]);
 
@@ -270,6 +308,7 @@ const getMyDisciplinaryStatus = async (req, res) => {
       student,
       batch: batchInfo.batchDoc ? { _id: batchInfo.batchId, batchName: batchInfo.batchName } : null,
       warningCards,
+      fines,
       appeals,
       policy
     });
@@ -413,6 +452,26 @@ const issueWarningCard = async (req, res) => {
 
     await student.save();
 
+    if (penalty.coinsDeducted > 0) {
+      try {
+        const { depositCoinsToMentorAccount } = require('../utils/bankHelper');
+        await depositCoinsToMentorAccount({
+          studentUser: student,
+          mentorId: batchInfo.batchDoc?.mentorId || req.user?._id || null,
+          preferredMentorUser: req.user,
+          batchId: batchInfo.batchId || null,
+          amount: penalty.coinsDeducted,
+          studentCategory: 'warning_penalty',
+          mentorCategory: 'warning_penalty',
+          studentDescription: `Warning Card #${nextActiveWarnings} (${penalty.penaltyPercent}% penalty): ${String(reason).trim()}`,
+          mentorDescription: `Warning Card #${nextActiveWarnings} penalty collected from ${student.name}${student.rollNumber ? ` (${student.rollNumber})` : ''}`,
+          recordStudentDebit: true
+        });
+      } catch (depErr) {
+        console.warn('[Disciplinary] Mentor deposit warning:', depErr.message);
+      }
+    }
+
     const warningCard = await WarningCard.create({
       studentId: student._id,
       studentName: student.name,
@@ -531,6 +590,143 @@ const issueWarningCard = async (req, res) => {
   }
 };
 
+// @desc    Mentor/Admin issues a Money-Only Fine WITHOUT issuing a Warning Card or blocking panel
+// @route   POST /api/disciplinary/monetary-fine
+// @access  Private (Mentor / Admin)
+const issueMonetaryFine = async (req, res) => {
+  try {
+    const {
+      studentId,
+      batchId: requestedBatchId,
+      category = 'Monetary Fine',
+      reason,
+      fineMode = 'fixed',
+      fineValue
+    } = req.body;
+
+    if (!studentId || !reason || !String(reason).trim()) {
+      return res.status(400).json({ message: 'Student ID and reason are required.' });
+    }
+
+    const numericVal = Number(fineValue);
+    if (!Number.isFinite(numericVal) || numericVal <= 0) {
+      return res.status(400).json({ message: 'Please enter a valid positive fine amount / percentage.' });
+    }
+
+    const student = await User.findById(studentId);
+    if (!student || student.role !== 'student') {
+      return res.status(404).json({ message: 'Student not found.' });
+    }
+
+    const batchInfo = await resolveStudentBatchInfo(student._id, requestedBatchId);
+    if (req.user.role === 'mentor') {
+      if (batchInfo.batchDoc && !isBatchMentorOrAdmin(batchInfo.batchDoc, req.user._id, req.user.role)) {
+        return res.status(403).json({ message: 'Not authorized to penalize students outside your assigned batch.' });
+      }
+    }
+
+    const coinsBefore = Math.max(0, Math.floor(Number(student.coins) || 0));
+    const safeMode = fineMode === 'percent' ? 'percent' : 'fixed';
+    let coinsDeducted = 0;
+    if (safeMode === 'percent') {
+      const pct = Math.min(100, Math.max(1, numericVal));
+      coinsDeducted = Math.floor((coinsBefore * pct) / 100);
+    } else {
+      coinsDeducted = Math.min(coinsBefore, Math.floor(numericVal));
+    }
+    const coinsAfter = Math.max(0, coinsBefore - coinsDeducted);
+
+    student.coins = coinsAfter;
+    if (!Array.isArray(student.rewardHistory)) student.rewardHistory = [];
+    student.rewardHistory.unshift({
+      type: 'penalty',
+      amount: -coinsDeducted,
+      reason: `Monetary Fine (No Warning Card): ${String(reason).trim()}`,
+      date: new Date()
+    });
+    if (student.rewardHistory.length > 50) student.rewardHistory = student.rewardHistory.slice(0, 50);
+    await student.save();
+    invalidateUserCache(student._id);
+
+    const fineDoc = await DisciplinaryFine.create({
+      studentId: student._id,
+      studentName: student.name,
+      studentRollNumber: student.rollNumber || '',
+      batchId: batchInfo.batchId || null,
+      batchName: batchInfo.batchName || '',
+      issuedBy: req.user._id,
+      issuedByName: req.user.name || (req.user.role === 'admin' ? 'Admin' : 'Mentor'),
+      issuedByRole: req.user.role === 'admin' ? 'admin' : 'mentor',
+      category: String(category || 'Monetary Fine').trim(),
+      reason: String(reason).trim(),
+      fineMode: safeMode,
+      fineValue: numericVal,
+      coinsBefore,
+      coinsDeducted,
+      coinsAfter
+    });
+
+    await GamificationEvent.create({
+      userId: student._id,
+      eventType: 'penalty',
+      coinsChange: -coinsDeducted,
+      reason: `Disciplinary Monetary Fine (No Warning Card): ${String(reason).trim()}`,
+      metadata: {
+        fineId: fineDoc._id,
+        category: fineDoc.category,
+        fineMode: safeMode,
+        fineValue: numericVal,
+        coinsBefore,
+        coinsAfter
+      }
+    });
+
+    if (coinsDeducted > 0) {
+      try {
+        const { depositCoinsToMentorAccount } = require('../utils/bankHelper');
+        await depositCoinsToMentorAccount({
+          studentUser: student,
+          mentorId: batchInfo.batchDoc?.mentorId || req.user?._id || null,
+          preferredMentorUser: req.user,
+          batchId: batchInfo.batchId || null,
+          amount: coinsDeducted,
+          studentCategory: 'warning_penalty',
+          mentorCategory: 'warning_penalty',
+          studentDescription: `Monetary Fine (No Warning Card): ${String(reason).trim()}`,
+          mentorDescription: `Monetary Fine (No Warning Card) collected from ${student.name}${student.rollNumber ? ` (${student.rollNumber})` : ''}: ${String(reason).trim()}`,
+          referenceId: String(fineDoc._id),
+          recordStudentDebit: true
+        });
+      } catch (depErr) {
+        console.warn('[Disciplinary] Fine treasury deposit warning:', depErr.message);
+      }
+    }
+
+    try {
+      const socketHandlers = require('../sockets/socketHandlers');
+      socketHandlers.emitToUser(student._id.toString(), 'coins-received', {
+        amount: -coinsDeducted,
+        newCoins: coinsAfter,
+        reason: `Monetary Fine: ${String(reason).trim()} (-${coinsDeducted.toLocaleString()} Coins, no warning card issued)`,
+        timestamp: new Date()
+      });
+    } catch {}
+
+    res.status(201).json({
+      success: true,
+      message: `Monetary fine applied to ${student.name}: -${coinsDeducted.toLocaleString()} Coins (${coinsAfter.toLocaleString()} remaining, no warning card issued).`,
+      fine: fineDoc,
+      student: {
+        _id: student._id,
+        name: student.name,
+        coins: student.coins
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 // @desc    Get Mentor/Admin disciplinary overview (appeals, warnings, blocked students)
 // @route   GET /api/disciplinary/overview
 // @access  Private (Mentor / Admin)
@@ -577,9 +773,10 @@ const getDisciplinaryOverview = async (req, res) => {
       ? { _id: { $in: scopedStudentIds }, role: 'student' }
       : { role: 'student' };
 
-    const [appeals, warnings, blockedRaw] = await Promise.all([
+    const [appeals, warnings, fines, blockedRaw] = await Promise.all([
       DisciplinaryAppeal.find(batchFilterQuery).sort({ status: 1, createdAt: -1 }).limit(250).lean(),
       WarningCard.find(batchFilterQuery).sort({ createdAt: -1 }).limit(300).lean(),
+      DisciplinaryFine.find(batchFilterQuery).sort({ createdAt: -1 }).limit(250).lean(),
       User.find({ ...studentFilter, isBlocked: true })
         .select('name email rollNumber coins isBlocked blockType blockReason blockedForDateStr blockedAt activeWarningCount totalWarningCount tempAccessDateStr tempAccessWithoutCheckIn tempAccessReason')
         .sort({ blockedAt: -1 })
@@ -598,6 +795,9 @@ const getDisciplinaryOverview = async (req, res) => {
       return new Date(b.createdAt) - new Date(a.createdAt);
     });
 
+    const totalFineCoins = fines.reduce((sum, f) => sum + (f.coinsDeducted || 0), 0);
+    const totalWarningCoins = warnings.reduce((sum, w) => sum + (w.coinsDeducted || 0), 0);
+
     const stats = {
       pendingAppeals: sortedAppeals.filter(a => a.status === 'pending').length,
       blockedCount: blockedStudents.length,
@@ -605,7 +805,9 @@ const getDisciplinaryOverview = async (req, res) => {
       absenceBlockCount: blockedStudents.filter(s => s.blockType === 'unapproved_absence').length,
       activeWarningsCount: warnings.filter(w => w.status === 'active').length,
       totalWarningsIssued: warnings.length,
-      totalCoinsPenalized: warnings.reduce((sum, w) => sum + (w.coinsDeducted || 0), 0),
+      totalFinesIssued: fines.length,
+      totalFineCoins,
+      totalCoinsPenalized: totalWarningCoins + totalFineCoins,
       availablePoolCoins: warnings
         .filter(w => !w.poolDistributed && (w.coinsDeducted || 0) > 0)
         .reduce((sum, w) => sum + (w.coinsDeducted || 0), 0),
@@ -617,6 +819,7 @@ const getDisciplinaryOverview = async (req, res) => {
     res.json({
       appeals: sortedAppeals,
       warnings,
+      fines,
       blockedStudents,
       stats
     });
@@ -757,7 +960,7 @@ const runPreviousDayAbsenceBlockJob = async ({
   }
 
   const [batches, attendances, approvedLeaves, workloads] = await Promise.all([
-    Batch.find(batchQuery).select('batchName status startDate endDate').lean(),
+    Batch.find(batchQuery).select('batchName status startDate endDate festivalDates').lean(),
     Attendance.find({ dateStr: targetDateStr }).select('studentId batchId dateStr status isActive isLeave manualOverride onsiteDurationSeconds wfhDurationSeconds').lean(),
     Leave.find({ status: 'approved' }).select('studentId leaveType date startDate endDate status').lean(),
     DailyWorkload.find({ dateStr: targetDateStr }).select('batchId clusterKey clusterId dateStr onsiteAllocated onsiteMinHours onsiteMaxHours wfhAllocated wfhMinHours wfhMaxHours').lean()
@@ -772,15 +975,17 @@ const runPreviousDayAbsenceBlockJob = async ({
     batchId: { $in: activeBatchIds },
     status: { $regex: /^approved$/i }
   })
-    .populate('clusterId', 'name isDeleted')
-    .select('studentId batchId status createdAt clusterId clusterNameSnapshot')
+    .populate('clusterId', 'name workloadType isDeleted')
+    .select('studentId batchId status createdAt clusterId clusterNameSnapshot clusterPreferences')
     .lean();
 
   const normalizedEnrollments = enrollments.map(enr => {
     const cDoc = enr.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
     return {
       ...enr,
-      clusterId: cDoc ? cDoc._id : (enr.clusterId && typeof enr.clusterId !== 'object' ? enr.clusterId : null)
+      clusterId: cDoc ? cDoc._id : (enr.clusterId && typeof enr.clusterId !== 'object' ? enr.clusterId : null),
+      clusterNameSnapshot: cDoc?.name || enr.clusterNameSnapshot || '',
+      clusterWorkloadType: cDoc?.workloadType || ''
     };
   });
 
@@ -1350,6 +1555,23 @@ const distributeWarningPool = async (req, res) => {
         }
       });
 
+      try {
+        const { recordBankTransaction } = require('../utils/bankHelper');
+        await recordBankTransaction({
+          userId: studentUser._id,
+          accountType: 'student',
+          direction: 'credit',
+          category: 'pool_distribution',
+          amount: actualAwarded,
+          balanceAfter: studentUser.coins || 0,
+          counterpartyUserId: req.user._id,
+          counterpartyName: `${callerName} (Disciplinary Reward Pool)`,
+          batchId,
+          referenceId: String(distributionId),
+          description: reason
+        });
+      } catch {}
+
       recipientsSaved.push({
         ...alloc,
         coinsAwarded: actualAwarded,
@@ -1384,6 +1606,46 @@ const distributeWarningPool = async (req, res) => {
       note: String(note || '').trim()
     });
 
+    if (totalDistributedCoins > 0) {
+      try {
+        const { recordBankTransaction } = require('../utils/bankHelper');
+        const treasuryOwnerId = batchDoc.mentorId || req.user._id;
+        const ownerDoc = await User.findById(treasuryOwnerId).select('_id role coins').lean();
+        if (ownerDoc) {
+          const nextCoins = Math.max(0, (Number(ownerDoc.coins) || 0) - totalDistributedCoins);
+          await User.findByIdAndUpdate(ownerDoc._id, {
+            $set: { coins: nextCoins },
+            $push: {
+              rewardHistory: {
+                $each: [{
+                  type: 'pool_distribution',
+                  amount: -totalDistributedCoins,
+                  reason: `Distributed ${totalDistributedCoins.toLocaleString()} warning pool coins to Top 3 (${batchDoc.batchName})`,
+                  date: now
+                }],
+                $position: 0,
+                $slice: 100
+              }
+            }
+          });
+          await recordBankTransaction({
+            userId: ownerDoc._id,
+            accountType: ownerDoc.role === 'admin' ? 'admin' : 'mentor',
+            direction: 'debit',
+            category: 'pool_distribution',
+            amount: totalDistributedCoins,
+            balanceAfter: nextCoins,
+            batchId,
+            referenceId: String(distributionId),
+            counterpartyName: recipientsSaved.map(r => `${r.studentName} (#${r.rank})`).join(', '),
+            description: `Sent Disciplinary Pool Reward (${totalDistributedCoins.toLocaleString()} Coins) to Top 3: ${recipientsSaved.map(r => `${r.studentName} +${r.coinsAwarded}`).join(', ')}`
+          });
+        }
+      } catch (bankErr) {
+        console.warn('[Disciplinary] Pool distribution bank debit warning:', bankErr.message);
+      }
+    }
+
     res.status(201).json({
       success: true,
       distribution,
@@ -1401,6 +1663,7 @@ module.exports = {
   getMyDisciplinaryStatus,
   submitDisciplinaryLetter,
   issueWarningCard,
+  issueMonetaryFine,
   getDisciplinaryOverview,
   reviewDisciplinaryAppeal,
   previewAbsenceCheck,

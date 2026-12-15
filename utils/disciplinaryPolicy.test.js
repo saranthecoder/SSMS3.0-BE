@@ -41,18 +41,22 @@ test('Disciplinary coin deduction calculates 50% removal cleanly', () => {
   });
 });
 
-test('Warning card block threshold triggers on the 3rd active warning (>= 3)', () => {
-  assert.equal(shouldBlockForWarnings(0, 3), false);
-  assert.equal(shouldBlockForWarnings(1, 3), false);
-  assert.equal(shouldBlockForWarnings(2, 3), false);
-  assert.equal(shouldBlockForWarnings(3, 3), true);
-  assert.equal(shouldBlockForWarnings(4, 3), true);
-  assert.equal(shouldBlockForWarnings(5, 3), true);
+test('Warning card block threshold triggers on the 5th active warning (>= 5) by default', () => {
+  assert.equal(shouldBlockForWarnings(0), false);
+  assert.equal(shouldBlockForWarnings(1), false);
+  assert.equal(shouldBlockForWarnings(2), false);
+  assert.equal(shouldBlockForWarnings(3), false);
+  assert.equal(shouldBlockForWarnings(4), false);
+  assert.equal(shouldBlockForWarnings(5), true);
+  assert.equal(shouldBlockForWarnings(6), true);
 
   // Mentor custom threshold support
   assert.equal(shouldBlockForWarnings(1, 2), false);
   assert.equal(shouldBlockForWarnings(2, 2), true);
-  assert.equal(shouldBlockForWarnings(3, 2), true);
+  assert.equal(shouldBlockForWarnings(3, 3), true);
+
+  const policyDoc = new DisciplinaryPolicy({});
+  assert.equal(policyDoc.maxWarningsBeforeBlock, 5);
 });
 
 test('Leave coverage and Sunday date helpers behave deterministically', () => {

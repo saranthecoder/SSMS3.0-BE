@@ -1096,6 +1096,181 @@ const getAdminReportsOverview = async (req, res) => {
   }
 };
 
+// @desc    Cluster-based Workload Reports & Analytics (Admin overview + Mentor fair student reports)
+// @route   GET /api/reports/cluster-analytics
+// @access  Private (Mentor/Admin)
+const getClusterWorkloadAnalytics = async (req, res) => {
+  try {
+    const Enrollment = require('../models/Enrollment');
+    const Cluster = require('../models/Cluster');
+    const ClusterMembership = require('../models/ClusterMembership');
+    const WeeklyWorkloadPublication = require('../models/WeeklyWorkloadPublication');
+    const StudentTaskAllocation = require('../models/StudentTaskAllocation');
+    const Task = require('../models/Task');
+    const Submission = require('../models/Submission');
+    const Grade = require('../models/Grade');
+    const MockDrive = require('../models/MockDrive');
+    const MockDriveScore = require('../models/MockDriveScore');
+    const QuizAttempt = require('../models/QuizAttempt');
+    const {
+      resolveAnalyticsDateRange,
+      buildClusterWorkloadAnalyticsReport
+    } = require('../utils/clusterWorkloadReportHelper');
+    const { resolveTaskEffectiveISTDateStr } = require('../utils/weeklyWorkloadPublication');
+    const { normalizeIdStr } = require('../utils/clusterHelper');
+
+    const { batchId = 'all', clusterFilter = 'all', startDate, endDate } = req.query;
+    const { startDateStr, endDateStr } = resolveAnalyticsDateRange({ startDate, endDate });
+
+    const batchQuery = req.user.role === 'mentor'
+      ? { $or: [{ mentorId: req.user._id }, { mentors: req.user._id }] }
+      : {};
+
+    const accessibleBatches = await Batch.find(batchQuery)
+      .populate('mentorId', 'name email')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const scopedBatches = (batchId && batchId !== 'all')
+      ? accessibleBatches.filter(b => String(b._id) === String(batchId))
+      : accessibleBatches;
+
+    if (batchId && batchId !== 'all' && scopedBatches.length === 0) {
+      return res.status(403).json({ message: 'Not authorized to view reports for this batch.' });
+    }
+
+    const scopedBatchIds = scopedBatches.map(b => b._id);
+    if (scopedBatchIds.length === 0) {
+      return res.json({
+        success: true,
+        dateRange: { startDateStr, endDateStr },
+        batches: accessibleBatches.map(b => ({ _id: b._id, batchName: b.batchName })),
+        clusters: [],
+        ...buildClusterWorkloadAnalyticsReport({ startDateStr, endDateStr, clusterFilter })
+      });
+    }
+
+    const rangeStartDateObj = new Date(`${startDateStr}T00:00:00+05:30`);
+    const rangeEndDateObj = new Date(`${endDateStr}T23:59:59+05:30`);
+
+    const [
+      clusters,
+      enrollments,
+      publications,
+      allocations,
+      tasks,
+      mockDrives
+    ] = await Promise.all([
+      Cluster.find({ batchId: { $in: scopedBatchIds }, isDeleted: false }).select('_id name color workloadType batchId').lean(),
+      Enrollment.find({ batchId: { $in: scopedBatchIds }, status: 'approved' })
+        .populate('studentId', 'name rollNumber email profileImage')
+        .populate('clusterId', 'name color workloadType isDeleted')
+        .lean(),
+      WeeklyWorkloadPublication.find({
+        batchId: { $in: scopedBatchIds },
+        isLatestVersion: true,
+        weekStartDate: { $lte: endDateStr },
+        weekEndDate: { $gte: startDateStr }
+      }).lean(),
+      StudentTaskAllocation.find({
+        batchId: { $in: scopedBatchIds },
+        status: 'active',
+        weekStartDate: { $lte: endDateStr },
+        weekEndDate: { $gte: startDateStr }
+      }).lean(),
+      Task.find({
+        batchId: { $in: scopedBatchIds },
+        status: { $ne: 'draft' }
+      })
+        .select('batchId clusterId title category workloadCategory maxMarks dueDate scheduledAt createdAt status isOptional')
+        .populate('clusterId', 'name workloadType isDeleted')
+        .lean(),
+      MockDrive.find({
+        batchId: { $in: scopedBatchIds },
+        date: { $gte: rangeStartDateObj, $lte: rangeEndDateObj }
+      }).select('_id maxMarks').lean()
+    ]);
+
+    const studentIds = Array.from(new Set(enrollments.map(e => e.studentId?._id).filter(Boolean)));
+    const mockDriveIds = mockDrives.map(m => m._id);
+
+    const relevantTaskIdSet = new Set();
+    tasks.forEach(t => {
+      const eff = resolveTaskEffectiveISTDateStr(t);
+      if (eff && eff >= startDateStr && eff <= endDateStr) {
+        const tid = normalizeIdStr(t._id);
+        if (tid) relevantTaskIdSet.add(tid);
+      }
+    });
+    publications.forEach(p => {
+      (p.tasks || []).forEach(pt => {
+        const tid = normalizeIdStr(pt.taskId);
+        if (tid) relevantTaskIdSet.add(tid);
+      });
+    });
+    allocations.forEach(a => {
+      const tid = normalizeIdStr(a.taskId);
+      if (tid) relevantTaskIdSet.add(tid);
+    });
+    const relevantTaskIds = Array.from(relevantTaskIdSet);
+
+    const [submissions, memberships, mockDriveScores, quizAttempts] = await Promise.all([
+      (studentIds.length > 0 && relevantTaskIds.length > 0)
+        ? Submission.find({ studentId: { $in: studentIds }, taskId: { $in: relevantTaskIds } })
+            .select('_id studentId taskId status submittedAt createdAt')
+            .lean()
+        : Promise.resolve([]),
+      studentIds.length > 0
+        ? ClusterMembership.find({ batchId: { $in: scopedBatchIds }, studentId: { $in: studentIds } }).lean()
+        : Promise.resolve([]),
+      studentIds.length > 0 && mockDriveIds.length > 0
+        ? MockDriveScore.find({ mockDriveId: { $in: mockDriveIds }, studentId: { $in: studentIds } })
+            .populate('mockDriveId', 'maxMarks')
+            .select('studentId mockDriveId totalMarks percentage')
+            .lean()
+        : Promise.resolve([]),
+      studentIds.length > 0
+        ? QuizAttempt.find({
+            batchId: { $in: scopedBatchIds },
+            studentId: { $in: studentIds },
+            status: { $in: ['submitted', 'auto_submitted'] },
+            submittedAt: { $gte: rangeStartDateObj, $lte: rangeEndDateObj }
+          }).select('studentId status percentage submittedAt').lean()
+        : Promise.resolve([])
+    ]);
+
+    const subIds = submissions.map(s => s._id);
+    const grades = subIds.length > 0
+      ? await Grade.find({ submissionId: { $in: subIds } }).select('submissionId marksObtained').lean()
+      : [];
+
+    const analytics = buildClusterWorkloadAnalyticsReport({
+      batches: scopedBatches,
+      enrollments,
+      publications,
+      allocations,
+      tasks,
+      submissions,
+      grades,
+      mockDriveScores,
+      quizAttempts,
+      memberships,
+      startDateStr,
+      endDateStr,
+      clusterFilter
+    });
+
+    res.json({
+      success: true,
+      batches: accessibleBatches.map(b => ({ _id: b._id, batchName: b.batchName, mentorName: b.mentorId?.name || '' })),
+      clusters,
+      ...analytics
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
 module.exports = {
   getMyReports,
   getReportById,
@@ -1110,5 +1285,6 @@ module.exports = {
   getReportJobStatus,
   getReportConfig,
   updateReportConfig,
-  getAdminReportsOverview
+  getAdminReportsOverview,
+  getClusterWorkloadAnalytics
 };

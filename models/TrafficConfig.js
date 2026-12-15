@@ -26,6 +26,13 @@ const trafficConfigSchema = new mongoose.Schema({
   requestsPerPing: {
     type: Number,
     default: 1
+  },
+  maintenanceMode: {
+    enabled: { type: Boolean, default: false },
+    endsAt: { type: Date, default: null },
+    message: { type: String, default: '' },
+    startedAt: { type: Date, default: null },
+    startedByName: { type: String, default: '' }
   }
 }, {
   timestamps: true

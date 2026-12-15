@@ -13,8 +13,43 @@ const submissionSchema = new mongoose.Schema({
   },
   submissionType: {
     type: String,
-    enum: ['text', 'file', 'link'],
+    enum: ['text', 'file', 'link', 'coding'],
     required: [true, 'Please provide a submission type']
+  },
+  codingResult: {
+    language: { type: String, default: 'python' },
+    entryFile: { type: String, default: 'main.py' },
+    files: [{
+      filename: { type: String, required: true },
+      content: { type: String, default: '' }
+    }],
+    passedTestCases: { type: Number, default: 0 },
+    totalTestCases: { type: Number, default: 0 },
+    testCaseDetails: [{
+      index: { type: Number, required: true },
+      isSample: { type: Boolean, default: true },
+      passed: { type: Boolean, default: false },
+      runtimeMs: { type: Number, default: 0 },
+      status: { type: String, default: 'Passed' },
+      actualOutput: { type: String, default: '' },
+      error: { type: String, default: '' }
+    }],
+    runtimeMs: { type: Number, default: 0 },
+    memoryKb: { type: Number, default: 0 },
+    saruComplexity: {
+      timeComplexity: { type: String, default: '' },
+      spaceComplexity: { type: String, default: '' },
+      timeExplanation: { type: String, default: '' },
+      spaceExplanation: { type: String, default: '' },
+      meetsExpectedTC: { type: Boolean, default: false },
+      meetsExpectedSC: { type: Boolean, default: false },
+      recommendation: { type: String, default: '' }
+    },
+    antiCheat: {
+      keystrokeCount: { type: Number, default: 0 },
+      pasteBlockedCount: { type: Number, default: 0 },
+      runCount: { type: Number, default: 0 }
+    }
   },
   textContent: {
     type: String

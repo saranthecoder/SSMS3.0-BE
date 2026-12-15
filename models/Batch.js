@@ -56,6 +56,10 @@ const batchSchema = new mongoose.Schema({
     ref: 'User',
     default: null
   },
+  mentors: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  }],
   requiredPresentHours: {
     type: Number,
     default: 4
@@ -95,7 +99,29 @@ const batchSchema = new mongoose.Schema({
   autoOnsiteCheckoutTime: {
     type: String, // format "HH:MM" e.g., "17:00"
     default: '17:00'
-  }
+  },
+  requireMobileCollection: {
+    type: Boolean,
+    default: false
+  },
+  leaderboardMode: {
+    type: String,
+    enum: ['combined', 'mock_drive_only'],
+    default: 'combined'
+  },
+  leaderboardResetAt: {
+    type: Date,
+    default: null
+  },
+  clusterWorkloadCycleMode: {
+    type: String,
+    enum: ['next_day', 'next_week'],
+    default: 'next_day'
+  },
+  festivalDates: [{
+    dateStr: { type: String, required: true }, // YYYY-MM-DD (IST)
+    name: { type: String, trim: true, default: 'Festival Holiday' }
+  }]
 }, {
   timestamps: true
 });

@@ -6,7 +6,53 @@ const Cluster = require('../models/Cluster');
 const ClusterMembership = require('../models/ClusterMembership');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache } = require('./analyticsController');
-const { filterTasksForStudentClusters, normalizeIdStr } = require('../utils/clusterHelper');
+const { autoSyncClusterBWorkloadForPublishedTasks } = require('./workloadPublicationController');
+const { inferTaskWorkloadCategory, WORKLOAD_CATEGORIES } = require('../utils/weeklyWorkloadPublication');
+const { buildFestivalDateSet } = require('../utils/workloadPayload');
+const { filterTasksForStudentClusters, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
+const { loadStudentAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
+const { formatClusterBTaskTitle, CLUSTER_B_TITLE_SUFFIX_BY_PERCENT } = require('../utils/saruWorkloadEngine');
+const { parseCodingGoogleSheet, buildDefaultStarterCode } = require('../utils/codingSheetParser');
+const { redactCodingTaskForStudent } = require('../utils/codingAutoGrade');
+
+const sanitizeCodingSpecInput = (spec) => {
+  if (!spec || typeof spec !== 'object') return undefined;
+  const allowedLangs = Array.isArray(spec.allowedLanguages) && spec.allowedLanguages.length > 0
+    ? spec.allowedLanguages
+    : ['python', 'cpp', 'java', 'c', 'javascript'];
+  const defaultLanguage = allowedLangs.includes(spec.defaultLanguage) ? spec.defaultLanguage : allowedLangs[0];
+  const starterFiles = Array.isArray(spec.starterFiles) && spec.starterFiles.length > 0
+    ? spec.starterFiles.map((f) => ({
+        filename: String(f.filename || '').trim() || buildDefaultStarterCode(defaultLanguage).filename,
+        content: String(f.content ?? ''),
+        language: String(f.language || defaultLanguage)
+      }))
+    : [buildDefaultStarterCode(defaultLanguage)];
+  const testCases = Array.isArray(spec.testCases)
+    ? spec.testCases
+        .filter((tc) => tc && (String(tc.input ?? '').trim() !== '' || String(tc.expectedOutput ?? '').trim() !== ''))
+        .map((tc) => ({
+          input: String(tc.input ?? ''),
+          expectedOutput: String(tc.expectedOutput ?? ''),
+          isSample: tc.isSample !== false,
+          explanation: String(tc.explanation || '').trim(),
+          weight: Math.max(1, Number(tc.weight) || 1)
+        }))
+    : [];
+  return {
+    difficulty: ['Easy', 'Medium', 'Hard'].includes(spec.difficulty) ? spec.difficulty : 'Medium',
+    allowedLanguages: allowedLangs,
+    defaultLanguage,
+    starterFiles,
+    expectedTimeComplexity: String(spec.expectedTimeComplexity || 'O(N)').trim(),
+    expectedSpaceComplexity: String(spec.expectedSpaceComplexity || 'O(1)').trim(),
+    optimalApproach: String(spec.optimalApproach || '').trim(),
+    constraints: String(spec.constraints || '').trim(),
+    timeLimitMs: Math.min(8000, Math.max(1000, Number(spec.timeLimitMs) || 5000)),
+    memoryLimitKb: Math.max(65536, Number(spec.memoryLimitKb) || 262144),
+    testCases
+  };
+};
 const {
   resolveEffectiveWeekAndDay,
   formatClusterCodeSuffix,
@@ -81,6 +127,8 @@ const emitPublishedTaskNotifications = async ({ tasks = [], batchId, userName = 
   }
 };
 
+const toBoolFlag = (val) => val === true || String(val).toLowerCase() === 'true';
+
 // @desc    Create a task (published, scheduled, or saved as draft)
 // @route   POST /api/tasks
 // @access  Private (Mentor/Admin)
@@ -99,7 +147,10 @@ const createTask = async (req, res) => {
       category,
       scheduledAt,
       requiredLinks,
-      status
+      status,
+      isOptional,
+      workloadCategory,
+      codingSpec
     } = req.body;
 
     const normalizedStatus = status === 'draft' ? 'draft' : 'published';
@@ -110,7 +161,34 @@ const createTask = async (req, res) => {
 
     let resolvedClusterId = null;
     let clusterNameSnapshot = '';
-    if (clusterId && !['all', 'batch', 'common'].includes(String(clusterId).toLowerCase())) {
+    const mongoose = require('mongoose');
+    const canQueryClusters = mongoose.connection.readyState === 1 || Cluster.find !== mongoose.Model.find;
+    if (canQueryClusters) {
+      const batchClusters = await Cluster.find({ batchId, isDeleted: false }).select('_id name workloadType').lean();
+      const clusterA = batchClusters.find(c => resolveClusterTier(c) === 'A') || null;
+      if (clusterA) {
+        if (clusterId && !['all', 'batch', 'common'].includes(String(clusterId).toLowerCase())) {
+          const picked = batchClusters.find(c => c._id.toString() === String(clusterId));
+          if (!picked) {
+            return res.status(400).json({ message: 'Selected cluster does not exist in this batch.' });
+          }
+          if (resolveClusterTier(picked) !== 'A') {
+            return res.status(400).json({
+              message: 'Tasks can only be allocated to Cluster A. SaRu AI automatically splits & schedules tasks for Cluster B.'
+            });
+          }
+        }
+        resolvedClusterId = clusterA._id;
+        clusterNameSnapshot = clusterA.name;
+      } else if (clusterId && !['all', 'batch', 'common'].includes(String(clusterId).toLowerCase())) {
+        const picked = batchClusters.find(c => c._id.toString() === String(clusterId));
+        if (!picked) {
+          return res.status(400).json({ message: 'Selected cluster does not exist in this batch.' });
+        }
+        resolvedClusterId = picked._id;
+        clusterNameSnapshot = picked.name;
+      }
+    } else if (clusterId && !['all', 'batch', 'common'].includes(String(clusterId).toLowerCase())) {
       const cluster = await Cluster.findOne({ _id: clusterId, batchId, isDeleted: false }).select('name').lean();
       if (!cluster) {
         return res.status(400).json({ message: 'Selected cluster does not exist in this batch.' });
@@ -119,14 +197,36 @@ const createTask = async (req, res) => {
       clusterNameSnapshot = cluster.name;
     }
 
+    let festivalDateSet = new Set();
+    if (batchId && (!workloadCategory || workloadCategory === 'auto')) {
+      const Batch = require('../models/Batch');
+      const mongoose = require('mongoose');
+      if (mongoose.connection.readyState === 1 || Batch.findById !== mongoose.Model.findById) {
+        const batchDoc = await Batch.findById(batchId).select('festivalDates').lean();
+        festivalDateSet = buildFestivalDateSet(batchDoc?.festivalDates);
+      }
+    }
+
     const parsedMarks = Number(maxMarks);
+    const parsedSched = parseToUTC(scheduledAt);
+    const resolvedWorkloadCategory = (workloadCategory && workloadCategory !== 'auto' && WORKLOAD_CATEGORIES.includes(workloadCategory))
+      ? workloadCategory
+      : inferTaskWorkloadCategory({
+          title,
+          category: category || 'General',
+          scheduledAt: parsedSched,
+          dueDate: (parsedDue && !isNaN(parsedDue.getTime())) ? parsedDue : null
+        }, festivalDateSet);
+
     const task = await Task.create({
       title,
       description,
       taskType: taskType || 'text',
+      codingSpec: taskType === 'coding' ? sanitizeCodingSpecInput(codingSpec) : undefined,
       fileUrl,
       linkUrl,
       category: category || 'General',
+      workloadCategory: resolvedWorkloadCategory,
       dueDate: (parsedDue && !isNaN(parsedDue.getTime())) ? parsedDue : null,
       maxMarks: parsedMarks > 0 ? parsedMarks : 10,
       status: normalizedStatus,
@@ -134,10 +234,12 @@ const createTask = async (req, res) => {
       clusterId: resolvedClusterId,
       clusterNameSnapshot,
       createdBy: req.user._id,
-      scheduledAt: parseToUTC(scheduledAt),
+      scheduledAt: parsedSched,
+      isOptional: toBoolFlag(isOptional),
       requiredLinks: requiredLinks || []
     });
 
+    let saruAutoAllocation = null;
     if (normalizedStatus !== 'draft') {
       invalidateStudentAnalyticsCache();
       await emitPublishedTaskNotifications({
@@ -145,13 +247,26 @@ const createTask = async (req, res) => {
         batchId: task.batchId,
         userName: req.user?.name || 'Administrator'
       });
+      try {
+        saruAutoAllocation = await autoSyncClusterBWorkloadForPublishedTasks({
+          batchId: task.batchId,
+          tasks: [task],
+          actor: req.user
+        });
+      } catch (autoErr) {
+        console.warn('SaRu AI auto-allocation warning (createTask):', autoErr.message);
+        saruAutoAllocation = { skipped: false, error: autoErr.message };
+      }
     }
 
     const populatedTask = await Task.findById(task._id)
       .populate('batchId', 'batchName')
       .populate('clusterId', 'name color isDeleted')
       .lean();
-    res.status(201).json(populatedTask || task);
+    res.status(201).json({
+      ...(populatedTask || task.toObject()),
+      saruAutoAllocation
+    });
   } catch (error) {
     res.status(400).json({ message: error.message });
   }
@@ -180,6 +295,7 @@ const getTasks = async (req, res) => {
       ];
     } else if (req.user.role === 'student') {
       studentEnrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
+        .populate('clusterId', 'name color workloadType isDeleted')
         .select('batchId clusterId clusterNameSnapshot clusterAssignedAt')
         .lean();
       const myBatchIds = studentEnrollments.map(e => e.batchId);
@@ -209,9 +325,11 @@ const getTasks = async (req, res) => {
       .lean();
 
     if (req.user.role === 'student') {
-      const [memberships, submissions] = await Promise.all([
+      const myBatchIds = studentEnrollments.map(e => e.batchId).filter(Boolean);
+      const [memberships, submissions, allocationCtx] = await Promise.all([
         ClusterMembership.find({ studentId: req.user._id }).select('batchId clusterId joinedAt leftAt shiftReason').lean(),
-        Submission.find({ studentId: req.user._id }).select('taskId').lean()
+        Submission.find({ studentId: req.user._id }).select('taskId').lean(),
+        loadStudentAllocationVisibilityContext({ studentId: req.user._id, batchIds: myBatchIds })
       ]);
 
       const submittedTaskIds = submissions.map(s => s.taskId);
@@ -219,7 +337,9 @@ const getTasks = async (req, res) => {
         tasks,
         enrollments: studentEnrollments,
         memberships,
-        submittedTaskIds
+        submittedTaskIds,
+        studentTaskAllocations: allocationCtx.studentTaskAllocations,
+        managedTaskIdsByBatch: allocationCtx.managedTaskIdsByBatch
       });
 
       const currentClusterMap = new Map();
@@ -228,32 +348,71 @@ const getTasks = async (req, res) => {
       });
 
       const processedTasks = tasks.map(task => {
-        const isLocked = task.scheduledAt && new Date(task.scheduledAt) > new Date();
         const taskClusterIdStr = normalizeIdStr(task.clusterId);
         const curClusterIdStr = currentClusterMap.get(normalizeIdStr(task.batchId)) || '';
-        const savedFromPreviousCluster = Boolean(taskClusterIdStr && taskClusterIdStr !== curClusterIdStr);
+        const allocRecord = allocationCtx.allocationByTaskIdMap.get(normalizeIdStr(task._id)) || null;
+        const effectiveTitle = allocRecord
+          ? (allocRecord.taskTitleSnapshot || formatClusterBTaskTitle(task.title, allocRecord.approvedWorkloadPercent))
+          : task.title;
+        const effectiveScheduledAt = (allocRecord && allocRecord.scheduledAt) ? allocRecord.scheduledAt : task.scheduledAt;
+        const effectiveDueDate = (allocRecord && allocRecord.dueDate) ? allocRecord.dueDate : task.dueDate;
+        const isLocked = effectiveScheduledAt && new Date(effectiveScheduledAt) > new Date();
+        const savedFromPreviousCluster = Boolean(!allocRecord && taskClusterIdStr && taskClusterIdStr !== curClusterIdStr);
+        const allocationMeta = allocRecord
+          ? {
+              allocationId: allocRecord._id,
+              publicationId: allocRecord.publicationId,
+              publicationVersion: allocRecord.publicationVersion,
+              weekKey: allocRecord.weekKey,
+              weekStartDate: allocRecord.weekStartDate || '',
+              weekEndDate: allocRecord.weekEndDate || '',
+              workloadCategory: allocRecord.workloadCategory,
+              taskCategorySnapshot: allocRecord.taskCategorySnapshot,
+              allocatedTitle: effectiveTitle,
+              allocationSource: allocRecord.allocationSource,
+              approvedWorkloadPercent: allocRecord.approvedWorkloadPercent,
+              scheduledAt: effectiveScheduledAt || null,
+              dueDate: effectiveDueDate || null,
+              isManualOverride: Boolean(allocRecord.isManualOverride),
+              overrideReason: allocRecord.overrideReason || ''
+            }
+          : null;
 
         if (isLocked) {
           return {
             _id: task._id,
-            title: task.title,
-            dueDate: task.dueDate,
+            title: effectiveTitle,
+            baseTitle: task.title,
+            dueDate: effectiveDueDate,
             maxMarks: task.maxMarks,
             batchId: task.batchId,
             clusterId: task.clusterId || null,
             clusterNameSnapshot: task.clusterNameSnapshot || '',
             savedFromPreviousCluster,
+            allocationMeta,
             taskType: task.taskType,
-            scheduledAt: task.scheduledAt,
+            scheduledAt: effectiveScheduledAt,
+            isOptional: Boolean(task.isOptional),
             isLocked: true,
             description: 'Locked until scheduled release',
             category: task.category,
             fileUrl: null,
             linkUrl: null,
+            codingSpec: undefined,
             requiredLinks: []
           };
         }
-        return { ...task, isLocked: false, savedFromPreviousCluster };
+        const visibleTask = redactCodingTaskForStudent(task);
+        return {
+          ...visibleTask,
+          title: effectiveTitle,
+          baseTitle: task.title,
+          scheduledAt: effectiveScheduledAt,
+          dueDate: effectiveDueDate,
+          isLocked: false,
+          savedFromPreviousCluster,
+          allocationMeta
+        };
       });
       return res.json(processedTasks);
     }
@@ -272,8 +431,54 @@ const getTaskById = async (req, res) => {
     const task = await Task.findById(req.params.id).populate('batchId', 'batchName').lean();
 
     if (task) {
-      if (req.user.role === 'student' && task.status === 'draft') {
-        return res.status(404).json({ message: 'Task not found' });
+      if (req.user.role === 'student') {
+        if (task.status === 'draft') {
+          return res.status(404).json({ message: 'Task not found' });
+        }
+        const [studentEnr, members, subs, allocCtx] = await Promise.all([
+          Enrollment.find({ studentId: req.user._id, status: 'approved' })
+            .populate('clusterId', 'name color workloadType isDeleted')
+            .select('batchId clusterId clusterNameSnapshot')
+            .lean(),
+          ClusterMembership.find({ studentId: req.user._id, batchId: task.batchId?._id || task.batchId }).lean(),
+          Submission.find({ studentId: req.user._id, taskId: task._id }).select('taskId').lean(),
+          loadStudentAllocationVisibilityContext({ studentId: req.user._id, batchIds: [task.batchId?._id || task.batchId] })
+        ]);
+        const visibleList = filterTasksForStudentClusters({
+          tasks: [task],
+          enrollments: studentEnr,
+          memberships: members,
+          submittedTaskIds: subs.map(s => s.taskId),
+          studentTaskAllocations: allocCtx.studentTaskAllocations,
+          managedTaskIdsByBatch: allocCtx.managedTaskIdsByBatch
+        });
+        if (visibleList.length === 0) {
+          return res.status(403).json({ message: 'This task is not allocated to your cluster workload.' });
+        }
+        const allocRecord = allocCtx.allocationByTaskIdMap.get(normalizeIdStr(task._id)) || null;
+        if (allocRecord) {
+          task.baseTitle = task.title;
+          task.title = allocRecord.taskTitleSnapshot || formatClusterBTaskTitle(task.title, allocRecord.approvedWorkloadPercent);
+          if (allocRecord.scheduledAt) task.scheduledAt = allocRecord.scheduledAt;
+          if (allocRecord.dueDate) task.dueDate = allocRecord.dueDate;
+          task.allocationMeta = {
+            allocationId: allocRecord._id,
+            publicationId: allocRecord.publicationId,
+            publicationVersion: allocRecord.publicationVersion,
+            weekKey: allocRecord.weekKey,
+            weekStartDate: allocRecord.weekStartDate || '',
+            weekEndDate: allocRecord.weekEndDate || '',
+            workloadCategory: allocRecord.workloadCategory,
+            taskCategorySnapshot: allocRecord.taskCategorySnapshot,
+            allocatedTitle: task.title,
+            allocationSource: allocRecord.allocationSource,
+            approvedWorkloadPercent: allocRecord.approvedWorkloadPercent,
+            scheduledAt: task.scheduledAt || null,
+            dueDate: task.dueDate || null,
+            isManualOverride: Boolean(allocRecord.isManualOverride),
+            overrideReason: allocRecord.overrideReason || ''
+          };
+        }
       }
       const isLocked = req.user.role === 'student' && task.scheduledAt && new Date(task.scheduledAt) > new Date();
       if (isLocked) {
@@ -285,15 +490,17 @@ const getTaskById = async (req, res) => {
           batchId: task.batchId,
           taskType: task.taskType,
           scheduledAt: task.scheduledAt,
+          isOptional: Boolean(task.isOptional),
           isLocked: true,
           description: "Locked until scheduled release",
           category: task.category,
           fileUrl: null,
           linkUrl: null,
+          codingSpec: undefined,
           requiredLinks: []
         });
       }
-      res.json(task);
+      res.json(req.user.role === 'student' ? redactCodingTaskForStudent(task) : task);
     } else {
       res.status(404).json({ message: 'Task not found' });
     }
@@ -329,16 +536,48 @@ const updateTask = async (req, res) => {
     if (updateData.scheduledAt !== undefined) {
       updateData.scheduledAt = updateData.scheduledAt ? parseToUTC(updateData.scheduledAt) : null;
     }
+    if (updateData.isOptional !== undefined) {
+      updateData.isOptional = toBoolFlag(updateData.isOptional);
+    }
+    if (updateData.taskType === 'coding' && updateData.codingSpec !== undefined) {
+      updateData.codingSpec = sanitizeCodingSpecInput(updateData.codingSpec);
+    }
     if (updateData.clusterId !== undefined) {
+      const mongoose = require('mongoose');
+      const canQueryClusters = mongoose.connection.readyState === 1 || Cluster.find !== mongoose.Model.find;
+      const batchClusters = canQueryClusters
+        ? await Cluster.find({ batchId: existing.batchId, isDeleted: false }).select('_id name workloadType').lean()
+        : [];
+      const clusterA = batchClusters.find(c => resolveClusterTier(c) === 'A') || null;
+
       if (!updateData.clusterId || ['all', 'batch', 'common'].includes(String(updateData.clusterId).toLowerCase())) {
-        updateData.clusterId = null;
-        updateData.clusterNameSnapshot = '';
+        if (clusterA) {
+          updateData.clusterId = clusterA._id;
+          updateData.clusterNameSnapshot = clusterA.name;
+        } else {
+          updateData.clusterId = null;
+          updateData.clusterNameSnapshot = '';
+        }
       } else {
-        const cl = await Cluster.findById(updateData.clusterId).select('name').lean();
+        const cl = (batchClusters.length > 0
+          ? batchClusters.find(c => c._id.toString() === String(updateData.clusterId))
+          : await Cluster.findById(updateData.clusterId).select('name workloadType').lean());
         if (!cl) {
           return res.status(400).json({ message: 'Target cluster not found.' });
         }
+        if (clusterA && resolveClusterTier(cl) !== 'A') {
+          return res.status(400).json({
+            message: 'Tasks can only be allocated to Cluster A. SaRu AI automatically splits & schedules tasks for Cluster B.'
+          });
+        }
+        updateData.clusterId = cl._id;
         updateData.clusterNameSnapshot = cl.name;
+      }
+    }
+
+    if (updateData.workloadCategory !== undefined) {
+      if (!['regular_classroom', 'daily_wfh', 'sunday_workload', 'festival_holiday'].includes(updateData.workloadCategory)) {
+        delete updateData.workloadCategory;
       }
     }
 
@@ -354,6 +593,7 @@ const updateTask = async (req, res) => {
     });
 
     if (task) {
+      let saruAutoAllocation = null;
       if (effectiveStatus !== 'draft') {
         invalidateStudentAnalyticsCache();
         if (wasDraft) {
@@ -363,8 +603,19 @@ const updateTask = async (req, res) => {
             userName: req.user?.name || 'Mentor'
           });
         }
+        try {
+          saruAutoAllocation = await autoSyncClusterBWorkloadForPublishedTasks({
+            batchId: task.batchId,
+            tasks: [task],
+            actor: req.user
+          });
+        } catch (autoErr) {
+          console.warn('SaRu AI auto-allocation warning (updateTask):', autoErr.message);
+          saruAutoAllocation = { skipped: false, error: autoErr.message };
+        }
       }
-      res.json(task);
+      const taskObj = typeof task.toObject === 'function' ? task.toObject() : task;
+      res.json({ ...taskObj, saruAutoAllocation });
     } else {
       res.status(404).json({ message: 'Task not found' });
     }
@@ -391,7 +642,8 @@ const cloneTask = async (req, res) => {
       dueDate: rawDueDate,
       scheduledAt: rawScheduledAt,
       maxMarks: rawMaxMarks,
-      category: rawCategory
+      category: rawCategory,
+      isOptional: rawIsOptional
     } = req.body || {};
 
     const targetBatchId = rawBatchId || source.batchId;
@@ -451,6 +703,10 @@ const cloneTask = async (req, res) => {
       });
     }
 
+    const effectiveWorkloadCat = (req.body?.workloadCategory && ['regular_classroom', 'daily_wfh', 'sunday_workload', 'festival_holiday'].includes(req.body.workloadCategory))
+      ? req.body.workloadCategory
+      : (source.workloadCategory || undefined);
+
     const cloned = await Task.create({
       title: finalTitle.slice(0, 100),
       description: source.description || '',
@@ -458,6 +714,7 @@ const cloneTask = async (req, res) => {
       fileUrl: source.fileUrl || '',
       linkUrl: source.linkUrl || '',
       category: rawCategory || source.category || 'General',
+      ...(effectiveWorkloadCat ? { workloadCategory: effectiveWorkloadCat } : {}),
       dueDate: parsedDue,
       maxMarks: Number(rawMaxMarks) > 0 ? Number(rawMaxMarks) : (source.maxMarks || 10),
       status: normalizedStatus,
@@ -466,9 +723,11 @@ const cloneTask = async (req, res) => {
       clusterNameSnapshot,
       createdBy: req.user._id,
       scheduledAt: rawScheduledAt !== undefined ? parseToUTC(rawScheduledAt) : (source.scheduledAt || null),
+      isOptional: rawIsOptional !== undefined ? toBoolFlag(rawIsOptional) : Boolean(source.isOptional),
       requiredLinks: Array.isArray(source.requiredLinks) ? source.requiredLinks : []
     });
 
+    let saruAutoAllocation = null;
     if (normalizedStatus !== 'draft') {
       invalidateStudentAnalyticsCache();
       await emitPublishedTaskNotifications({
@@ -476,13 +735,26 @@ const cloneTask = async (req, res) => {
         batchId: cloned.batchId,
         userName: req.user?.name || 'Mentor'
       });
+      try {
+        saruAutoAllocation = await autoSyncClusterBWorkloadForPublishedTasks({
+          batchId: cloned.batchId,
+          tasks: [cloned],
+          actor: req.user
+        });
+      } catch (autoErr) {
+        console.warn('SaRu AI auto-allocation warning (cloneTask):', autoErr.message);
+        saruAutoAllocation = { skipped: false, error: autoErr.message };
+      }
     }
 
     const populated = await Task.findById(cloned._id)
       .populate('batchId', 'batchName')
       .populate('clusterId', 'name color isDeleted')
       .lean();
-    res.status(201).json(populated || cloned);
+    res.status(201).json({
+      ...(populated || cloned.toObject()),
+      saruAutoAllocation
+    });
   } catch (error) {
     res.status(400).json({ message: error.message });
   }
@@ -496,12 +768,147 @@ const deleteTask = async (req, res) => {
     const task = await Task.findById(req.params.id);
 
     if (task) {
-      await task.deleteOne();
+      const StudentTaskAllocation = require('../models/StudentTaskAllocation');
+      await Promise.all([
+        task.deleteOne(),
+        StudentTaskAllocation.updateMany(
+          { taskId: task._id, status: 'active' },
+          {
+            $set: {
+              status: 'removed',
+              removedAt: new Date(),
+              removedBy: req.user?._id || null,
+              overrideReason: 'Source task deleted'
+            }
+          }
+        )
+      ]);
       invalidateStudentAnalyticsCache();
       res.json({ message: 'Task removed' });
     } else {
       res.status(404).json({ message: 'Task not found' });
     }
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Bulk delete normal tasks and/or Cluster B % load allocations
+// @route   POST /api/tasks/bulk-delete
+// @access  Private (Mentor/Admin)
+const bulkDeleteTasks = async (req, res) => {
+  try {
+    const mongoose = require('mongoose');
+    const Batch = require('../models/Batch');
+    const StudentTaskAllocation = require('../models/StudentTaskAllocation');
+
+    const rawTaskIds = Array.isArray(req.body?.taskIds) ? req.body.taskIds : [];
+    const rawClusterBItems = Array.isArray(req.body?.clusterBLoadItems) ? req.body.clusterBLoadItems : [];
+
+    const validTaskIds = Array.from(
+      new Set(rawTaskIds.map(id => String(id || '').trim()).filter(id => mongoose.Types.ObjectId.isValid(id)))
+    );
+
+    const validClusterBItems = rawClusterBItems
+      .map(item => ({
+        sourceTaskId: String(item?.sourceTaskId || '').trim(),
+        approvedWorkloadPercent: Number(item?.approvedWorkloadPercent),
+        batchId: item?.batchId ? String(item.batchId).trim() : null
+      }))
+      .filter(
+        item =>
+          mongoose.Types.ObjectId.isValid(item.sourceTaskId) &&
+          [100, 75, 50, 25].includes(item.approvedWorkloadPercent)
+      );
+
+    if (validTaskIds.length === 0 && validClusterBItems.length === 0) {
+      return res.status(400).json({ message: 'Select at least one task or Cluster B load to delete.' });
+    }
+
+    let allowedBatchIdStrings = null;
+    if (req.user.role === 'mentor') {
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      })
+        .select('_id')
+        .lean();
+      allowedBatchIdStrings = new Set(mentorBatches.map(b => b._id.toString()));
+    }
+
+    let deletedTasksCount = 0;
+    if (validTaskIds.length > 0) {
+      const taskQuery = { _id: { $in: validTaskIds } };
+      if (allowedBatchIdStrings) {
+        taskQuery.batchId = { $in: Array.from(allowedBatchIdStrings) };
+      }
+      const targetTasks = await Task.find(taskQuery).select('_id').lean();
+      const targetIds = targetTasks.map(t => t._id);
+      if (targetIds.length > 0) {
+        const delRes = await Task.deleteMany({ _id: { $in: targetIds } });
+        deletedTasksCount = delRes.deletedCount || 0;
+        await StudentTaskAllocation.updateMany(
+          { taskId: { $in: targetIds }, status: 'active' },
+          {
+            $set: {
+              status: 'removed',
+              removedAt: new Date(),
+              removedBy: req.user._id,
+              overrideReason: 'Bulk task deletion'
+            }
+          }
+        );
+      }
+    }
+
+    let removedClusterBAllocationsCount = 0;
+    let removedClusterBGroupsCount = 0;
+    const now = new Date();
+    for (const item of validClusterBItems) {
+      if (allowedBatchIdStrings && item.batchId && !allowedBatchIdStrings.has(item.batchId)) {
+        continue;
+      }
+      const allocFilter = {
+        taskId: item.sourceTaskId,
+        approvedWorkloadPercent: item.approvedWorkloadPercent,
+        status: 'active'
+      };
+      if (item.batchId && mongoose.Types.ObjectId.isValid(item.batchId)) {
+        allocFilter.batchId = item.batchId;
+      } else if (allowedBatchIdStrings) {
+        allocFilter.batchId = { $in: Array.from(allowedBatchIdStrings) };
+      }
+      const updRes = await StudentTaskAllocation.updateMany(allocFilter, {
+        $set: {
+          status: 'removed',
+          removedAt: now,
+          removedBy: req.user._id,
+          overrideReason: 'Deleted Cluster B load from Task Management'
+        },
+        $push: {
+          history: {
+            action: 'manual_removed',
+            source: 'manual_mentor',
+            actorId: req.user._id,
+            actorName: req.user.name || 'Mentor',
+            reason: 'Deleted Cluster B load from Task Management',
+            at: now
+          }
+        }
+      });
+      if ((updRes.modifiedCount || 0) > 0) {
+        removedClusterBGroupsCount += 1;
+        removedClusterBAllocationsCount += updRes.modifiedCount || 0;
+      }
+    }
+
+    invalidateStudentAnalyticsCache();
+    res.json({
+      success: true,
+      deletedTasksCount,
+      removedClusterBGroupsCount,
+      removedClusterBAllocationsCount,
+      message: `Deleted ${deletedTasksCount} task(s) and cleared ${removedClusterBGroupsCount} Cluster B load group(s).`
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -559,8 +966,8 @@ const getBatchTrackerData = async (req, res) => {
     const [enrollments, rawTasks, rawLeetcodeProblems, batchClusters] = await Promise.all([
       Enrollment.find(enrollFilter)
         .populate('studentId', 'name rollNumber email')
-        .populate('clusterId', 'name color isDeleted')
-        .select('studentId clusterId clusterNameSnapshot')
+        .populate('clusterId', 'name color workloadType isDeleted')
+        .select('studentId batchId clusterId clusterNameSnapshot')
         .lean(),
       Task.find(taskQuery)
         .populate('clusterId', 'name color isDeleted')
@@ -607,14 +1014,19 @@ const getBatchTrackerData = async (req, res) => {
     ]);
 
     if (req.user.role === 'student') {
-      const memberships = await ClusterMembership.find({ studentId: req.user._id, batchId }).lean();
+      const [memberships, allocationCtx] = await Promise.all([
+        ClusterMembership.find({ studentId: req.user._id, batchId }).lean(),
+        loadStudentAllocationVisibilityContext({ studentId: req.user._id, batchIds: [batchId] })
+      ]);
       const mySubs = submissions.filter(s => s.studentId.toString() === req.user._id.toString()).map(s => s.taskId);
       const myLcSubs = leetcodeSubmissions.filter(s => s.studentId.toString() === req.user._id.toString()).map(s => s.problemId);
       tasks = filterTasksForStudentClusters({
         tasks,
         enrollments,
         memberships,
-        submittedTaskIds: mySubs
+        submittedTaskIds: mySubs,
+        studentTaskAllocations: allocationCtx.studentTaskAllocations,
+        managedTaskIdsByBatch: allocationCtx.managedTaskIdsByBatch
       });
       leetcodeProblems = filterTasksForStudentClusters({
         tasks: leetcodeProblems,
@@ -762,6 +1174,22 @@ const parseGoogleSheet = async (req, res) => {
   }
 };
 
+// @desc    Parse Google Sheet of bulk Coding Questions, Test Cases & Expected TC/SC
+// @route   POST /api/tasks/parse-coding-gsheet
+// @access  Private (Mentor/Admin)
+const parseCodingGoogleSheetEndpoint = async (req, res) => {
+  try {
+    const { sheetUrl } = req.body || {};
+    if (!sheetUrl || typeof sheetUrl !== 'string' || !sheetUrl.trim()) {
+      return res.status(400).json({ message: 'Google Sheet URL is required.' });
+    }
+    const parsed = await parseCodingGoogleSheet(sheetUrl.trim());
+    res.json(parsed);
+  } catch (error) {
+    res.status(400).json({ message: error.message || 'Failed to parse Coding Google Sheet.' });
+  }
+};
+
 // @desc    Bulk create and schedule multiple tasks for a batch
 // @route   POST /api/tasks/bulk
 // @access  Private (Mentor/Admin)
@@ -779,10 +1207,11 @@ const bulkCreateTasks = async (req, res) => {
     }
 
     const Batch = require('../models/Batch');
-    const batch = await Batch.findById(batchId).select('mentorId mentors batchName').lean();
+    const batch = await Batch.findById(batchId).select('mentorId mentors batchName festivalDates').lean();
     if (!batch) {
       return res.status(404).json({ message: 'Batch not found.' });
     }
+    const festivalDateSet = buildFestivalDateSet(batch.festivalDates);
 
     if (req.user.role === 'mentor') {
       const uid = req.user._id.toString();
@@ -794,15 +1223,17 @@ const bulkCreateTasks = async (req, res) => {
     }
 
     const validCategories = ['CW', 'HW', 'General', 'Project'];
-    const validTypes = ['text', 'file', 'link'];
+    const validTypes = ['text', 'file', 'link', 'coding'];
 
-    const batchClusters = await Cluster.find({ batchId, isDeleted: false }).select('_id name').lean();
+    const batchClusters = await Cluster.find({ batchId, isDeleted: false }).select('_id name workloadType').lean();
     const clusterById = new Map(batchClusters.map(c => [c._id.toString(), c]));
     const clusterByName = new Map(batchClusters.map(c => [c.name.trim().toLowerCase(), c]));
+    const clusterA = batchClusters.find(c => resolveClusterTier(c) === 'A') || null;
 
-    const resolvedDefaultCluster = (defaultClusterId && defaultClusterId !== 'all' && defaultClusterId !== 'batch')
-      ? clusterById.get(defaultClusterId.toString()) || null
-      : null;
+    const resolvedDefaultCluster = clusterA
+      || ((defaultClusterId && defaultClusterId !== 'all' && defaultClusterId !== 'batch')
+        ? clusterById.get(defaultClusterId.toString()) || null
+        : null);
 
     const defaultStatus = batchStatus === 'draft' ? 'draft' : 'published';
     const docsToInsert = [];
@@ -862,24 +1293,43 @@ const bulkCreateTasks = async (req, res) => {
       if (item.clusterId !== undefined && item.clusterId !== null && String(item.clusterId).trim() !== '') {
         const cid = String(item.clusterId).trim().toLowerCase();
         if (cid === 'all' || cid === 'batch' || cid === 'common') {
-          rowCluster = null;
+          rowCluster = clusterA || null;
         } else {
           rowCluster = clusterById.get(item.clusterId.toString()) || rowCluster;
         }
       } else if (item.clusterName && String(item.clusterName).trim()) {
         const key = String(item.clusterName).trim().toLowerCase();
         if (key === 'all' || key === 'batch' || key === 'all clusters' || key === 'common') {
-          rowCluster = null;
+          rowCluster = clusterA || null;
         } else {
           rowCluster = clusterByName.get(key) || rowCluster;
         }
       }
+      if (clusterA) {
+        if (rowCluster && resolveClusterTier(rowCluster) !== 'A') {
+          errors.push(`Row ${index + 1} ("${title}"): Tasks can only be allocated to Cluster A. SaRu AI automatically splits to Cluster B.`);
+          return;
+        }
+        rowCluster = clusterA;
+      }
+
+      const rawWorkloadCat = (item.workloadCategory || '').toString().trim();
+      const matchedWorkloadCat = (rawWorkloadCat && rawWorkloadCat !== 'auto' && WORKLOAD_CATEGORIES.includes(rawWorkloadCat))
+        ? rawWorkloadCat
+        : inferTaskWorkloadCategory({
+            title,
+            category: matchedCat,
+            scheduledAt: parsedSched,
+            dueDate: (parsedDue && !isNaN(parsedDue.getTime())) ? parsedDue : null
+          }, festivalDateSet);
 
       const payload = {
         title,
         description: (item.description || '').toString().trim(),
         taskType: matchedType,
+        ...(matchedType === 'coding' ? { codingSpec: sanitizeCodingSpecInput(item.codingSpec) } : {}),
         category: matchedCat,
+        workloadCategory: matchedWorkloadCat,
         fileUrl: item.fileUrl || '',
         linkUrl: item.linkUrl || '',
         dueDate: (parsedDue && !isNaN(parsedDue.getTime())) ? parsedDue : null,
@@ -890,6 +1340,7 @@ const bulkCreateTasks = async (req, res) => {
         clusterNameSnapshot: rowCluster ? rowCluster.name : '',
         createdBy: req.user._id,
         scheduledAt: parsedSched,
+        isOptional: item.isOptional !== undefined ? toBoolFlag(item.isOptional) : toBoolFlag(req.body?.defaultIsOptional),
         requiredLinks: reqLinks
       };
 
@@ -919,6 +1370,7 @@ const bulkCreateTasks = async (req, res) => {
     const allSavedTasks = [...insertedTasks, ...updatedTasks];
     const publishedTasks = allSavedTasks.filter(t => t.status !== 'draft');
 
+    let saruAutoAllocation = null;
     if (publishedTasks.length > 0) {
       invalidateStudentAnalyticsCache();
       await emitPublishedTaskNotifications({
@@ -926,6 +1378,16 @@ const bulkCreateTasks = async (req, res) => {
         batchId,
         userName: req.user?.name || 'Mentor'
       });
+      try {
+        saruAutoAllocation = await autoSyncClusterBWorkloadForPublishedTasks({
+          batchId,
+          tasks: publishedTasks,
+          actor: req.user
+        });
+      } catch (autoErr) {
+        console.warn('SaRu AI auto-allocation warning (bulkCreateTasks):', autoErr.message);
+        saruAutoAllocation = { skipped: false, error: autoErr.message };
+      }
     }
 
     res.status(201).json({
@@ -937,7 +1399,8 @@ const bulkCreateTasks = async (req, res) => {
       publishedCount: publishedTasks.length,
       skippedCount: errors.length,
       errors,
-      tasks: allSavedTasks
+      tasks: allSavedTasks,
+      saruAutoAllocation
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -1040,6 +1503,133 @@ const getTaskSequenceInfo = async (req, res) => {
   }
 };
 
+// @desc    Get active Cluster B % workload tasks grouped by (task, approvedWorkloadPercent)
+// @route   GET /api/tasks/cluster-b-loads
+// @access  Private (Mentor/Admin)
+const getClusterBScheduledLoads = async (req, res) => {
+  try {
+    const StudentTaskAllocation = require('../models/StudentTaskAllocation');
+    const Batch = require('../models/Batch');
+    const { batchId } = req.query;
+
+    const allocQuery = {
+      status: 'active',
+      approvedWorkloadPercent: { $in: [100, 75, 50, 25] }
+    };
+
+    if (batchId && batchId !== 'all') {
+      allocQuery.batchId = batchId;
+    } else if (req.user.role === 'mentor') {
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      }).select('_id').lean();
+      allocQuery.batchId = { $in: mentorBatches.map(b => b._id) };
+    }
+
+    const allocations = await StudentTaskAllocation.find(allocQuery)
+      .populate(
+        'taskId',
+        'title description taskType category workloadCategory fileUrl linkUrl dueDate scheduledAt maxMarks status batchId clusterId clusterNameSnapshot isOptional requiredLinks createdAt'
+      )
+      .populate('batchId', 'batchName')
+      .populate('clusterId', 'name color isDeleted')
+      .populate('studentId', 'name rollNumber')
+      .lean();
+
+    const groupedMap = new Map();
+
+    for (const alloc of allocations) {
+      const srcTask = alloc.taskId && typeof alloc.taskId === 'object' ? alloc.taskId : null;
+      if (!srcTask || !srcTask._id || srcTask.status === 'draft') continue;
+
+      const pct = [100, 75, 50, 25].includes(Number(alloc.approvedWorkloadPercent))
+        ? Number(alloc.approvedWorkloadPercent)
+        : 100;
+      const bIdStr = normalizeIdStr(alloc.batchId);
+      const tIdStr = normalizeIdStr(srcTask._id);
+      const key = `${bIdStr}:${tIdStr}:${pct}`;
+
+      const effSched = alloc.scheduledAt || srcTask.scheduledAt || null;
+      const effDue = alloc.dueDate || srcTask.dueDate || null;
+      const uniqueTitle = alloc.taskTitleSnapshot || formatClusterBTaskTitle(srcTask.title, pct);
+
+      let entry = groupedMap.get(key);
+      if (!entry) {
+        const suffixDigit = CLUSTER_B_TITLE_SUFFIX_BY_PERCENT[pct] || '';
+        const clusterObj = (alloc.clusterId && typeof alloc.clusterId === 'object' && !alloc.clusterId.isDeleted)
+          ? alloc.clusterId
+          : null;
+        entry = {
+          _id: `cb_${tIdStr}_${pct}`,
+          sourceTaskId: tIdStr,
+          isClusterBLoad: true,
+          approvedWorkloadPercent: pct,
+          tierSuffixDigit: suffixDigit,
+          title: uniqueTitle,
+          baseTitle: srcTask.title,
+          description: srcTask.description || '',
+          taskType: srcTask.taskType || 'text',
+          category: srcTask.category || alloc.taskCategorySnapshot || 'General',
+          workloadCategory: alloc.workloadCategory || srcTask.workloadCategory || 'regular_classroom',
+          fileUrl: srcTask.fileUrl || '',
+          linkUrl: srcTask.linkUrl || '',
+          maxMarks: Number(srcTask.maxMarks ?? 10) || 10,
+          status: 'published',
+          isOptional: Boolean(srcTask.isOptional),
+          requiredLinks: Array.isArray(srcTask.requiredLinks) ? srcTask.requiredLinks : [],
+          batchId: (alloc.batchId && typeof alloc.batchId === 'object') ? alloc.batchId : { _id: alloc.batchId, batchName: 'Batch' },
+          clusterId: clusterObj || null,
+          clusterNameSnapshot: clusterObj?.name || alloc.clusterNameSnapshot || 'Cluster B',
+          scheduledAt: effSched,
+          dueDate: effDue,
+          createdAt: alloc.allocatedAt || srcTask.createdAt,
+          allocationSource: alloc.allocationSource || 'saru_ai',
+          assignedStudents: [],
+          studentCount: 0
+        };
+        groupedMap.set(key, entry);
+      } else {
+        if (effSched) {
+          const effMs = new Date(effSched).getTime();
+          const curMs = entry.scheduledAt ? new Date(entry.scheduledAt).getTime() : NaN;
+          if (!Number.isFinite(curMs) || effMs < curMs) {
+            entry.scheduledAt = effSched;
+          }
+        }
+        if (effDue) {
+          const dueMs = new Date(effDue).getTime();
+          const curDueMs = entry.dueDate ? new Date(entry.dueDate).getTime() : NaN;
+          if (!Number.isFinite(curDueMs) || dueMs > curDueMs) {
+            entry.dueDate = effDue;
+          }
+        }
+      }
+
+      if (alloc.studentId) {
+        entry.assignedStudents.push({
+          _id: normalizeIdStr(alloc.studentId),
+          name: alloc.studentId?.name || 'Student',
+          rollNumber: alloc.studentId?.rollNumber || '',
+          scheduledAt: effSched,
+          dueDate: effDue
+        });
+        entry.studentCount = entry.assignedStudents.length;
+      }
+    }
+
+    const loads = Array.from(groupedMap.values()).sort((a, b) => {
+      const aMs = new Date(a.scheduledAt || a.createdAt || 0).getTime() || 0;
+      const bMs = new Date(b.scheduledAt || b.createdAt || 0).getTime() || 0;
+      if (aMs !== bMs) return bMs - aMs;
+      return b.approvedWorkloadPercent - a.approvedWorkloadPercent;
+    });
+
+    res.json({ loads });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   createTask,
   getTasks,
@@ -1047,9 +1637,12 @@ module.exports = {
   updateTask,
   cloneTask,
   deleteTask,
+  bulkDeleteTasks,
   getBatchTrackerData,
   toggleTaskSubmission,
   parseGoogleSheet,
+  parseCodingGoogleSheetEndpoint,
   bulkCreateTasks,
-  getTaskSequenceInfo
+  getTaskSequenceInfo,
+  getClusterBScheduledLoads
 };

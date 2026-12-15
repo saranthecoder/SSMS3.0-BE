@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const ShopItem = require('../models/ShopItem');
 const GamificationEvent = require('../models/GamificationEvent');
@@ -10,6 +11,8 @@ const {
   SPIN_WHEEL_SEGMENTS, ALL_TITLES, ALL_BORDERS,
   CODING_STREAK_MILESTONES, ATTENDANCE_MILESTONES
 } = require('../utils/gamification');
+const { MYSTERY_BOX_PRICES, SPIN_TICKET_PRICE } = require('../utils/gamificationCatalog');
+const { recordBankTransaction, depositCoinsToAdminBank, buildBankFrozenMessage, assertStudentBankSpendAllowed } = require('../utils/bankHelper');
 
 const getISTDateStr = (date = new Date()) => {
   const options = { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' };
@@ -52,6 +55,10 @@ const getGamificationStatus = async (req, res) => {
 
     res.json({
       coins: user.coins || 0,
+      bankVaultBalance: user.bankVaultBalance || 0,
+      isBankFrozen: Boolean(user.isBankFrozen),
+      bankFrozenReason: user.bankFrozenReason || '',
+      bankFrozenAt: user.bankFrozenAt || null,
       points: user.points || 0,
       level: levelStats.level,
       league: league.name,
@@ -68,6 +75,7 @@ const getGamificationStatus = async (req, res) => {
       unlockedBorders: user.unlockedBorders || [],
       unlockedTitles: user.unlockedTitles || [],
       unlockedThemes: user.unlockedThemes?.length ? user.unlockedThemes : ['Emerald'],
+      unlockedEffects: user.unlockedEffects || [],
       unlockedNamecolors: user.unlockedNamecolors || [],
       unlockedPets: user.unlockedPets || [],
       badges: user.badges || [],
@@ -79,6 +87,9 @@ const getGamificationStatus = async (req, res) => {
       totalProblemsSolved: user.totalProblemsSolved || user.totalLeetcodeSubmissions || 0,
       treasureChests: (user.treasureChests || []).filter(c => !c.opened),
       spinTickets: user.spinTickets || 0,
+      spinTicketPrice: SPIN_TICKET_PRICE,
+      mysteryBoxPrices: MYSTERY_BOX_PRICES,
+      spinSegments: SPIN_WHEEL_SEGMENTS.map(s => ({ label: s.label, color: s.color })),
       canClaimDailyLogin: (user.role === 'admin' || user.role === 'mentor') ? true : !isSameDay(user.lastLoginReward, new Date()),
       hasCheckedInToday,
       canSpin: (user.role === 'admin' || user.role === 'mentor') ? true : (!isSameDay(user.lastDailySpinDate, new Date()) || (user.spinTickets || 0) > 0),
@@ -179,14 +190,26 @@ const claimDailyLogin = async (req, res) => {
     await user.save();
 
     // Audit log
-    await GamificationEvent.create({
-      userId: user._id,
-      eventType: 'daily_login',
-      coinsChange: coinsAwarded,
-      xpChange: xpResult.actual,
-      reason: `Day ${user.dailyLoginStreak} login reward`,
-      metadata: { streak: user.dailyLoginStreak, dayIndex }
-    });
+    await Promise.all([
+      GamificationEvent.create({
+        userId: user._id,
+        eventType: 'daily_login',
+        coinsChange: coinsAwarded,
+        xpChange: xpResult.actual,
+        reason: `Day ${user.dailyLoginStreak} login reward`,
+        metadata: { streak: user.dailyLoginStreak, dayIndex }
+      }),
+      recordBankTransaction({
+        userId: user._id,
+        accountType: isAdmin ? 'mentor' : 'student',
+        direction: 'credit',
+        category: 'daily_reward',
+        amount: coinsAwarded,
+        balanceAfter: user.coins || 0,
+        counterpartyName: 'SRSMS Daily Attendance Bonus',
+        description: `Daily login reward Day ${user.dailyLoginStreak}${hasCheckedInToday ? ' (+ Attendance Bonus)' : ''}`
+      })
+    ]);
 
     res.json({
       success: true,
@@ -269,29 +292,47 @@ const dailySpin = async (req, res) => {
     }
 
     const result = spinWheel();
-    let coinsWon = 0, xpWon = 0, ticketWon = 0;
+    let coinsWon = 0, xpWon = 0, ticketWon = 0, chestWon = null;
 
     if (result.reward.coins) {
-      coinsWon = awardCoinsWithCap(user, result.reward.coins, `Spin wheel: ${result.label}`);
+      coinsWon = awardCoinsWithCap(user, result.reward.coins, `Spin wheel: ${result.label}`, true);
     }
     if (result.reward.xp) {
-      xpWon = awardXPWithCap(user, result.reward.xp, `Spin wheel: ${result.label}`).actual;
+      xpWon = awardXPWithCap(user, result.reward.xp, `Spin wheel: ${result.label}`, true).actual;
     }
     if (result.reward.spinTicket) {
       user.spinTickets = (user.spinTickets || 0) + result.reward.spinTicket;
       ticketWon = result.reward.spinTicket;
     }
+    if (result.reward.chest) {
+      user.treasureChests.push({ type: result.reward.chest, earnedAt: now, opened: false });
+      chestWon = result.reward.chest;
+    }
 
     await user.save();
 
-    await GamificationEvent.create({
-      userId: user._id,
-      eventType: 'daily_spin',
-      coinsChange: coinsWon,
-      xpChange: xpWon,
-      reason: `Spin wheel: ${result.label}`,
-      metadata: { segmentIndex: result.segmentIndex, ticketWon }
-    });
+    await Promise.all([
+      GamificationEvent.create({
+        userId: user._id,
+        eventType: 'daily_spin',
+        coinsChange: coinsWon,
+        xpChange: xpWon,
+        reason: `Spin wheel: ${result.label}`,
+        metadata: { segmentIndex: result.segmentIndex, ticketWon, chestWon }
+      }),
+      coinsWon > 0
+        ? recordBankTransaction({
+            userId: user._id,
+            accountType: (user.role === 'admin' || user.role === 'mentor') ? 'mentor' : 'student',
+            direction: 'credit',
+            category: 'spin_reward',
+            amount: coinsWon,
+            balanceAfter: user.coins || 0,
+            counterpartyName: 'SRSMS Lucky Spin Wheel',
+            description: `Spin Wheel prize: ${result.label}`
+          })
+        : Promise.resolve()
+    ]);
 
     res.json({
       success: true,
@@ -300,9 +341,80 @@ const dailySpin = async (req, res) => {
       coinsWon,
       xpWon,
       ticketWon,
+      chestWon,
+      spinTickets: user.spinTickets || 0,
       totalCoins: user.coins,
       segments: SPIN_WHEEL_SEGMENTS.map(s => ({ label: s.label, color: s.color })),
-      canSpinAgain: (user.spinTickets || 0) > 0
+      canSpinAgain: (user.spinTickets || 0) > 0 || user.role === 'admin' || user.role === 'mentor'
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Purchase an extra Spin Wheel Ticket (coins collected go to Mentor account)
+// @route   POST /api/gamification/buy-spin-ticket
+const buySpinTicket = async (req, res) => {
+  try {
+    const qty = Math.min(10, Math.max(1, parseInt(req.body?.quantity, 10) || 1));
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const freezeCheck = assertStudentBankSpendAllowed(user);
+    if (!freezeCheck.allowed) {
+      return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
+    }
+
+    const isStaff = user.role === 'admin' || user.role === 'mentor';
+    const cost = isStaff ? 0 : SPIN_TICKET_PRICE * qty;
+
+    if (cost > 0 && (user.coins || 0) < cost) {
+      return res.status(400).json({ message: `Insufficient coins. Need ${cost.toLocaleString()} coins.` });
+    }
+
+    if (cost > 0) {
+      const updated = await User.findOneAndUpdate(
+        { _id: user._id, coins: { $gte: cost }, isBankFrozen: { $ne: true } },
+        { $inc: { coins: -cost, spinTickets: qty } },
+        { returnDocument: 'after' }
+      );
+      if (!updated) {
+        const fresh = await User.findById(user._id).select('role isBankFrozen bankFrozenReason').lean();
+        if (fresh?.role === 'student' && fresh?.isBankFrozen) {
+          return res.status(403).json({ message: buildBankFrozenMessage(fresh), bankFrozen: true });
+        }
+        return res.status(400).json({ message: `Insufficient coins. Need ${cost.toLocaleString()} coins.` });
+      }
+      user.coins = updated.coins;
+      user.spinTickets = updated.spinTickets;
+
+      await Promise.all([
+        GamificationEvent.create({
+          userId: user._id,
+          eventType: 'coins_spent',
+          coinsChange: -cost,
+          reason: `Purchased ${qty} Spin Ticket(s)`,
+          metadata: { quantity: qty }
+        }),
+        depositCoinsToAdminBank({
+          studentUser: user,
+          amount: cost,
+          studentCategory: 'spin_purchase',
+          studentDescription: `Purchased ${qty} Spin Wheel Ticket(s)`,
+          adminDescription: `Gamification Spin Ticket purchase by ${user.name}${user.rollNumber ? ` (${user.rollNumber})` : ''}`,
+          recordStudentDebit: true
+        })
+      ]);
+    } else {
+      user.spinTickets = (user.spinTickets || 0) + qty;
+      await user.save();
+    }
+
+    res.json({
+      success: true,
+      message: `Purchased ${qty} Spin Ticket(s)!`,
+      coins: user.coins,
+      spinTickets: user.spinTickets
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -337,13 +449,24 @@ const openChestEndpoint = async (req, res) => {
       }
     }
 
-    const chestType = user.treasureChests[actualIdx].type;
+    const chestDoc = user.treasureChests[actualIdx];
+    const chestType = chestDoc.type;
     const loot = openChest(chestType);
+
+    // Atomic mark-opened guard so rapid double-clicks cannot claim twice
+    const lockedChest = await User.findOneAndUpdate(
+      { _id: user._id, 'treasureChests._id': chestDoc._id, 'treasureChests.opened': false },
+      { $set: { 'treasureChests.$.opened': true } },
+      { returnDocument: 'after' }
+    );
+    if (!lockedChest) {
+      return res.status(409).json({ message: 'Chest already opened.' });
+    }
 
     user.treasureChests[actualIdx].opened = true;
 
-    const coinsAwarded = awardCoinsWithCap(user, loot.coins, `Opened ${chestType} chest`);
-    const xpResult = awardXPWithCap(user, loot.xp, `Opened ${chestType} chest`);
+    const coinsAwarded = awardCoinsWithCap(user, loot.coins, `Opened ${chestType} Mystery Box`, true);
+    const xpResult = awardXPWithCap(user, loot.xp, `Opened ${chestType} Mystery Box`, true);
 
     // Process rare item drops
     for (const item of loot.items) {
@@ -351,24 +474,23 @@ const openChestEndpoint = async (req, res) => {
         user.spinTickets = (user.spinTickets || 0) + 1;
       } else if (item.type === 'title') {
         const val = item.value || item.name;
-        if (!user.unlockedTitles.includes(val)) {
-          user.unlockedTitles.push(val);
-        }
+        if (!user.unlockedTitles.includes(val)) user.unlockedTitles.push(val);
       } else if (item.type === 'border') {
         const val = item.value || item.name;
-        if (!user.unlockedBorders.includes(val)) {
-          user.unlockedBorders.push(val);
-        }
+        if (!user.unlockedBorders.includes(val)) user.unlockedBorders.push(val);
       } else if (item.type === 'avatar') {
         const val = item.value || item.name;
-        if (!user.unlockedAvatars.includes(val)) {
-          user.unlockedAvatars.push(val);
-        }
+        if (!user.unlockedAvatars.includes(val)) user.unlockedAvatars.push(val);
       } else if (item.type === 'pet') {
         const val = item.value || item.name;
-        if (!user.unlockedPets.includes(val)) {
-          user.unlockedPets.push(val);
-        }
+        if (!user.unlockedPets.includes(val)) user.unlockedPets.push(val);
+      } else if (item.type === 'effect') {
+        const val = item.value || item.name;
+        if (!user.unlockedEffects) user.unlockedEffects = [];
+        if (!user.unlockedEffects.includes(val)) user.unlockedEffects.push(val);
+      } else if (item.type === 'theme') {
+        const val = item.value || item.name;
+        if (!user.unlockedThemes.includes(val)) user.unlockedThemes.push(val);
       } else if (item.type === 'badge') {
         const existing = (user.badges || []).find(b => b.name === item.name);
         if (!existing) {
@@ -384,14 +506,28 @@ const openChestEndpoint = async (req, res) => {
     checkAndAwardBadges(user);
     await user.save();
 
-    await GamificationEvent.create({
-      userId: user._id,
-      eventType: 'chest_opened',
-      coinsChange: coinsAwarded,
-      xpChange: xpResult.actual,
-      reason: `Opened ${chestType} chest`,
-      metadata: { chestType, loot }
-    });
+    await Promise.all([
+      GamificationEvent.create({
+        userId: user._id,
+        eventType: 'chest_opened',
+        coinsChange: coinsAwarded,
+        xpChange: xpResult.actual,
+        reason: `Opened ${chestType} Mystery Box`,
+        metadata: { chestType, loot }
+      }),
+      coinsAwarded > 0
+        ? recordBankTransaction({
+            userId: user._id,
+            accountType: (user.role === 'admin' || user.role === 'mentor') ? 'mentor' : 'student',
+            direction: 'credit',
+            category: 'chest_reward',
+            amount: coinsAwarded,
+            balanceAfter: user.coins || 0,
+            counterpartyName: `SRSMS ${chestType} Mystery Box`,
+            description: `Opened ${chestType} Mystery Box (+${coinsAwarded} Coins, +${xpResult.actual} XP)`
+          })
+        : Promise.resolve()
+    ]);
 
     res.json({
       success: true,
@@ -408,7 +544,7 @@ const openChestEndpoint = async (req, res) => {
   }
 };
 
-// @desc    Buy a treasure chest
+// @desc    Buy a treasure chest / Mystery Box (coins deposited into Mentor account)
 // @route   POST /api/gamification/buy-chest
 const buyChestEndpoint = async (req, res) => {
   try {
@@ -416,37 +552,68 @@ const buyChestEndpoint = async (req, res) => {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
 
-    const prices = {
-      Bronze: 100,
-      Silver: 500,
-      Gold: 1500,
-      Legendary: 5000
-    };
+    const freezeCheck = assertStudentBankSpendAllowed(user);
+    if (!freezeCheck.allowed) {
+      return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
+    }
 
-    const cost = (user.role === 'admin' || user.role === 'mentor') ? 0 : prices[chestType];
-    if (!cost && cost !== 0) {
+    const isStaff = user.role === 'admin' || user.role === 'mentor';
+    const basePrice = MYSTERY_BOX_PRICES[chestType];
+    if (basePrice === undefined) {
       return res.status(400).json({ message: 'Invalid chest type' });
     }
+    const cost = isStaff ? 0 : basePrice;
 
-    if (user.coins < cost) {
-      return res.status(400).json({ message: `Insufficient coins. Need ${cost} coins.` });
+    if ((user.coins || 0) < cost) {
+      return res.status(400).json({ message: `Insufficient coins. Need ${cost.toLocaleString()} coins.` });
     }
 
-    user.coins -= cost;
-    user.treasureChests.push({ type: chestType, earnedAt: new Date(), opened: false });
-    await user.save();
+    const chestObj = { type: chestType, earnedAt: new Date(), opened: false };
+    const updatedUser = await User.findOneAndUpdate(
+      cost > 0 ? { _id: user._id, coins: { $gte: cost }, isBankFrozen: { $ne: true } } : { _id: user._id },
+      {
+        ...(cost > 0 ? { $inc: { coins: -cost } } : {}),
+        $push: { treasureChests: chestObj }
+      },
+      { returnDocument: 'after' }
+    );
+    if (!updatedUser) {
+      const fresh = await User.findById(user._id).select('role isBankFrozen bankFrozenReason').lean();
+      if (fresh?.role === 'student' && fresh?.isBankFrozen) {
+        return res.status(403).json({ message: buildBankFrozenMessage(fresh), bankFrozen: true });
+      }
+      return res.status(400).json({ message: `Insufficient coins. Need ${cost.toLocaleString()} coins.` });
+    }
 
-    await GamificationEvent.create({
-      userId: user._id,
-      eventType: 'coins_spent',
-      coinsChange: -cost,
-      reason: `Purchased ${chestType} Chest`,
-      metadata: { chestType }
-    });
+    user.coins = updatedUser.coins;
+    user.treasureChests = updatedUser.treasureChests;
+
+    const logTasks = [
+      GamificationEvent.create({
+        userId: user._id,
+        eventType: 'coins_spent',
+        coinsChange: -cost,
+        reason: `Purchased ${chestType} Mystery Box`,
+        metadata: { chestType }
+      })
+    ];
+    if (cost > 0) {
+      logTasks.push(
+        depositCoinsToAdminBank({
+          studentUser: user,
+          amount: cost,
+          studentCategory: 'chest_purchase',
+          studentDescription: `Purchased ${chestType} Mystery Box`,
+          adminDescription: `Gamification ${chestType} Mystery Box purchase by ${user.name}${user.rollNumber ? ` (${user.rollNumber})` : ''}`,
+          recordStudentDebit: true
+        })
+      );
+    }
+    await Promise.all(logTasks);
 
     res.json({
       success: true,
-      message: `Successfully purchased a ${chestType} Chest!`,
+      message: `Successfully purchased a ${chestType} Mystery Box!`,
       coins: user.coins,
       chestsCount: user.treasureChests.filter(c => !c.opened).length
     });
@@ -582,6 +749,11 @@ const unlockShopItem = async (req, res) => {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
 
+    const freezeCheck = assertStudentBankSpendAllowed(user);
+    if (!freezeCheck.allowed) {
+      return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
+    }
+
     const isAdmin = user.role === 'admin' || user.role === 'mentor';
 
     // Verify achievement requirement
@@ -614,29 +786,65 @@ const unlockShopItem = async (req, res) => {
       return res.status(400).json({ message: `Requires Level ${item.requiredLevel}` });
     }
 
-    // Check coins
+    // Check coins and perform atomic unlock when cost > 0 to block freeze race conditions
     const cost = isAdmin ? 0 : item.cost;
     if ((user.coins || 0) < cost) {
       return res.status(400).json({ message: `Insufficient coins. Need ${cost}` });
     }
 
-    user.coins -= cost;
-    if (arrayKey) {
-      if (!user[arrayKey]) user[arrayKey] = [];
-      user[arrayKey].push(item.value);
+    if (cost > 0 && user.role === 'student') {
+      const deducted = await User.findOneAndUpdate(
+        { _id: user._id, coins: { $gte: cost }, isBankFrozen: { $ne: true } },
+        {
+          $inc: { coins: -cost },
+          ...(arrayKey ? { $addToSet: { [arrayKey]: item.value } } : {})
+        },
+        { returnDocument: 'after' }
+      );
+      if (!deducted) {
+        const fresh = await User.findById(user._id).select('role isBankFrozen bankFrozenReason').lean();
+        if (fresh?.role === 'student' && fresh?.isBankFrozen) {
+          return res.status(403).json({ message: buildBankFrozenMessage(fresh), bankFrozen: true });
+        }
+        return res.status(400).json({ message: `Insufficient coins. Need ${cost}` });
+      }
+      user.coins = deducted.coins;
+      if (arrayKey) user[arrayKey] = deducted[arrayKey];
+    } else {
+      user.coins -= cost;
+      if (arrayKey) {
+        if (!user[arrayKey]) user[arrayKey] = [];
+        user[arrayKey].push(item.value);
+      }
     }
 
-    addRewardHistory(user, 'purchase', -item.cost, `Bought ${item.name}`);
+    addRewardHistory(user, 'purchase', -cost, `Bought ${item.name}`);
     checkAndAwardBadges(user);
     await user.save();
 
-    await GamificationEvent.create({
-      userId: user._id,
-      eventType: 'item_purchased',
-      coinsChange: -item.cost,
-      reason: `Purchased ${item.name} (${item.category})`,
-      metadata: { itemId: item._id, category: item.category }
-    });
+    const postTasks = [
+      GamificationEvent.create({
+        userId: user._id,
+        eventType: 'item_purchased',
+        coinsChange: -cost,
+        reason: `Purchased ${item.name} (${item.category})`,
+        metadata: { itemId: item._id, category: item.category }
+      })
+    ];
+    if (cost > 0) {
+      postTasks.push(
+        depositCoinsToAdminBank({
+          studentUser: user,
+          amount: cost,
+          studentCategory: 'shop_purchase',
+          studentDescription: `Purchased ${item.name} (${item.category})`,
+          adminDescription: `Gamification Shop: ${item.name} (${item.category}) bought by ${user.name}${user.rollNumber ? ` (${user.rollNumber})` : ''}`,
+          referenceId: String(item._id),
+          recordStudentDebit: true
+        })
+      );
+    }
+    await Promise.all(postTasks);
 
     res.json({
       success: true,
@@ -669,11 +877,15 @@ const equipItem = async (req, res) => {
     const mapping = equipMap[category];
     if (!mapping) return res.status(400).json({ message: 'Invalid category' });
 
-    // Allow unequipping (empty value)
+    // Allow unequipping (empty value -> revert theme to Emerald starter)
     if (!value || value === '') {
-      user[mapping.field] = '';
+      user[mapping.field] = category === 'theme' ? 'Emerald' : '';
       await user.save();
-      return res.json({ success: true, message: `${category} unequipped` });
+      return res.json({
+        success: true,
+        message: category === 'theme' ? 'Reverted to Emerald starter theme' : `${category} unequipped`,
+        equipped: user[mapping.field]
+      });
     }
 
     // Special cases for Theme category: Emerald (default free) and Custom
@@ -697,10 +909,11 @@ const equipItem = async (req, res) => {
       }
     }
 
-    // Find the item in the database to verify if it is free or earned via achievements
+    // Find the item in the database (active items only) to verify if it is free or earned via achievements
     const mongoose = require('mongoose');
     const shopItem = await ShopItem.findOne({ 
-      category, 
+      category,
+      isActive: true,
       $or: [
         { value }, 
         { imageUrl: value },
@@ -742,12 +955,129 @@ const equipItem = async (req, res) => {
 //  MISSIONS
 // ════════════════════════════════════════════════
 
-// @desc    Get active missions for current user
-// @route   GET /api/gamification/missions
+// @desc    Get active missions / Daily Quests for current user (auto-seeds & tracks today's Daily Quests)
+// @route   GET /api/gamification/missions  OR  GET /api/gamification/daily-quests
+const ensureTodayDailyQuests = async (todayStr) => {
+  let quests = await WeeklyMission.find({ scope: 'daily', dayStr: todayStr, isActive: true }).lean();
+  if (quests.length > 0) return quests;
+
+  const dayStart = new Date(`${todayStr}T00:00:00+05:30`);
+  const dayEnd = new Date(`${todayStr}T23:59:59+05:30`);
+  const templates = [
+    {
+      questKey: 'daily_attendance',
+      title: 'Daily Check-In Hero',
+      description: 'Complete attendance check-in today.',
+      type: 'attend_classes',
+      target: 1,
+      reward: { coins: 250, xp: 100 }
+    },
+    {
+      questKey: 'daily_task',
+      title: 'Daily Task Finisher',
+      description: 'Submit at least 1 assignment task today.',
+      type: 'complete_tasks',
+      target: 1,
+      reward: { coins: 350, xp: 150 }
+    },
+    {
+      questKey: 'daily_leetcode',
+      title: 'LeetCode Grind',
+      description: 'Solve at least 1 LeetCode challenge today.',
+      type: 'solve_problems',
+      target: 1,
+      reward: { coins: 400, xp: 180 }
+    },
+    {
+      questKey: 'daily_spin',
+      title: 'Lucky Wheel Spinner',
+      description: 'Spin the Daily Spin Wheel today.',
+      type: 'custom',
+      target: 1,
+      reward: { coins: 150, xp: 80, chestType: 'Bronze' }
+    }
+  ];
+
+  const created = await WeeklyMission.insertMany(
+    templates.map(t => ({
+      ...t,
+      scope: 'daily',
+      dayStr: todayStr,
+      startDate: dayStart,
+      endDate: dayEnd,
+      isActive: true,
+      participants: []
+    }))
+  );
+  return created.map(doc => doc.toObject());
+};
+
+const getDailyQuestProgressMap = async (userId, todayStr) => {
+  const dayStart = new Date(`${todayStr}T00:00:00+05:30`);
+  const dayEnd = new Date(`${todayStr}T23:59:59+05:30`);
+  const Attendance = require('../models/Attendance');
+  const Submission = require('../models/Submission');
+  const LeetcodeSubmission = require('../models/LeetcodeSubmission');
+
+  const [userDoc, attCount, subCount, lcCount] = await Promise.all([
+    User.findById(userId).select('lastDailySpinDate role').lean(),
+    Attendance.countDocuments({ studentId: userId, dateStr: todayStr }),
+    Submission.countDocuments({ studentId: userId, createdAt: { $gte: dayStart, $lte: dayEnd } }),
+    LeetcodeSubmission.countDocuments({ studentId: userId, createdAt: { $gte: dayStart, $lte: dayEnd } })
+  ]);
+
+  const spunToday = isSameDay(userDoc?.lastDailySpinDate, new Date()) ? 1 : 0;
+  return {
+    daily_attendance: attCount > 0 ? 1 : 0,
+    daily_task: subCount > 0 ? 1 : 0,
+    daily_leetcode: lcCount > 0 ? 1 : 0,
+    daily_spin: spunToday,
+    isStaff: userDoc?.role === 'admin' || userDoc?.role === 'mentor'
+  };
+};
+
 const getMissions = async (req, res) => {
   try {
     const now = new Date();
-    const scope = req.query.scope || 'weekly';
+    const scope = req.query.scope || 'daily';
+
+    if (scope === 'daily') {
+      const todayStr = getISTDateStr(now);
+      const [quests, liveProgress] = await Promise.all([
+        ensureTodayDailyQuests(todayStr),
+        getDailyQuestProgressMap(req.user._id, todayStr)
+      ]);
+
+      const result = quests.map(m => {
+        const participant = (m.participants || []).find(p => p.userId?.toString() === req.user._id.toString());
+        const key = m.questKey || (
+          m.type === 'attend_classes' ? 'daily_attendance'
+            : m.type === 'complete_tasks' ? 'daily_task'
+              : m.type === 'solve_problems' ? 'daily_leetcode'
+                : 'daily_spin'
+        );
+        const computedProgress = liveProgress[key] || 0;
+        const effectiveProgress = Math.max(participant?.progress || 0, computedProgress);
+        const isCompleted = Boolean(participant?.completed) || effectiveProgress >= (m.target || 1) || liveProgress.isStaff;
+        return {
+          _id: m._id,
+          questKey: key,
+          title: m.title,
+          description: m.description,
+          type: m.type,
+          target: m.target,
+          reward: m.reward,
+          startDate: m.startDate,
+          endDate: m.endDate,
+          scope: m.scope,
+          progress: Math.min(m.target || 1, liveProgress.isStaff ? (m.target || 1) : effectiveProgress),
+          completed: isCompleted,
+          claimed: Boolean(participant?.claimed)
+        };
+      });
+
+      return res.json(result);
+    }
 
     const missions = await WeeklyMission.find({
       isActive: true,
@@ -756,7 +1086,6 @@ const getMissions = async (req, res) => {
       endDate: { $gte: now }
     }).lean();
 
-    // Attach user progress
     const result = missions.map(m => {
       const participant = (m.participants || []).find(p => p.userId?.toString() === req.user._id.toString());
       return {
@@ -781,36 +1110,68 @@ const getMissions = async (req, res) => {
   }
 };
 
-// @desc    Claim a completed mission reward
-// @route   POST /api/gamification/missions/:id/claim
+// @desc    Claim a completed mission or Daily Quest reward
+// @route   POST /api/gamification/missions/:id/claim  OR  POST /api/gamification/daily-quests/:id/claim
 const claimMissionReward = async (req, res) => {
   try {
     const mission = await WeeklyMission.findById(req.params.id);
-    if (!mission) return res.status(404).json({ message: 'Mission not found' });
+    if (!mission) return res.status(404).json({ message: 'Quest not found' });
 
-    const participant = mission.participants.find(p => p.userId.toString() === req.user._id.toString());
-    if (!participant || !participant.completed) {
-      return res.status(400).json({ message: 'Mission not completed' });
+    const userIdStr = String(req.user._id);
+    let participant = mission.participants.find(p => p.userId?.toString() === userIdStr);
+    if (participant?.claimed) {
+      return res.status(400).json({ message: 'Reward already claimed' });
     }
-    if (participant.claimed) {
-      return res.status(400).json({ message: 'Already claimed' });
+
+    if (mission.scope === 'daily') {
+      const todayStr = mission.dayStr || getISTDateStr();
+      const liveProgress = await getDailyQuestProgressMap(req.user._id, todayStr);
+      const key = mission.questKey || (
+        mission.type === 'attend_classes' ? 'daily_attendance'
+          : mission.type === 'complete_tasks' ? 'daily_task'
+            : mission.type === 'solve_problems' ? 'daily_leetcode'
+              : 'daily_spin'
+      );
+      const progressVal = liveProgress.isStaff ? (mission.target || 1) : (liveProgress[key] || 0);
+      if (progressVal < (mission.target || 1) && !participant?.completed) {
+        return res.status(400).json({ message: `Complete "${mission.title}" before claiming.` });
+      }
+      if (!participant) {
+        mission.participants.push({
+          userId: req.user._id,
+          progress: progressVal,
+          completed: true,
+          completedAt: new Date(),
+          claimed: false
+        });
+        participant = mission.participants[mission.participants.length - 1];
+      } else {
+        participant.progress = Math.max(participant.progress || 0, progressVal);
+        participant.completed = true;
+        participant.completedAt = participant.completedAt || new Date();
+      }
+    } else if (!participant || !participant.completed) {
+      return res.status(400).json({ message: 'Mission not completed' });
     }
 
     const user = await User.findById(req.user._id);
-    const reward = mission.reward;
+    if (!user) return res.status(404).json({ message: 'User not found' });
 
-    const coinsAwarded = awardCoinsWithCap(user, reward.coins || 0, `Mission: ${mission.title}`);
-    const xpResult = awardXPWithCap(user, reward.xp || 0, `Mission: ${mission.title}`);
+    const reward = mission.reward || {};
+    const coinsAwarded = awardCoinsWithCap(user, reward.coins || 0, `Quest Reward: ${mission.title}`, true);
+    const xpResult = awardXPWithCap(user, reward.xp || 0, `Quest Reward: ${mission.title}`, true);
 
     if (reward.badge && reward.badge.name) {
-      const exists = user.badges.find(b => b.name === reward.badge.name);
+      const exists = (user.badges || []).find(b => b.name === reward.badge.name);
       if (!exists) {
         user.badges.push({ ...reward.badge, unlockedAt: new Date() });
       }
     }
 
+    let chestAwarded = null;
     if (reward.chestType) {
       user.treasureChests.push({ type: reward.chestType, earnedAt: new Date(), opened: false });
+      chestAwarded = reward.chestType;
     }
 
     participant.claimed = true;
@@ -818,19 +1179,34 @@ const claimMissionReward = async (req, res) => {
     await user.save();
     await mission.save();
 
-    await GamificationEvent.create({
-      userId: user._id,
-      eventType: 'mission_completed',
-      coinsChange: coinsAwarded,
-      xpChange: xpResult.actual,
-      reason: `Completed mission: ${mission.title}`,
-      metadata: { missionId: mission._id }
-    });
+    await Promise.all([
+      GamificationEvent.create({
+        userId: user._id,
+        eventType: 'mission_completed',
+        coinsChange: coinsAwarded,
+        xpChange: xpResult.actual,
+        reason: `Completed quest: ${mission.title}`,
+        metadata: { missionId: mission._id, chestAwarded }
+      }),
+      coinsAwarded > 0
+        ? recordBankTransaction({
+            userId: user._id,
+            accountType: (user.role === 'admin' || user.role === 'mentor') ? 'mentor' : 'student',
+            direction: 'credit',
+            category: 'mission_reward',
+            amount: coinsAwarded,
+            balanceAfter: user.coins || 0,
+            counterpartyName: 'SRSMS Daily Quest Board',
+            description: `Claimed Daily Quest: ${mission.title} (+${coinsAwarded} Coins${chestAwarded ? `, +1 ${chestAwarded} Mystery Box` : ''})`
+          })
+        : Promise.resolve()
+    ]);
 
     res.json({
       success: true,
       coinsAwarded,
       xpAwarded: xpResult.actual,
+      chestAwarded,
       leveledUp: xpResult.leveledUp,
       totalCoins: user.coins
     });
@@ -989,7 +1365,12 @@ const setCustomAvatar = async (req, res) => {
 
 const getPublicStudentProfile = async (req, res) => {
   try {
-    const student = await User.findById(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Student not found' });
+    }
+    const student = await User.findById(req.params.id)
+      .select('name email role coins points equippedAvatar currentTitle profileBorder currentTheme currentNamecolor equippedPet equippedEffect badges codingStreak leetcodeStreak totalProblemsSolved totalLeetcodeSubmissions unlockedAvatars unlockedBorders unlockedTitles unlockedThemes unlockedEffects unlockedNamecolors unlockedPets')
+      .lean();
     if (!student) return res.status(404).json({ message: 'Student not found' });
 
     const levelStats = calculateLevel(student.points || 0);
@@ -1301,6 +1682,7 @@ module.exports = {
   getGamificationStatus,
   claimDailyLogin,
   dailySpin,
+  buySpinTicket,
   openChestEndpoint,
   buyChestEndpoint,
   getStreaks,

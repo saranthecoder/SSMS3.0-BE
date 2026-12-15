@@ -13,13 +13,69 @@ const taskSchema = new mongoose.Schema({
   },
   taskType: {
     type: String,
-    enum: ['text', 'file', 'link'],
+    enum: ['text', 'file', 'link', 'coding'],
     default: 'text'
+  },
+  codingSpec: {
+    difficulty: {
+      type: String,
+      enum: ['Easy', 'Medium', 'Hard'],
+      default: 'Medium'
+    },
+    allowedLanguages: {
+      type: [String],
+      default: ['python', 'cpp', 'java', 'c', 'javascript']
+    },
+    defaultLanguage: {
+      type: String,
+      default: 'python'
+    },
+    starterFiles: [{
+      filename: { type: String, required: true },
+      content: { type: String, default: '' },
+      language: { type: String, default: 'python' }
+    }],
+    expectedTimeComplexity: {
+      type: String,
+      default: 'O(N)'
+    },
+    expectedSpaceComplexity: {
+      type: String,
+      default: 'O(1)'
+    },
+    optimalApproach: {
+      type: String,
+      default: ''
+    },
+    constraints: {
+      type: String,
+      default: ''
+    },
+    timeLimitMs: {
+      type: Number,
+      default: 5000
+    },
+    memoryLimitKb: {
+      type: Number,
+      default: 262144
+    },
+    testCases: [{
+      input: { type: String, default: '' },
+      expectedOutput: { type: String, default: '' },
+      isSample: { type: Boolean, default: true },
+      explanation: { type: String, default: '' },
+      weight: { type: Number, default: 1 }
+    }]
   },
   category: {
     type: String,
     enum: ['CW', 'HW', 'General', 'Project'],
     default: 'General'
+  },
+  workloadCategory: {
+    type: String,
+    enum: ['regular_classroom', 'daily_wfh', 'sunday_workload', 'festival_holiday'],
+    default: 'regular_classroom'
   },
   fileUrl: {
     type: String
@@ -64,6 +120,10 @@ const taskSchema = new mongoose.Schema({
   },
   scheduledAt: {
     type: Date
+  },
+  isOptional: {
+    type: Boolean,
+    default: false
   },
   requiredLinks: [{
     label: { type: String, required: true },

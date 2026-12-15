@@ -108,7 +108,7 @@ class MentorGlobalBatchSimulator {
 
   getPanelName() {
     if (this.user?.role === 'admin') return 'SRAC 2.0';
-    if (this.user?.role === 'mentor') return 'SSMS - Saran Students Management System';
+    if (this.user?.role === 'mentor') return "SRSMS - SaRu Student's Management System";
     return this.selectedBatch?.panelName || '';
   }
 
@@ -179,11 +179,11 @@ async function runMentorAudit() {
     record(2, 'Mentor selects batch -> batch is activated', false, e.message);
   }
 
-  // Scenario 3: Fixed panel name for mentors is always SSMS - Saran Students Management System
+  // Scenario 3: Fixed panel name for mentors is always SRSMS - SaRu Student's Management System
   try {
     const panelName = sim.getPanelName();
-    const pass = panelName === 'SSMS - Saran Students Management System';
-    record(3, 'Fixed Mentor panel name -> SSMS - Saran Students Management System', pass,
+    const pass = panelName === "SRSMS - SaRu Student's Management System";
+    record(3, "Fixed Mentor panel name -> SRSMS - SaRu Student's Management System", pass,
       `Resolved panel name: "${panelName}"`);
   } catch (e) {
     record(3, 'Fixed Mentor panel name', false, e.message);

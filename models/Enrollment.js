@@ -28,6 +28,38 @@ const enrollmentSchema = new mongoose.Schema({
   clusterAssignedAt: {
     type: Date,
     default: null
+  },
+  clusterPreferences: {
+    workloadPercent: {
+      type: Number,
+      enum: [25, 50, 75, 100],
+      default: 100
+    },
+    excludeSundayWorkload: {
+      type: Boolean,
+      default: false
+    },
+    excludeFestivalWorkload: {
+      type: Boolean,
+      default: false
+    },
+    excludeDailyWfhWorkload: {
+      type: Boolean,
+      default: false
+    },
+    approvedAt: {
+      type: Date,
+      default: null
+    },
+    effectiveFromDateStr: {
+      type: String,
+      default: ''
+    },
+    approvedBy: {
+      type: mongoose.Schema.ObjectId,
+      ref: 'User',
+      default: null
+    }
   }
 }, {
   timestamps: true

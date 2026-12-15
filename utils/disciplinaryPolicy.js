@@ -1,7 +1,7 @@
 const { getISTDateStr, getPreviousDayISTDateStr } = require('./checkinEligibility');
 const { normalizeIdStr } = require('./clusterHelper');
 
-const DEFAULT_MAX_WARNINGS_BEFORE_BLOCK = 3;
+const DEFAULT_MAX_WARNINGS_BEFORE_BLOCK = 5;
 const DEFAULT_COIN_PENALTY_PERCENT = 50;
 
 const buildDefaultPolicyTemplate = () => ({
@@ -16,13 +16,13 @@ const buildDefaultPolicyTemplate = () => ({
   sections: [
     {
       title: '1. Warning Card System',
-      badge: '3rd Card = Block',
+      badge: '5th Card = Block',
       severity: 'warning',
       summary: 'Mentors may issue formal Warning Cards for misconduct, repeated late submissions, dress code breaches, or classroom indiscipline.',
       clauses: [
         'Each student starts with 0 active warning cards in good academic standing.',
-        'Warnings #1 and #2 remain active on your profile as formal notices while your panel stays open.',
-        'Receiving 3 active warning cards (i.e., upon the 3rd warning card) automatically places your student panel in BLOCKED mode.'
+        'Warnings #1 through #4 remain active on your profile as formal notices while your panel stays open.',
+        'Receiving 5 active warning cards (i.e., upon the 5th warning card) automatically places your student panel in BLOCKED mode.'
       ]
     },
     {
@@ -79,7 +79,7 @@ const calculateWarningCoinPenalty = (currentCoins = 0, penaltyPercent = DEFAULT_
 
 /**
  * Determine if the active warning card count triggers a panel block.
- * Rule: panel auto-blocks upon reaching the configured card limit (default 3rd warning card, >= 3).
+ * Rule: panel auto-blocks upon reaching the configured card limit (default 5th warning card, >= 5).
  */
 const shouldBlockForWarnings = (activeWarningCount = 0, maxWarningsBeforeBlock = DEFAULT_MAX_WARNINGS_BEFORE_BLOCK) => {
   const count = Math.max(0, Number(activeWarningCount) || 0);
@@ -200,6 +200,21 @@ const evaluatePreviousDayUnapprovedAbsences = ({
       continue;
     }
 
+    // Exempt Cluster B students on Sunday / Festival Holidays matching their approved preferences
+    const enrTier = (enr.clusterWorkloadType === 'flexible' ||
+      (enr.clusterId && typeof enr.clusterId === 'object' && (enr.clusterId.workloadType === 'flexible' || /\bcluster\s*b\b/i.test(String(enr.clusterId.name || '')))) ||
+      /\bcluster\s*b\b/i.test(String(enr.clusterNameSnapshot || '')))
+      ? 'B'
+      : '';
+    const enrPrefs = enr.clusterPreferences || {};
+    if (enrTier === 'B') {
+      if (isSundayDateStr(dateStr) && enrPrefs.excludeSundayWorkload) continue;
+      const batchFestSet = new Set(
+        (batch.festivalDates || []).map(f => (typeof f === 'string' ? f : String(f?.dateStr || ''))).filter(Boolean)
+      );
+      if (batchFestSet.has(dateStr) && enrPrefs.excludeFestivalWorkload) continue;
+    }
+
     const sId = normalizeIdStr(enr.studentId);
     if (!sId || flaggedByStudent.has(sId)) continue;
 
@@ -208,9 +223,29 @@ const evaluatePreviousDayUnapprovedAbsences = ({
 
     const records = attByStudentBatch.get(`${sId}::${bId}`) || attByStudent.get(sId) || [];
     const cKey = normalizeIdStr(enr.clusterId) || 'batch';
-    const clusterDw = workloadByBatchCluster.get(`${bId}::${cKey}`)
+    const rawClusterDw = workloadByBatchCluster.get(`${bId}::${cKey}`)
       || workloadByBatchCluster.get(`${bId}::batch`)
       || null;
+
+    // Respect Cluster B % & Daily WFH exclusion when checking whether student cleared attendance
+    let clusterDw = rawClusterDw;
+    if (enrTier === 'B' && rawClusterDw) {
+      const pct = [25, 50, 75, 100].includes(Number(enrPrefs.workloadPercent)) ? Number(enrPrefs.workloadPercent) : 100;
+      const scaleHrs = (hrs) => {
+        const n = Number(hrs);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        if (pct === 100) return n;
+        return Math.max(0.5, Math.round(((n * pct) / 100) * 2) / 2);
+      };
+      const wfhOff = Boolean(enrPrefs.excludeDailyWfhWorkload);
+      // Keep On-Site hours identical for everyone; apply % scaling & WFH exclusion only to WFH
+      clusterDw = {
+        ...rawClusterDw,
+        onsiteMinHours: rawClusterDw.onsiteAllocated ? Number(rawClusterDw.onsiteMinHours ?? 2) : 0,
+        wfhAllocated: Boolean(rawClusterDw.wfhAllocated) && !wfhOff,
+        wfhMinHours: (rawClusterDw.wfhAllocated && !wfhOff) ? scaleHrs(rawClusterDw.wfhMinHours ?? 3) : 0
+      };
+    }
 
     const hasClearedAttendance = records.some(r => {
       if (

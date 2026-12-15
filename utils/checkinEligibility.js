@@ -1,10 +1,18 @@
-const { normalizeIdStr, buildClusterKey, filterTasksForStudentClusters } = require('./clusterHelper');
+const { normalizeIdStr, buildClusterKey, filterTasksForStudentClusters, resolveClusterTier } = require('./clusterHelper');
+const { resolveStudentEffectiveDailyWorkload } = require('./workloadPayload');
+
+const isSundayDateStr = (dateStr = '') => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr))) return false;
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 0;
+};
 
 const getISTDateStr = (date = new Date()) => {
-  const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  const year = istTime.getFullYear();
-  const month = String(istTime.getMonth() + 1).padStart(2, '0');
-  const day = String(istTime.getDate()).padStart(2, '0');
+  const ms = (date instanceof Date ? date.getTime() : new Date(date).getTime()) + 330 * 60 * 1000;
+  const ist = new Date(ms);
+  const year = ist.getUTCFullYear();
+  const month = String(ist.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(ist.getUTCDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 };
 
@@ -124,10 +132,13 @@ const evaluateBatchEligibility = ({
   yesterdayAttendances = [],
   yesterdayLeaves = [],
   yesterdayWorkloadsByCluster = null,
-  yesterdayDateStr = ''
+  yesterdayDateStr = '',
+  allocationsByStudentMap = null,
+  managedTaskIdsByBatch = null,
+  yesterdayFestivalDateSet = null
 }) => {
   const hasClusterAwareInputs = Array.isArray(prevTasks) && Array.isArray(enrollments);
-  const allPrevTasksList = hasClusterAwareInputs ? prevTasks : [];
+  const allPrevTasksList = hasClusterAwareInputs ? prevTasks.filter(t => t && !t.isOptional) : [];
   const normalizedPrevTaskIds = new Set(
     hasClusterAwareInputs
       ? allPrevTasksList.map(t => normalizeIdStr(t._id)).filter(Boolean)
@@ -211,7 +222,9 @@ const evaluateBatchEligibility = ({
         tasks: allPrevTasksList,
         enrollments: sEnrollments,
         memberships: sMemberships,
-        submittedTaskIds
+        submittedTaskIds,
+        studentTaskAllocations: allocationsByStudentMap ? (allocationsByStudentMap.get(sId) || []) : null,
+        managedTaskIdsByBatch
       });
       studentTotalPrevTasks = visiblePrevTasks.length;
       const missingTasks = visiblePrevTasks.filter(t => !submittedSet.has(normalizeIdStr(t._id)));
@@ -231,20 +244,57 @@ const evaluateBatchEligibility = ({
     const att = yesterdayAttByStudent.get(sId) || null;
     const approvedLeave = yesterdayLeaveByStudent.get(sId) || null;
     const sEnrs = enrollmentsByStudent.get(sId) || [];
-    const primaryClusterId = sEnrs[0]?.clusterId || att?.clusterId || null;
+    const primaryEnr = sEnrs[0] || null;
+    const primaryClusterId = primaryEnr?.clusterId || att?.clusterId || null;
     const cKey = buildClusterKey(primaryClusterId);
-    const yesterdayWorkload = yesterdayWorkloadsByCluster
+    const sTier = resolveClusterTier(primaryEnr?.clusterId || primaryEnr?.clusterNameSnapshot || '');
+    let rawYesterdayWorkload = yesterdayWorkloadsByCluster
       ? (yesterdayWorkloadsByCluster[cKey] || yesterdayWorkloadsByCluster.batch || null)
       : null;
+    if (sTier === 'B' && String(rawYesterdayWorkload?.notes || '').startsWith('Auto-calculated from Cluster A') && yesterdayWorkloadsByCluster) {
+      // Avoid double-scaling: pick the Cluster A / Batch Default source workload if Cluster B was auto-derived
+      const nonDerivedEntry = Object.values(yesterdayWorkloadsByCluster).find(
+        dw => dw && dw.clusterId && !String(dw.notes || '').startsWith('Auto-calculated from Cluster A')
+      );
+      rawYesterdayWorkload = nonDerivedEntry || yesterdayWorkloadsByCluster.batch || rawYesterdayWorkload;
+    }
 
-    const yesterdayDetails = resolveYesterdayAttendanceDetails({
-      att,
-      approvedLeave,
-      workload: yesterdayWorkload,
-      yesterdayDateStr
-    });
+    const effectiveYesterdayWorkload = rawYesterdayWorkload
+      ? resolveStudentEffectiveDailyWorkload({
+          baseWorkload: rawYesterdayWorkload,
+          enrollment: primaryEnr,
+          dateStr: yesterdayDateStr,
+          festivalDateSet: yesterdayFestivalDateSet
+        })
+      : null;
+    const sPrefs = primaryEnr?.clusterPreferences || {};
+    const isSundayHolidayExempt = Boolean(sTier === 'B' && yesterdayDateStr && isSundayDateStr(yesterdayDateStr) && sPrefs.excludeSundayWorkload);
+    const isFestHolidayExempt = Boolean(sTier === 'B' && yesterdayDateStr && yesterdayFestivalDateSet && yesterdayFestivalDateSet.has(yesterdayDateStr) && sPrefs.excludeFestivalWorkload);
+    const isYesterdayHolidayExempt = Boolean(effectiveYesterdayWorkload?.holidayExempt || isSundayHolidayExempt || isFestHolidayExempt);
+
+    const yesterdayDetails = isYesterdayHolidayExempt
+      ? {
+          dateStr: yesterdayDateStr,
+          status: 'Holiday',
+          onsiteSeconds: Number(att?.onsiteDurationSeconds || 0),
+          wfhSeconds: Number(att?.wfhDurationSeconds || 0),
+          totalSeconds: Number(att?.sessionDurationSeconds || 0),
+          onsiteAllocated: false,
+          wfhAllocated: false,
+          onsiteMinHours: 0,
+          wfhMinHours: 0,
+          onApprovedLeave: false,
+          leaveReason: isFestHolidayExempt ? 'Festival Holiday' : 'Sunday Holiday',
+          hasAttendanceRecord: Boolean(att)
+        }
+      : resolveYesterdayAttendanceDetails({
+          att,
+          approvedLeave,
+          workload: effectiveYesterdayWorkload,
+          yesterdayDateStr
+        });
     const yesterdayStatus = yesterdayDetails.status;
-    const presentYesterday = yesterdayStatus === 'Present';
+    const presentYesterday = yesterdayStatus === 'Present' || yesterdayStatus === 'Holiday';
 
     if (completedAllPrevTasks) completedAllPrevTasksCount += 1;
     if (presentYesterday) presentYesterdayCount += 1;

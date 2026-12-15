@@ -169,6 +169,10 @@ const validateTaskSubmissionPayload = ({
     };
   }
 
+  if (effectiveType === 'coding') {
+    return { valid: true };
+  }
+
   return { valid: true };
 };
 

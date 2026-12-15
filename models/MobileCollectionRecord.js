@@ -1,0 +1,151 @@
+const mongoose = require('mongoose');
+
+const recordAuditSchema = new mongoose.Schema({
+  action: {
+    type: String,
+    required: true
+  },
+  fromStatus: {
+    type: String,
+    default: ''
+  },
+  toStatus: {
+    type: String,
+    default: ''
+  },
+  actorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  actorName: {
+    type: String,
+    default: ''
+  },
+  actorRole: {
+    type: String,
+    default: ''
+  },
+  note: {
+    type: String,
+    default: ''
+  },
+  ipAddress: {
+    type: String,
+    default: ''
+  },
+  timestamp: {
+    type: Date,
+    default: Date.now
+  }
+}, { _id: false });
+
+const mobileCollectionRecordSchema = new mongoose.Schema({
+  studentId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: true
+  },
+  batchId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Batch',
+    required: true
+  },
+  sessionId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'MobileCollectionSession',
+    default: null
+  },
+  dateStr: {
+    type: String, // YYYY-MM-DD (IST)
+    required: true
+  },
+  clusterId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Cluster',
+    default: null
+  },
+  clusterNameSnapshot: {
+    type: String,
+    default: ''
+  },
+  status: {
+    type: String,
+    enum: [
+      'awaiting_deposit',
+      'deposited',
+      'not_brought_pending',
+      'not_brought_approved',
+      'not_brought_rejected'
+    ],
+    required: true,
+    default: 'awaiting_deposit'
+  },
+  scannedAt: {
+    type: Date,
+    default: null
+  },
+  scannedNonce: {
+    type: String,
+    default: ''
+  },
+  scanCount: {
+    type: Number,
+    default: 0
+  },
+  confirmedAt: {
+    type: Date,
+    default: null
+  },
+  confirmedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  deviceTag: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  notBroughtReason: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  notBroughtRequestedAt: {
+    type: Date,
+    default: null
+  },
+  adminReviewedAt: {
+    type: Date,
+    default: null
+  },
+  adminReviewedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  adminReviewNote: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  returnedAt: {
+    type: Date,
+    default: null
+  },
+  returnedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  auditLogs: [recordAuditSchema]
+}, {
+  timestamps: true
+});
+
+mobileCollectionRecordSchema.index({ studentId: 1, batchId: 1, dateStr: 1 }, { unique: true });
+mobileCollectionRecordSchema.index({ batchId: 1, dateStr: 1, status: 1 });
+mobileCollectionRecordSchema.index({ dateStr: 1, status: 1 });
+
+module.exports = mongoose.model('MobileCollectionRecord', mobileCollectionRecordSchema);

@@ -422,12 +422,13 @@ module.exports = (io) => {
                 if (m && m.toString() !== senderId.toString()) targetIds.add(m.toString());
               });
             }
+            const fallbackPreview = attachmentType === 'image' ? '📷 Shared a photo' : (attachmentType ? `Sent a ${attachmentType}` : 'Sent a message');
             const notifPayload = {
               batchId,
               batchName: batchDoc.batchName,
               senderId,
               senderName,
-              text: text || (attachmentType ? `Sent an ${attachmentType}` : 'Sent a message'),
+              text: text || fallbackPreview,
               message: formattedMsg
             };
             for (const uid of targetIds) {
@@ -443,12 +444,13 @@ module.exports = (io) => {
           // Proactively notify group members
           ChatGroup.findById(groupId).select('name members').lean().then(groupDoc => {
             if (!groupDoc) return;
+            const fallbackPreview = attachmentType === 'image' ? '📷 Shared a photo' : (attachmentType ? `Sent a ${attachmentType}` : 'Sent a message');
             const groupNotifPayload = {
               groupId,
               groupName: groupDoc.name,
               senderId,
               senderName,
-              text: text || (attachmentType ? `Sent an ${attachmentType}` : 'Sent a message'),
+              text: text || fallbackPreview,
               message: formattedMsg
             };
             (groupDoc.members || []).forEach(m => {
@@ -469,11 +471,12 @@ module.exports = (io) => {
           module.exports.publishCrossInstance('to_room', directRoom, 'chat-message-received', formattedMsg);
 
           // Direct notification to recipient
+          const fallbackPreview = attachmentType === 'image' ? '📷 Shared a photo' : (attachmentType ? `Sent a ${attachmentType}` : 'Sent a message');
           const notifPayload = {
             senderId,
             senderName,
             senderAvatar,
-            text: text || (attachmentType ? `Sent an ${attachmentType}` : 'Sent a message'),
+            text: text || fallbackPreview,
             message: formattedMsg
           };
           module.exports.emitToUser(recipientId.toString(), 'new-direct-message-notification', notifPayload);

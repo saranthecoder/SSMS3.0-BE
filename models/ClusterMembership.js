@@ -43,10 +43,33 @@ const clusterMembershipSchema = new mongoose.Schema({
     type: String, // IST YYYY-MM-DD | null
     default: null
   },
+  effectiveFromDateStr: {
+    type: String,
+    default: ''
+  },
   shiftReason: {
     type: String,
-    enum: ['assigned', 'shifted', 'removed', 'cluster_deleted'],
+    enum: ['assigned', 'shifted', 'removed', 'cluster_deleted', 'reset', 'preference_update'],
     default: 'assigned'
+  },
+  preferencesSnapshot: {
+    workloadPercent: {
+      type: Number,
+      enum: [25, 50, 75, 100],
+      default: 100
+    },
+    excludeSundayWorkload: {
+      type: Boolean,
+      default: false
+    },
+    excludeFestivalWorkload: {
+      type: Boolean,
+      default: false
+    },
+    excludeDailyWfhWorkload: {
+      type: Boolean,
+      default: false
+    }
   },
   changedBy: {
     type: mongoose.Schema.Types.ObjectId,

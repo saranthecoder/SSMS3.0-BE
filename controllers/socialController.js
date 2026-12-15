@@ -390,6 +390,12 @@ const shareCoins = async (req, res) => {
       return res.status(404).json({ message: 'User not found.' });
     }
 
+    const { assertStudentBankSpendAllowed } = require('../utils/bankHelper');
+    const freezeCheck = assertStudentBankSpendAllowed(sender);
+    if (!freezeCheck.allowed) {
+      return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
+    }
+
     if (sender.coins < coinsToShare) {
       return res.status(400).json({ message: `Insufficient coins. You only have ${sender.coins} coins.` });
     }
@@ -416,22 +422,47 @@ const shareCoins = async (req, res) => {
     await sender.save();
     await recipient.save();
 
-    // Log gamification events
-    await GamificationEvent.create([
-      {
+    // Log gamification events + SR Bank ledger entries
+    const { recordBankTransaction } = require('../utils/bankHelper');
+    await Promise.all([
+      GamificationEvent.create([
+        {
+          userId: sender._id,
+          eventType: 'coins_spent',
+          coinsChange: -coinsToShare,
+          reason: `Shared coins with ${recipient.name} (${recipient.rollNumber})`,
+          metadata: { recipientId: recipient._id }
+        },
+        {
+          userId: recipient._id,
+          eventType: 'coins_gained',
+          coinsChange: coinsToShare,
+          reason: `Received shared coins from ${sender.name} (${sender.rollNumber})`,
+          metadata: { senderId: sender._id }
+        }
+      ]),
+      recordBankTransaction({
         userId: sender._id,
-        eventType: 'coins_spent',
-        coinsChange: -coinsToShare,
-        reason: `Shared coins with ${recipient.name} (${recipient.rollNumber})`,
-        metadata: { recipientId: recipient._id }
-      },
-      {
+        accountType: 'student',
+        direction: 'debit',
+        category: 'peer_transfer',
+        amount: coinsToShare,
+        balanceAfter: sender.coins || 0,
+        counterpartyUserId: recipient._id,
+        counterpartyName: `${recipient.name}${recipient.rollNumber ? ` (${recipient.rollNumber})` : ''}`,
+        description: `Friend transfer to ${recipient.name}`
+      }),
+      recordBankTransaction({
         userId: recipient._id,
-        eventType: 'coins_gained',
-        coinsChange: coinsToShare,
-        reason: `Received shared coins from ${sender.name} (${sender.rollNumber})`,
-        metadata: { senderId: sender._id }
-      }
+        accountType: 'student',
+        direction: 'credit',
+        category: 'peer_transfer',
+        amount: coinsToShare,
+        balanceAfter: recipient.coins || 0,
+        counterpartyUserId: sender._id,
+        counterpartyName: `${sender.name}${sender.rollNumber ? ` (${sender.rollNumber})` : ''}`,
+        description: `Friend gift from ${sender.name}`
+      })
     ]);
 
     // Real-time notification to recipient about coins received

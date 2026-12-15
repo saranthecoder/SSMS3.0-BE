@@ -537,12 +537,13 @@ const sendMessage = async (req, res) => {
             if (m && m.toString() !== senderId.toString()) targetIds.add(m.toString());
           });
         }
+        const fallbackPreview = attachmentType === 'image' ? '📷 Shared a photo' : (attachmentType ? `Sent a ${attachmentType}` : 'Sent a message');
         const notifPayload = {
           batchId,
           batchName: batchDoc.batchName,
           senderId,
           senderName,
-          text: text?.trim() || (attachmentType ? `Sent an ${attachmentType}` : 'Sent a message'),
+          text: text?.trim() || fallbackPreview,
           message: formattedMsg
         };
         for (const uid of targetIds) {
@@ -557,12 +558,13 @@ const sendMessage = async (req, res) => {
       // Proactively notify all group members
       ChatGroup.findById(groupId).select('name members').lean().then(groupDoc => {
         if (!groupDoc) return;
+        const fallbackPreview = attachmentType === 'image' ? '📷 Shared a photo' : (attachmentType ? `Sent a ${attachmentType}` : 'Sent a message');
         const groupNotifPayload = {
           groupId,
           groupName: groupDoc.name,
           senderId,
           senderName,
-          text: text?.trim() || (attachmentType ? `Sent an ${attachmentType}` : 'Sent a message'),
+          text: text?.trim() || fallbackPreview,
           message: formattedMsg
         };
         (groupDoc.members || []).forEach(m => {
@@ -578,11 +580,12 @@ const sendMessage = async (req, res) => {
       const directRoom = `direct_${roomName}`;
       socketHandlers.publishCrossInstance('to_room', directRoom, 'chat-message-received', formattedMsg);
 
+      const fallbackPreview = attachmentType === 'image' ? '📷 Shared a photo' : (attachmentType ? `Sent a ${attachmentType}` : 'Sent a message');
       const notifPayload = {
         senderId,
         senderName,
         senderAvatar,
-        text: text?.trim() || (attachmentType ? `Sent an ${attachmentType}` : 'Sent a message'),
+        text: text?.trim() || fallbackPreview,
         message: formattedMsg
       };
       socketHandlers.emitToUser(recipientId.toString(), 'new-direct-message-notification', notifPayload);

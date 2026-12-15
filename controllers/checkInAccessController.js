@@ -11,13 +11,16 @@ const {
   getISTTimeStr,
   resolveAutoScheduleTargetIds
 } = require('../utils/autoWfhScheduler');
-const { buildClusterKey, normalizeIdStr, attachClusterStudentCounts } = require('../utils/clusterHelper');
+const { buildClusterKey, normalizeIdStr, attachClusterStudentCounts, resolveClusterTier, isBatchMentorOrAdmin } = require('../utils/clusterHelper');
 const {
   normalizeWorkloadFields,
   dedupeBulkWorkloads,
   buildWorkloadsByClusterMap,
   resolveOverridePolicyForStudent,
-  hasAssignedAttendanceRecord
+  hasAssignedAttendanceRecord,
+  buildFestivalDateSet,
+  resolveStudentEffectiveDailyWorkload,
+  deriveClusterBWorkloadFromSource
 } = require('../utils/workloadPayload');
 
 const resolveClusterSnapshotMap = async (batchId, studentIds = []) => {
@@ -27,8 +30,8 @@ const resolveClusterSnapshotMap = async (batchId, studentIds = []) => {
     query.studentId = { $in: studentIds };
   }
   const enrollments = await Enrollment.find(query)
-    .populate('clusterId', 'name color isDeleted')
-    .select('studentId clusterId clusterNameSnapshot')
+    .populate('clusterId', 'name color workloadType isDeleted')
+    .select('studentId clusterId clusterNameSnapshot clusterPreferences')
     .lean();
 
   const map = new Map();
@@ -39,10 +42,93 @@ const resolveClusterSnapshotMap = async (batchId, studentIds = []) => {
     map.set(sIdStr, {
       clusterId: cDoc ? cDoc._id : (enr.clusterId && typeof enr.clusterId !== 'object' ? enr.clusterId : null),
       clusterName: cDoc ? cDoc.name : (enr.clusterNameSnapshot || ''),
-      clusterColor: cDoc ? cDoc.color : 'indigo'
+      clusterColor: cDoc ? cDoc.color : 'indigo',
+      clusterWorkloadType: cDoc ? cDoc.workloadType : '',
+      clusterPreferences: enr.clusterPreferences || {},
+      enrollment: {
+        ...enr,
+        clusterId: cDoc || enr.clusterId
+      }
     });
   }
   return map;
+};
+
+/**
+ * Loads batch festivalDates, Cluster A / B definitions, and approved enrollments for scaling.
+ */
+const loadBatchScalingContext = async (batchId) => {
+  const Batch = require('../models/Batch');
+  const Cluster = require('../models/Cluster');
+  const Enrollment = require('../models/Enrollment');
+
+  const [batch, clusters, enrollments] = await Promise.all([
+    Batch.findById(batchId).select('batchName mentorId mentors festivalDates onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours').lean(),
+    Cluster.find({ batchId, isDeleted: false }).select('_id name workloadType').lean(),
+    Enrollment.find({ batchId, status: 'approved' })
+      .populate('clusterId', 'name color workloadType isDeleted')
+      .select('studentId clusterId clusterNameSnapshot clusterPreferences')
+      .lean()
+  ]);
+
+  const festivalDateSet = buildFestivalDateSet(batch?.festivalDates || []);
+  const clusterA = clusters.find(c => resolveClusterTier(c) === 'A') || null;
+  const clusterB = clusters.find(c => resolveClusterTier(c) === 'B') || null;
+  const clusterBEnrollments = enrollments.filter(e =>
+    resolveClusterTier(e.clusterId || e.clusterNameSnapshot || '') === 'B'
+  );
+  const enrollmentByStudentId = new Map();
+  for (const e of enrollments) {
+    const sid = normalizeIdStr(e.studentId);
+    if (sid) enrollmentByStudentId.set(sid, e);
+  }
+
+  return {
+    batch,
+    clusters,
+    clusterA,
+    clusterB,
+    festivalDateSet,
+    clusterBEnrollments,
+    enrollmentByStudentId
+  };
+};
+
+/**
+ * Whenever Mentor sets Cluster A (or Batch Default) DailyWorkload, automatically calculates
+ * and stores Cluster B's DailyWorkload baseline (preserving deadlines & scaling hours).
+ */
+const autoSyncClusterBDailyWorkloadFromSource = async ({
+  batchId,
+  dateStr,
+  sourceWorkload,
+  updatedBy,
+  DailyWorkload
+}) => {
+  if (!batchId || !sourceWorkload) return null;
+  const ctx = await loadBatchScalingContext(batchId);
+  if (!ctx.clusterB) return null;
+
+  const derived = deriveClusterBWorkloadFromSource({
+    sourceWorkload,
+    clusterBId: ctx.clusterB._id,
+    clusterBEnrollments: ctx.clusterBEnrollments,
+    dateStr,
+    festivalDateSet: ctx.festivalDateSet
+  });
+  if (!derived) return null;
+
+  const currentISTTime = getISTTimeStr();
+  const { clusterKey, setFields } = normalizeWorkloadFields(derived, currentISTTime);
+  const doc = await DailyWorkload.findOneAndUpdate(
+    { batchId, clusterKey, dateStr },
+    {
+      $set: { ...setFields, updatedBy },
+      $setOnInsert: { restrictedToGranted: false }
+    },
+    { upsert: true, returnDocument: 'after' }
+  );
+  return doc;
 };
 
 // Helper: Automatically grant scheduled WFH access to all eligible/cohort students of a batch (or specific cluster)
@@ -113,20 +199,44 @@ const triggerAutoWfhGrant = async (batchId, dateStr = getISTDateStr(), clusterId
     dw.autoWfhGranted = true;
     await dw.save();
 
-    const clusterSnapMap = await resolveClusterSnapshotMap(batchId, studentIds);
+    const [clusterSnapMap, scalingCtx] = await Promise.all([
+      resolveClusterSnapshotMap(batchId, studentIds),
+      loadBatchScalingContext(batchId)
+    ]);
+
+    const baseDwObj = dw.toObject ? dw.toObject() : dw;
+    const eligibleWfhStudentIds = [];
 
     for (const sId of studentIds) {
       const snap = clusterSnapMap.get(sId.toString());
+      const effectivePolicy = resolveStudentEffectiveDailyWorkload({
+        baseWorkload: { ...baseDwObj, wfhAllocated: true, wfhMinHours: effWfhMin, wfhMaxHours: effWfhMax, onsiteMinHours: effOnsiteMin, onsiteMaxHours: effOnsiteMax },
+        enrollment: snap?.enrollment || null,
+        dateStr,
+        festivalDateSet: scalingCtx.festivalDateSet
+      });
+
+      // Respect Sunday/Festival holiday exemption and "No Daily WFH" preference
+      if (effectivePolicy?.holidayExempt || !effectivePolicy?.wfhAllocated) {
+        continue;
+      }
+
+      eligibleWfhStudentIds.push(sId);
+      const stWfhMin = effectivePolicy.wfhMinHours;
+      const stWfhMax = effectivePolicy.wfhMaxHours;
+      const stOnsiteMin = effectivePolicy.onsiteMinHours;
+      const stOnsiteMax = effectivePolicy.onsiteMaxHours;
+
       const accessSet = {
         accessType: 'wfh',
-        workHours: effWfhMin,
-        minHours: effWfhMin,
-        maxHours: effWfhMax,
-        onsiteMinHours: effOnsiteMin,
-        onsiteMaxHours: effOnsiteMax,
-        wfhMinHours: effWfhMin,
-        wfhMaxHours: effWfhMax,
-        onsiteAllocated: Boolean(dw.onsiteAllocated),
+        workHours: stWfhMin,
+        minHours: stWfhMin,
+        maxHours: stWfhMax,
+        onsiteMinHours: stOnsiteMin,
+        onsiteMaxHours: stOnsiteMax,
+        wfhMinHours: stWfhMin,
+        wfhMaxHours: stWfhMax,
+        onsiteAllocated: Boolean(effectivePolicy.onsiteAllocated),
         wfhAllocated: true,
         clusterId: snap?.clusterId || dw.clusterId || null,
         clusterNameSnapshot: snap?.clusterName || ''
@@ -152,12 +262,12 @@ const triggerAutoWfhGrant = async (batchId, dateStr = getISTDateStr(), clusterId
           att.checkOutTime = Date.now();
           evaluateAttendanceRecord(att, prevElapsed);
         }
-        att.onsiteAllocated = Boolean(dw.onsiteAllocated || (att.onsiteDurationSeconds || 0) > 0);
-        if (dw.onsiteMinHours !== undefined) att.onsiteMinHours = dw.onsiteMinHours;
-        if (dw.onsiteMaxHours !== undefined) att.onsiteMaxHours = dw.onsiteMaxHours;
+        att.onsiteAllocated = Boolean(effectivePolicy.onsiteAllocated || (att.onsiteDurationSeconds || 0) > 0);
+        att.onsiteMinHours = stOnsiteMin;
+        att.onsiteMaxHours = stOnsiteMax;
         att.wfhAllocated = true;
-        att.wfhMinHours = effWfhMin;
-        att.wfhMaxHours = effWfhMax;
+        att.wfhMinHours = stWfhMin;
+        att.wfhMaxHours = stWfhMax;
         if (!att.clusterId && (snap?.clusterId || dw.clusterId)) {
           att.clusterId = snap?.clusterId || dw.clusterId || null;
           att.clusterNameSnapshot = snap?.clusterName || '';
@@ -171,7 +281,7 @@ const triggerAutoWfhGrant = async (batchId, dateStr = getISTDateStr(), clusterId
 
     try {
       const { invalidateStudentAnalyticsCache } = require('./analyticsController');
-      studentIds.forEach(sId => invalidateStudentAnalyticsCache(sId));
+      eligibleWfhStudentIds.forEach(sId => invalidateStudentAnalyticsCache(sId));
     } catch {}
 
     try {
@@ -192,7 +302,7 @@ const triggerAutoWfhGrant = async (batchId, dateStr = getISTDateStr(), clusterId
         batchId: batchId.toString(),
         clusterId: dw.clusterId ? dw.clusterId.toString() : null
       });
-      studentIds.forEach(sId => {
+      eligibleWfhStudentIds.forEach(sId => {
         emitToUser(sId.toString(), 'checkin-access-updated', socketPayload);
       });
     } catch (socketErr) {}
@@ -389,7 +499,10 @@ const grantAccess = async (req, res) => {
     const DailyWorkload = require('../models/DailyWorkload');
     await DailyWorkload.ensureClusterIndexes();
 
-    const clusterSnapMap = await resolveClusterSnapshotMap(batchId, targetStudentIds);
+    const [clusterSnapMap, scalingCtx] = await Promise.all([
+      resolveClusterSnapshotMap(batchId, targetStudentIds),
+      loadBatchScalingContext(batchId)
+    ]);
 
     // Group granted students by their cluster key (or explicit clusterId if passed)
     const explicitKey = clusterId ? buildClusterKey(clusterId) : null;
@@ -403,20 +516,19 @@ const grantAccess = async (req, res) => {
     }
 
     const existingWlByKey = new Map();
-    if (respectClusterWorkloads) {
-      const existingDws = await DailyWorkload.find({ batchId, dateStr }).lean();
-      for (const dw of existingDws) {
-        existingWlByKey.set(dw.clusterKey || buildClusterKey(dw.clusterId), dw);
-      }
+    const existingDws = await DailyWorkload.find({ batchId, dateStr }).lean();
+    for (const dw of existingDws) {
+      existingWlByKey.set(dw.clusterKey || buildClusterKey(dw.clusterId), dw);
     }
 
     const batchFallbackWl = existingWlByKey.get('batch') || null;
+    const clusterAWl = scalingCtx.clusterA ? existingWlByKey.get(scalingCtx.clusterA._id.toString()) : null;
     const resolvedHoursByKey = new Map();
     const dailyWlByKey = new Map();
 
     for (const [cKey, ids] of studentIdsByKey.entries()) {
       const cObjId = cKey === 'batch' ? null : cKey;
-      const savedWl = respectClusterWorkloads ? (existingWlByKey.get(cKey) || batchFallbackWl) : null;
+      const savedWl = respectClusterWorkloads ? (existingWlByKey.get(cKey) || clusterAWl || batchFallbackWl) : null;
       const keyMin = savedWl
         ? (isWfh ? (savedWl.wfhMinHours ?? effMinHours) : (savedWl.onsiteMinHours ?? effMinHours))
         : effMinHours;
@@ -447,27 +559,89 @@ const grantAccess = async (req, res) => {
       dailyWlByKey.set(cKey, wl);
     }
 
-    const promises = targetStudentIds.map(studentId => {
-      const snap = clusterSnapMap.get(studentId.toString());
+    const effectiveGrantedIds = [];
+    let skippedHolidayCount = 0;
+    let skippedWfhExcludedCount = 0;
+    const effectivePolicyByStudent = new Map();
+
+    for (const studentId of targetStudentIds) {
+      const sIdStr = studentId.toString();
+      const snap = clusterSnapMap.get(sIdStr);
       const cKey = explicitKey || buildClusterKey(snap?.clusterId);
-      const { min: keyMin, max: keyMax } = resolvedHoursByKey.get(cKey) || { min: effMinHours, max: effMaxHours };
+      const baseWl = existingWlByKey.get(cKey) || clusterAWl || batchFallbackWl || {
+        onsiteAllocated: !isWfh,
+        onsiteMinHours: effMinHours,
+        onsiteMaxHours: effMaxHours,
+        wfhAllocated: isWfh,
+        wfhMinHours: effMinHours,
+        wfhMaxHours: effMaxHours
+      };
+      const sourceForScaling = resolveClusterTier(snap?.clusterName || '') === 'B' && clusterAWl
+        ? clusterAWl
+        : {
+            ...baseWl,
+            ...(isWfh
+              ? { wfhAllocated: true, wfhMinHours: resolvedHoursByKey.get(cKey)?.min ?? effMinHours, wfhMaxHours: resolvedHoursByKey.get(cKey)?.max ?? effMaxHours }
+              : { onsiteAllocated: true, onsiteMinHours: resolvedHoursByKey.get(cKey)?.min ?? effMinHours, onsiteMaxHours: resolvedHoursByKey.get(cKey)?.max ?? effMaxHours })
+          };
+
+      const scaled = resolveStudentEffectiveDailyWorkload({
+        baseWorkload: sourceForScaling,
+        enrollment: snap?.enrollment || null,
+        dateStr,
+        festivalDateSet: scalingCtx.festivalDateSet
+      });
+
+      if (scaled?.holidayExempt) {
+        skippedHolidayCount += 1;
+        continue;
+      }
+      if (isWfh && scaled && !scaled.wfhAllocated) {
+        skippedWfhExcludedCount += 1;
+        continue;
+      }
+
+      const stMin = isWfh
+        ? (scaled?.wfhMinHours ?? resolvedHoursByKey.get(cKey)?.min ?? effMinHours)
+        : (scaled?.onsiteMinHours ?? resolvedHoursByKey.get(cKey)?.min ?? effMinHours);
+      const stMax = isWfh
+        ? (scaled?.wfhMaxHours ?? resolvedHoursByKey.get(cKey)?.max ?? effMaxHours)
+        : (scaled?.onsiteMaxHours ?? resolvedHoursByKey.get(cKey)?.max ?? effMaxHours);
+
+      effectivePolicyByStudent.set(sIdStr, {
+        min: stMin,
+        max: stMax,
+        onsiteAllocated: Boolean(scaled?.onsiteAllocated ?? !isWfh),
+        onsiteMinHours: scaled?.onsiteMinHours ?? stMin,
+        onsiteMaxHours: scaled?.onsiteMaxHours ?? stMax,
+        wfhAllocated: Boolean(scaled?.wfhAllocated ?? isWfh),
+        wfhMinHours: scaled?.wfhMinHours ?? stMin,
+        wfhMaxHours: scaled?.wfhMaxHours ?? stMax
+      });
+      effectiveGrantedIds.push(studentId);
+    }
+
+    const promises = effectiveGrantedIds.map(studentId => {
+      const sIdStr = studentId.toString();
+      const snap = clusterSnapMap.get(sIdStr);
+      const pol = effectivePolicyByStudent.get(sIdStr);
       const updateData = {
         accessType: type,
         grantedBy: req.user._id,
-        workHours: keyMin,
-        minHours: keyMin,
-        maxHours: keyMax,
+        workHours: pol.min,
+        minHours: pol.min,
+        maxHours: pol.max,
         clusterId: snap?.clusterId || null,
         clusterNameSnapshot: snap?.clusterName || ''
       };
       if (isWfh) {
         updateData.wfhAllocated = true;
-        updateData.wfhMinHours = keyMin;
-        updateData.wfhMaxHours = keyMax;
+        updateData.wfhMinHours = pol.wfhMinHours;
+        updateData.wfhMaxHours = pol.wfhMaxHours;
       } else {
         updateData.onsiteAllocated = true;
-        updateData.onsiteMinHours = keyMin;
-        updateData.onsiteMaxHours = keyMax;
+        updateData.onsiteMinHours = pol.onsiteMinHours;
+        updateData.onsiteMaxHours = pol.onsiteMaxHours;
       }
       return CheckInAccess.findOneAndUpdate(
         { studentId, batchId, dateStr },
@@ -482,10 +656,9 @@ const grantAccess = async (req, res) => {
     try {
       const Attendance = require('../models/Attendance');
       const { evaluateAttendanceRecord } = require('./attendanceController');
-      const todayAttendances = await Attendance.find({
-        studentId: { $in: targetStudentIds },
-        dateStr
-      });
+      const todayAttendances = effectiveGrantedIds.length > 0
+        ? await Attendance.find({ studentId: { $in: effectiveGrantedIds }, dateStr })
+        : [];
 
       for (const att of todayAttendances) {
         if (att.isActive && att.accessType && att.accessType !== type) {
@@ -497,21 +670,29 @@ const grantAccess = async (req, res) => {
           evaluateAttendanceRecord(att, prevElapsed);
         }
 
-        const snap = clusterSnapMap.get(att.studentId.toString());
+        const sIdStr = att.studentId.toString();
+        const snap = clusterSnapMap.get(sIdStr);
+        const pol = effectivePolicyByStudent.get(sIdStr);
         const cKey = explicitKey || buildClusterKey(snap?.clusterId);
         const dailyWl = dailyWlByKey.get(cKey);
-        const { min: keyMin, max: keyMax } = resolvedHoursByKey.get(cKey) || { min: effMinHours, max: effMaxHours };
 
-        att.workHours = keyMin;
-        att.minRequiredHours = keyMin;
-        att.maxValidHours = keyMax;
+        att.workHours = pol?.min ?? effMinHours;
+        att.minRequiredHours = pol?.min ?? effMinHours;
+        att.maxValidHours = pol?.max ?? effMaxHours;
         att.accessType = type;
         if (snap) {
           att.clusterId = snap.clusterId;
           att.clusterNameSnapshot = snap.clusterName;
         }
 
-        if (dailyWl) {
+        if (pol) {
+          att.onsiteAllocated = Boolean(pol.onsiteAllocated || (att.onsiteDurationSeconds || 0) > 0);
+          att.onsiteMinHours = pol.onsiteMinHours;
+          att.onsiteMaxHours = pol.onsiteMaxHours;
+          att.wfhAllocated = Boolean(pol.wfhAllocated || (att.wfhDurationSeconds || 0) > 0);
+          att.wfhMinHours = pol.wfhMinHours;
+          att.wfhMaxHours = pol.wfhMaxHours;
+        } else if (dailyWl) {
           if (dailyWl.onsiteAllocated || (att.onsiteDurationSeconds || 0) > 0) {
             att.onsiteAllocated = true;
             att.onsiteMinHours = dailyWl.onsiteMinHours;
@@ -524,14 +705,14 @@ const grantAccess = async (req, res) => {
           }
         }
 
-        if (isWfh) {
+        if (isWfh && pol) {
           att.wfhAllocated = true;
-          att.wfhMinHours = keyMin;
-          att.wfhMaxHours = keyMax;
-        } else {
+          att.wfhMinHours = pol.wfhMinHours;
+          att.wfhMaxHours = pol.wfhMaxHours;
+        } else if (!isWfh && pol) {
           att.onsiteAllocated = true;
-          att.onsiteMinHours = keyMin;
-          att.onsiteMaxHours = keyMax;
+          att.onsiteMinHours = pol.onsiteMinHours;
+          att.onsiteMaxHours = pol.onsiteMaxHours;
         }
 
         if (!att.isActive) {
@@ -555,7 +736,7 @@ const grantAccess = async (req, res) => {
         batchId
       };
       emitToBatch(batchId, 'checkin-access-updated', payload);
-      targetStudentIds.forEach(id => {
+      effectiveGrantedIds.forEach(id => {
         emitToUser(id, 'checkin-access-updated', payload);
       });
     } catch (socketErr) {
@@ -564,16 +745,17 @@ const grantAccess = async (req, res) => {
 
     try {
       const { invalidateStudentAnalyticsCache } = require('./analyticsController');
-      targetStudentIds.forEach(id => invalidateStudentAnalyticsCache(id));
+      effectiveGrantedIds.forEach(id => invalidateStudentAnalyticsCache(id));
     } catch {}
 
     const skippedCount = studentIds.length - targetStudentIds.length;
-    let message = 'Access granted successfully.';
-    if (skippedCount > 0) {
-      message = `Access granted to ${targetStudentIds.length} student(s). ${skippedCount} student(s) on approved leave were skipped for On-Site (WFH must be allocated for them).`;
-    }
+    const msgParts = [`Access granted to ${effectiveGrantedIds.length} student(s).`];
+    if (skippedCount > 0) msgParts.push(`${skippedCount} leave student(s) skipped.`);
+    if (skippedHolidayCount > 0) msgParts.push(`${skippedHolidayCount} Cluster B student(s) exempt for Holiday.`);
+    if (skippedWfhExcludedCount > 0) msgParts.push(`${skippedWfhExcludedCount} Cluster B student(s) excluded Daily WFH.`);
+    const message = msgParts.join(' ');
 
-    res.status(200).json({ message, grantedCount: targetStudentIds.length, skippedCount });
+    res.status(200).json({ message, grantedCount: effectiveGrantedIds.length, skippedCount, skippedHolidayCount, skippedWfhExcludedCount });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -676,7 +858,8 @@ const getTodayAccess = async (req, res) => {
       }
     }
 
-    const [grants, leaves, yesterdayLeaves, allDailyWorkloads, yesterdayDailyWorkloads, batchEnrollments, prevTasks, batchClusters] = await Promise.all([
+    const Batch = require('../models/Batch');
+    const [grants, leaves, yesterdayLeaves, allDailyWorkloads, yesterdayDailyWorkloads, batchEnrollments, prevTasks, batchClusters, batchDoc] = await Promise.all([
       CheckInAccess.find(query)
         .populate('studentId', 'name email rollNumber')
         .populate('grantedBy', 'name')
@@ -708,23 +891,31 @@ const getTodayAccess = async (req, res) => {
       batchId ? DailyWorkload.find({ batchId, dateStr: yesterdayDateStr }).lean() : Promise.resolve([]),
       batchId
         ? Enrollment.find({ batchId, status: 'approved' })
-            .populate('clusterId', 'name color isDeleted')
-            .select('studentId batchId clusterId clusterNameSnapshot')
+            .populate('clusterId', 'name color workloadType isDeleted')
+            .select('studentId batchId clusterId clusterNameSnapshot clusterPreferences')
             .lean()
         : Promise.resolve([]),
       batchId
         ? Task.find({
             batchId,
             status: { $ne: 'draft' },
+            isOptional: { $ne: true },
             $expr: {
               $lt: [{ $ifNull: ['$scheduledAt', '$createdAt'] }, todayStartIST]
             }
-          }).select('_id title category batchId clusterId scheduledAt createdAt dueDate deadline').lean()
+          }).select('_id title category batchId clusterId scheduledAt createdAt dueDate deadline isOptional').lean()
         : Promise.resolve([]),
       batchId
         ? Cluster.find({ batchId, isDeleted: false }).sort({ createdAt: 1 }).lean()
-        : Promise.resolve([])
+        : Promise.resolve([]),
+      batchId
+        ? Batch.findById(batchId).select('festivalDates').lean()
+        : Promise.resolve(null)
     ]);
+
+    const festivalDates = Array.isArray(batchDoc?.festivalDates) ? batchDoc.festivalDates : [];
+    const festivalDateSet = buildFestivalDateSet(festivalDates);
+    const todayFestival = festivalDates.find(f => f.dateStr === dateStr) || null;
 
     const dailyWorkloadsByCluster = buildWorkloadsByClusterMap(allDailyWorkloads);
     const yesterdayWorkloadsByCluster = buildWorkloadsByClusterMap(yesterdayDailyWorkloads);
@@ -750,10 +941,13 @@ const getTodayAccess = async (req, res) => {
     const dailyWorkload = dailyWorkloadsByCluster[requestedClusterKey] || dailyWorkloadsByCluster['batch'] || null;
 
     const clusterByStudent = new Map();
+    const enrollmentByStudent = new Map();
     for (const enr of batchEnrollments) {
       if (!enr.studentId) continue;
       const cDoc = enr.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
-      clusterByStudent.set(enr.studentId.toString(), {
+      const sIdStr = enr.studentId.toString();
+      enrollmentByStudent.set(sIdStr, { ...enr, clusterId: cDoc || enr.clusterId });
+      clusterByStudent.set(sIdStr, {
         clusterId: cDoc ? cDoc._id.toString() : (normalizeIdStr(enr.clusterId) || null),
         clusterName: cDoc ? cDoc.name : (enr.clusterNameSnapshot || ''),
         clusterColor: cDoc ? cDoc.color : 'indigo'
@@ -769,7 +963,8 @@ const getTodayAccess = async (req, res) => {
     const eligibilityStudentIds = [...eligibilityStudentIdSet];
     const prevTaskIds = prevTasks.map(t => t._id);
 
-    const [rawAttendances, prevTaskSubmissions, yesterdayAttendances, clusterMemberships] = await Promise.all([
+    const { loadBatchAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
+    const [rawAttendances, prevTaskSubmissions, yesterdayAttendances, clusterMemberships, batchAllocCtx] = await Promise.all([
       Attendance.find({ studentId: { $in: eligibilityStudentIds }, dateStr }).lean(),
       batchId && eligibilityStudentIds.length > 0 && prevTaskIds.length > 0
         ? Submission.find({
@@ -789,7 +984,10 @@ const getTodayAccess = async (req, res) => {
             batchId,
             studentId: { $in: eligibilityStudentIds }
           }).select('studentId batchId clusterId joinedAt leftAt shiftReason').lean()
-        : Promise.resolve([])
+        : Promise.resolve([]),
+      batchId && eligibilityStudentIds.length > 0
+        ? loadBatchAllocationVisibilityContext({ batchId, studentIds: eligibilityStudentIds })
+        : Promise.resolve({ allocationsByStudentMap: new Map(), managedTaskIdsByBatch: new Map() })
     ]);
 
     const eligibilityEnrollments = batchEnrollments
@@ -801,7 +999,9 @@ const getTodayAccess = async (req, res) => {
         return {
           studentId: enr.studentId,
           batchId: enr.batchId || batchId,
-          clusterId: cDoc?._id || cDoc || null
+          clusterId: cDoc || enr.clusterId || null,
+          clusterNameSnapshot: enr.clusterNameSnapshot || (cDoc?.name || ''),
+          clusterPreferences: enr.clusterPreferences || {}
         };
       });
 
@@ -815,7 +1015,10 @@ const getTodayAccess = async (req, res) => {
       yesterdayAttendances,
       yesterdayLeaves,
       yesterdayWorkloadsByCluster,
-      yesterdayDateStr
+      yesterdayDateStr,
+      allocationsByStudentMap: batchAllocCtx.allocationsByStudentMap,
+      managedTaskIdsByBatch: batchAllocCtx.managedTaskIdsByBatch,
+      yesterdayFestivalDateSet: festivalDateSet
     });
     const eligibilitySummary = {
       ...eligibilityStats,
@@ -823,11 +1026,25 @@ const getTodayAccess = async (req, res) => {
     };
     const { evaluateAttendanceRecord } = require('./attendanceController');
     const nowMs = Date.now();
+    const clusterADoc = batchClusters.find(c => resolveClusterTier(c) === 'A') || null;
+    const clusterADwToday = clusterADoc ? (dailyWorkloadsByCluster[clusterADoc._id.toString()] || dailyWorkloadsByCluster['batch'] || null) : (dailyWorkloadsByCluster['batch'] || null);
     const attendances = rawAttendances.map(a => {
       const sId = a.studentId?.toString();
       const sCluster = sId ? clusterByStudent.get(sId) : null;
+      const sEnr = sId ? enrollmentByStudent.get(sId) : null;
       const cKey = buildClusterKey(sCluster?.clusterId || a.clusterId);
-      const dwToday = dailyWorkloadsByCluster[cKey] || dailyWorkloadsByCluster['batch'] || null;
+      const rawDwToday = dailyWorkloadsByCluster[cKey] || dailyWorkloadsByCluster['batch'] || null;
+      const sourceDw = (sEnr && resolveClusterTier(sCluster?.clusterName || '') === 'B' && clusterADwToday)
+        ? clusterADwToday
+        : rawDwToday;
+      const dwToday = sourceDw
+        ? resolveStudentEffectiveDailyWorkload({
+            baseWorkload: sourceDw,
+            enrollment: sEnr,
+            dateStr,
+            festivalDateSet
+          })
+        : null;
 
       if (a.isActive && a.lastCheckInTime) {
         const delta = Math.max(0, Math.floor((nowMs - new Date(a.lastCheckInTime).getTime()) / 1000));
@@ -881,6 +1098,23 @@ const getTodayAccess = async (req, res) => {
 
     const enrichedClusters = attachClusterStudentCounts(batchClusters, batchEnrollments);
 
+    const clusterBTierBreakdown = {
+      totalStudents: 0,
+      percentCounts: { 100: 0, 75: 0, 50: 0, 25: 0 },
+      exclusionCounts: { noSunday: 0, noFestival: 0, noDailyWfh: 0 }
+    };
+    for (const enr of batchEnrollments || []) {
+      const cDoc = enr?.clusterId && typeof enr.clusterId === 'object' && !enr.clusterId.isDeleted ? enr.clusterId : null;
+      if (resolveClusterTier(cDoc || enr?.clusterNameSnapshot || '') !== 'B') continue;
+      const rawPct = Number(enr?.clusterPreferences?.workloadPercent);
+      const pct = [100, 75, 50, 25].includes(rawPct) ? rawPct : 100;
+      clusterBTierBreakdown.totalStudents += 1;
+      clusterBTierBreakdown.percentCounts[pct] = (clusterBTierBreakdown.percentCounts[pct] || 0) + 1;
+      if (enr?.clusterPreferences?.excludeSundayWorkload) clusterBTierBreakdown.exclusionCounts.noSunday += 1;
+      if (enr?.clusterPreferences?.excludeFestivalWorkload) clusterBTierBreakdown.exclusionCounts.noFestival += 1;
+      if (enr?.clusterPreferences?.excludeDailyWfhWorkload) clusterBTierBreakdown.exclusionCounts.noDailyWfh += 1;
+    }
+
     res.status(200).json({
       grants: enrichedGrants,
       leaves,
@@ -889,9 +1123,12 @@ const getTodayAccess = async (req, res) => {
       previousWorkloadsDateStr,
       previousWorkloadsByCluster,
       clusters: enrichedClusters,
+      clusterBTierBreakdown,
       attendances,
       eligibilityByStudent,
-      eligibilitySummary
+      eligibilitySummary,
+      festivalDates,
+      todayFestival
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -909,7 +1146,7 @@ const getMyStatus = async (req, res) => {
 
     const myEnrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
       .populate('batchId')
-      .populate('clusterId', 'name color isDeleted')
+      .populate('clusterId', 'name color workloadType isDeleted')
       .lean();
     const activeEnrollments = myEnrollments.filter(e => e.batchId && e.batchId.status === 'Active');
     const primaryEnrollment = activeEnrollments.length > 0 ? activeEnrollments[0] : (myEnrollments[0] || null);
@@ -919,16 +1156,34 @@ const getMyStatus = async (req, res) => {
       ? primaryEnrollment.clusterId
       : null;
     const studentCluster = clusterDoc
-      ? { _id: clusterDoc._id, name: clusterDoc.name, color: clusterDoc.color || 'indigo' }
+      ? { _id: clusterDoc._id, name: clusterDoc.name, color: clusterDoc.color || 'indigo', workloadType: clusterDoc.workloadType || '' }
       : (primaryEnrollment?.clusterNameSnapshot
-          ? { _id: primaryEnrollment.clusterId || null, name: primaryEnrollment.clusterNameSnapshot, color: 'indigo' }
+          ? { _id: primaryEnrollment.clusterId || null, name: primaryEnrollment.clusterNameSnapshot, color: 'indigo', workloadType: '' }
           : null);
     const studentClusterKey = buildClusterKey(studentCluster?._id);
+    const festivalDateSet = buildFestivalDateSet(primaryBatch?.festivalDates || []);
 
     let dailyWl = null;
+    let sourceWlForStudent = null;
+    const studentTier = resolveClusterTier(clusterDoc || studentCluster?.name || '');
     if (primaryBatch) {
       const bId = primaryBatch._id || primaryBatch;
-      // Prefer cluster-specific DailyWorkload if assigned to a cluster; fall back to 'batch' default
+      const Cluster = require('../models/Cluster');
+      const batchClusters = studentTier === 'B'
+        ? await Cluster.find({ batchId: bId, isDeleted: false }).select('_id name workloadType').lean()
+        : [];
+      const clusterADoc = batchClusters.find(c => resolveClusterTier(c) === 'A') || null;
+      const clusterAKey = clusterADoc ? buildClusterKey(clusterADoc._id) : '';
+
+      // Prefer cluster-specific DailyWorkload; for Cluster B students scale from Cluster A (fallback 'batch')
+      if (studentTier === 'B') {
+        if (clusterAKey) {
+          sourceWlForStudent = await DailyWorkload.findOne({ batchId: bId, clusterKey: clusterAKey, dateStr }).lean();
+        }
+        if (!sourceWlForStudent) {
+          sourceWlForStudent = await DailyWorkload.findOne({ batchId: bId, clusterKey: 'batch', dateStr }).lean();
+        }
+      }
       if (studentClusterKey !== 'batch') {
         dailyWl = await DailyWorkload.findOne({ batchId: bId, clusterKey: studentClusterKey, dateStr }).lean();
       }
@@ -936,12 +1191,13 @@ const getMyStatus = async (req, res) => {
         dailyWl = await DailyWorkload.findOne({ batchId: bId, clusterKey: 'batch', dateStr }).lean();
       }
 
-      const dwClusterArg = dailyWl?.clusterId || null;
+      const timerDw = dailyWl || sourceWlForStudent;
+      const dwClusterArg = timerDw?.clusterId || null;
       const currentISTTime = getISTTimeStr();
-      if (dailyWl && dailyWl.autoOnsiteCheckoutEnabled && !dailyWl.autoOnsiteCheckoutDone && currentISTTime >= normalizeHHmm(dailyWl.autoOnsiteCheckoutTime, '17:00')) {
+      if (timerDw && timerDw.autoOnsiteCheckoutEnabled && !timerDw.autoOnsiteCheckoutDone && currentISTTime >= normalizeHHmm(timerDw.autoOnsiteCheckoutTime, '17:00')) {
         await triggerAutoOnsiteCheckoutAndRevoke(bId, dateStr, dwClusterArg);
       }
-      if (dailyWl && dailyWl.autoWfhEnabled && !dailyWl.autoWfhGranted && currentISTTime >= normalizeHHmm(dailyWl.autoWfhTime, '19:00')) {
+      if (timerDw && timerDw.autoWfhEnabled && !timerDw.autoWfhGranted && currentISTTime >= normalizeHHmm(timerDw.autoWfhTime, '19:00')) {
         await triggerAutoWfhGrant(bId, dateStr, dwClusterArg);
         if (studentClusterKey !== 'batch') {
           dailyWl = await DailyWorkload.findOne({ batchId: bId, clusterKey: studentClusterKey, dateStr }).lean();
@@ -952,19 +1208,47 @@ const getMyStatus = async (req, res) => {
       }
     }
 
+    const rawBaseForStudent = (studentTier === 'B' && sourceWlForStudent)
+      ? sourceWlForStudent
+      : ((studentTier === 'B' && String(dailyWl?.notes || '').startsWith('Auto-calculated from Cluster A')) ? null : dailyWl);
+
+    const baseDwForStudent = rawBaseForStudent || {
+      onsiteAllocated: true,
+      onsiteMinHours: primaryBatch?.onsiteMinHours !== undefined ? Number(primaryBatch.onsiteMinHours) : 2,
+      onsiteMaxHours: primaryBatch?.onsiteMaxHours !== undefined ? Number(primaryBatch.onsiteMaxHours) : 10,
+      wfhAllocated: true,
+      wfhMinHours: primaryBatch?.wfhMinHours !== undefined ? Number(primaryBatch.wfhMinHours) : 3,
+      wfhMaxHours: primaryBatch?.wfhMaxHours !== undefined ? Number(primaryBatch.wfhMaxHours) : 10,
+      autoWfhEnabled: Boolean(primaryBatch?.autoWfhEnabled),
+      autoWfhTime: primaryBatch?.autoWfhTime || '19:00'
+    };
+    const effectiveDw = resolveStudentEffectiveDailyWorkload({
+      baseWorkload: baseDwForStudent,
+      enrollment: primaryEnrollment,
+      clusterTier: clusterDoc?.workloadType || '',
+      dateStr,
+      festivalDateSet
+    }) || baseDwForStudent;
+
     const policy = {
-      onsiteMinHours: dailyWl?.onsiteMinHours !== undefined ? Number(dailyWl.onsiteMinHours) : (primaryBatch?.onsiteMinHours !== undefined ? Number(primaryBatch.onsiteMinHours) : 2),
-      onsiteMaxHours: dailyWl?.onsiteMaxHours !== undefined ? Number(dailyWl.onsiteMaxHours) : (primaryBatch?.onsiteMaxHours !== undefined ? Number(primaryBatch.onsiteMaxHours) : 10),
-      wfhMinHours: dailyWl?.wfhMinHours !== undefined ? Number(dailyWl.wfhMinHours) : (primaryBatch?.wfhMinHours !== undefined ? Number(primaryBatch.wfhMinHours) : 3),
-      wfhMaxHours: dailyWl?.wfhMaxHours !== undefined ? Number(dailyWl.wfhMaxHours) : (primaryBatch?.wfhMaxHours !== undefined ? Number(primaryBatch.wfhMaxHours) : 10),
+      onsiteMinHours: effectiveDw.onsiteMinHours !== undefined ? Number(effectiveDw.onsiteMinHours) : (primaryBatch?.onsiteMinHours !== undefined ? Number(primaryBatch.onsiteMinHours) : 2),
+      onsiteMaxHours: effectiveDw.onsiteMaxHours !== undefined ? Number(effectiveDw.onsiteMaxHours) : (primaryBatch?.onsiteMaxHours !== undefined ? Number(primaryBatch.onsiteMaxHours) : 10),
+      wfhMinHours: effectiveDw.wfhMinHours !== undefined ? Number(effectiveDw.wfhMinHours) : (primaryBatch?.wfhMinHours !== undefined ? Number(primaryBatch.wfhMinHours) : 3),
+      wfhMaxHours: effectiveDw.wfhMaxHours !== undefined ? Number(effectiveDw.wfhMaxHours) : (primaryBatch?.wfhMaxHours !== undefined ? Number(primaryBatch.wfhMaxHours) : 10),
       checkInTime: primaryBatch?.checkInTime || '09:00',
       checkOutTime: primaryBatch?.checkOutTime || '23:59',
       batchName: primaryBatch?.batchName || '',
-      cluster: studentCluster
+      cluster: studentCluster,
+      appliedWorkloadPercent: effectiveDw.appliedWorkloadPercent ?? 100,
+      holidayExempt: Boolean(effectiveDw.holidayExempt),
+      holidayReason: effectiveDw.holidayReason || ''
     };
 
     const grants = await CheckInAccess.find({ studentId: req.user._id, dateStr });
     const { hasActiveTemporaryAccess } = require('../utils/disciplinaryPolicy');
+    const MobileCollectionSession = require('../models/MobileCollectionSession');
+    const MobileCollectionRecord = require('../models/MobileCollectionRecord');
+    const { evaluateMobileCheckInRestriction } = require('../utils/mobileCollectionHelper');
     const hasTempAccessToday = hasActiveTemporaryAccess(req.user, dateStr);
     const tempAccess = {
       active: Boolean(hasTempAccessToday),
@@ -973,34 +1257,78 @@ const getMyStatus = async (req, res) => {
       reason: hasTempAccessToday ? (req.user?.tempAccessReason || '') : ''
     };
 
+    const activeBatchIds = myEnrollments.map(e => e.batchId?._id?.toString() || e.batchId?.toString()).filter(Boolean);
+    const activeGrants = grants.filter(g => g.batchId && activeBatchIds.includes(g.batchId.toString()));
+    const primaryGrant = grants.length > 0
+      ? (activeGrants.length > 0 ? (activeGrants.find(g => g.accessType === 'wfh') || activeGrants[0]) : grants[0])
+      : null;
+
+    const mobBatchId = primaryGrant?.batchId || primaryBatch?._id || null;
+    let mobileCollection = {
+      enforced: false,
+      sessionActive: false,
+      status: 'none',
+      checkInBlocked: false,
+      message: ''
+    };
+    if (mobBatchId) {
+      const [mobSession, mobRecord] = await Promise.all([
+        MobileCollectionSession.findOne({ batchId: mobBatchId, dateStr }).select('sessionCode isActive isEnforced autoEnableCheckInOnConfirm qrRotatedAt').lean(),
+        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: mobBatchId, dateStr }).select('status scannedAt confirmedAt notBroughtReason notBroughtRequestedAt adminReviewNote deviceTag').lean()
+      ]);
+      const gate = evaluateMobileCheckInRestriction({
+        batch: primaryBatch,
+        session: mobSession,
+        record: mobRecord,
+        accessType: primaryGrant?.accessType || 'on-site',
+        isTempAccessWithoutCheckIn: tempAccess.withoutCheckIn
+      });
+      mobileCollection = {
+        enforced: Boolean(gate.enforced),
+        sessionActive: Boolean(mobSession?.isActive),
+        sessionCode: mobSession?.sessionCode || '',
+        batchId: mobBatchId,
+        status: mobRecord?.status || (gate.enforced ? 'not_submitted' : 'none'),
+        checkInBlocked: Boolean(gate.enforced && !gate.allowed),
+        message: gate.message || '',
+        scannedAt: mobRecord?.scannedAt || null,
+        confirmedAt: mobRecord?.confirmedAt || null,
+        notBroughtReason: mobRecord?.notBroughtReason || '',
+        notBroughtRequestedAt: mobRecord?.notBroughtRequestedAt || null,
+        adminReviewNote: mobRecord?.adminReviewNote || '',
+        deviceTag: mobRecord?.deviceTag || ''
+      };
+    }
+
     if (grants.length === 0) {
       return res.status(200).json({
         hasAccess: false,
         tempAccess,
+        mobileCollection,
         policy,
         cluster: studentCluster,
+        appliedWorkloadPercent: policy.appliedWorkloadPercent,
+        holidayExempt: policy.holidayExempt,
+        holidayReason: policy.holidayReason,
         minHours: policy.onsiteMinHours,
         maxHours: policy.onsiteMaxHours,
         dailyWorkload: {
           clusterId: dailyWl?.clusterId || null,
-          onsiteAllocated: Boolean(dailyWl?.onsiteAllocated),
-          onsiteMinHours: dailyWl?.onsiteMinHours || policy.onsiteMinHours || 2,
-          onsiteMaxHours: dailyWl?.onsiteMaxHours || policy.onsiteMaxHours || 10,
-          wfhAllocated: Boolean(dailyWl?.wfhAllocated),
-          wfhMinHours: dailyWl?.wfhMinHours || policy.wfhMinHours || 3,
-          wfhMaxHours: dailyWl?.wfhMaxHours || policy.wfhMaxHours || 10,
+          onsiteAllocated: effectiveDw.holidayExempt ? false : Boolean(effectiveDw?.onsiteAllocated),
+          onsiteMinHours: policy.onsiteMinHours,
+          onsiteMaxHours: policy.onsiteMaxHours,
+          wfhAllocated: effectiveDw.holidayExempt ? false : Boolean(effectiveDw?.wfhAllocated),
+          wfhMinHours: policy.wfhMinHours,
+          wfhMaxHours: policy.wfhMaxHours,
           autoWfhEnabled: Boolean(dailyWl?.autoWfhEnabled),
           autoWfhTime: dailyWl?.autoWfhTime || '19:00',
-          autoWfhGranted: Boolean(dailyWl?.autoWfhGranted)
+          autoWfhGranted: Boolean(dailyWl?.autoWfhGranted),
+          appliedWorkloadPercent: policy.appliedWorkloadPercent,
+          holidayExempt: policy.holidayExempt,
+          holidayReason: policy.holidayReason
         }
       });
     }
-
-    const activeBatchIds = myEnrollments.map(e => e.batchId?._id?.toString() || e.batchId?.toString()).filter(Boolean);
-    const activeGrants = grants.filter(g => g.batchId && activeBatchIds.includes(g.batchId.toString()));
-    const primaryGrant = activeGrants.length > 0
-      ? (activeGrants.find(g => g.accessType === 'wfh') || activeGrants[0])
-      : grants[0];
 
     const isWfh = primaryGrant.accessType === 'wfh';
     const effMin = primaryGrant.minHours || primaryGrant.workHours || (isWfh ? policy.wfhMinHours : policy.onsiteMinHours);
@@ -1009,23 +1337,30 @@ const getMyStatus = async (req, res) => {
     res.status(200).json({
       hasAccess: true,
       tempAccess,
+      mobileCollection,
       accessType: primaryGrant.accessType,
       workHours: primaryGrant.workHours || effMin,
       minHours: effMin,
       maxHours: effMax,
       policy,
       cluster: studentCluster,
+      appliedWorkloadPercent: policy.appliedWorkloadPercent,
+      holidayExempt: policy.holidayExempt,
+      holidayReason: policy.holidayReason,
       dailyWorkload: {
         clusterId: dailyWl?.clusterId || null,
-        onsiteAllocated: Boolean(dailyWl?.onsiteAllocated || primaryGrant.onsiteAllocated),
-        onsiteMinHours: dailyWl?.onsiteMinHours || primaryGrant.onsiteMinHours || policy.onsiteMinHours || 2,
-        onsiteMaxHours: dailyWl?.onsiteMaxHours || primaryGrant.onsiteMaxHours || policy.onsiteMaxHours || 10,
-        wfhAllocated: Boolean(dailyWl?.wfhAllocated || primaryGrant.wfhAllocated || isWfh),
-        wfhMinHours: dailyWl?.wfhMinHours || primaryGrant.wfhMinHours || policy.wfhMinHours || 3,
-        wfhMaxHours: dailyWl?.wfhMaxHours || primaryGrant.wfhMaxHours || policy.wfhMaxHours || 10,
+        onsiteAllocated: effectiveDw.holidayExempt ? false : Boolean((effectiveDw?.onsiteAllocated ?? dailyWl?.onsiteAllocated) || primaryGrant.onsiteAllocated),
+        onsiteMinHours: policy.onsiteMinHours ?? primaryGrant.onsiteMinHours ?? 2,
+        onsiteMaxHours: policy.onsiteMaxHours ?? primaryGrant.onsiteMaxHours ?? 10,
+        wfhAllocated: effectiveDw.holidayExempt ? false : Boolean((effectiveDw?.wfhAllocated ?? dailyWl?.wfhAllocated) || primaryGrant.wfhAllocated || isWfh),
+        wfhMinHours: policy.wfhMinHours ?? primaryGrant.wfhMinHours ?? 3,
+        wfhMaxHours: policy.wfhMaxHours ?? primaryGrant.wfhMaxHours ?? 10,
         autoWfhEnabled: Boolean(dailyWl?.autoWfhEnabled),
         autoWfhTime: dailyWl?.autoWfhTime || '19:00',
-        autoWfhGranted: Boolean(dailyWl?.autoWfhGranted)
+        autoWfhGranted: Boolean(dailyWl?.autoWfhGranted),
+        appliedWorkloadPercent: policy.appliedWorkloadPercent,
+        holidayExempt: policy.holidayExempt,
+        holidayReason: policy.holidayReason
       },
       grantedAt: primaryGrant.createdAt,
       grants: grants.map(g => ({
@@ -1107,6 +1442,7 @@ const syncScopedStudentsForWorkload = async ({
   currentISTTime,
   saveOnly,
   dedicatedClusterKeys,
+  scalingCtx = null,
   DailyWorkload,
   Enrollment,
   Attendance,
@@ -1120,11 +1456,18 @@ const syncScopedStudentsForWorkload = async ({
     await triggerAutoOnsiteCheckoutAndRevoke(batchId, dateStr, effectiveClusterId);
   }
 
+  const ctx = scalingCtx || (await loadBatchScalingContext(batchId));
   const enrollmentQuery = { batchId, status: 'approved' };
   if (effectiveClusterId) {
     enrollmentQuery.clusterId = effectiveClusterId;
   }
-  const clusterEnrollments = await Enrollment.find(enrollmentQuery).select('studentId clusterId').lean();
+  const clusterEnrollments = await Enrollment.find(enrollmentQuery)
+    .populate('clusterId', 'name workloadType isDeleted')
+    .select('studentId clusterId clusterNameSnapshot clusterPreferences')
+    .lean();
+  const enrollmentByStuId = new Map(
+    clusterEnrollments.map(e => [normalizeIdStr(e.studentId), e])
+  );
   let scopedStudentIds = clusterEnrollments.map(e => e.studentId);
 
   if (clusterKey === 'batch') {
@@ -1158,44 +1501,45 @@ const syncScopedStudentsForWorkload = async ({
   const grantTypeMap = new Map(filteredGrants.map(g => [g.studentId.toString(), g.accessType || 'on-site']));
   const studentIds = saveOnly ? grantedIds : scopedStudentIds;
 
-  const onsiteGrantIds = filteredGrants.filter(g => g.accessType !== 'wfh').map(g => g.studentId);
-  const wfhGrantIds = filteredGrants.filter(g => g.accessType === 'wfh').map(g => g.studentId);
+  const resolveStuPolicy = (stuIdStr) => {
+    const enr = enrollmentByStuId.get(stuIdStr) || ctx.enrollmentByStudentId.get(stuIdStr) || null;
+    const cTier = enr?.clusterId?.workloadType || '';
+    return resolveStudentEffectiveDailyWorkload({
+      baseWorkload: setFields,
+      enrollment: enr,
+      clusterTier: cTier,
+      dateStr,
+      festivalDateSet: ctx.festivalDateSet
+    }) || setFields;
+  };
 
-  if (onsiteGrantIds.length > 0) {
-    await CheckInAccess.updateMany(
-      { batchId, dateStr, studentId: { $in: onsiteGrantIds } },
-      {
-        $set: {
-          workHours: setFields.onsiteMinHours,
-          minHours: setFields.onsiteMinHours,
-          maxHours: setFields.onsiteMaxHours,
-          onsiteAllocated: setFields.onsiteAllocated,
-          onsiteMinHours: setFields.onsiteMinHours,
-          onsiteMaxHours: setFields.onsiteMaxHours,
-          wfhAllocated: setFields.wfhAllocated,
-          wfhMinHours: setFields.wfhMinHours,
-          wfhMaxHours: setFields.wfhMaxHours
+  if (filteredGrants.length > 0) {
+    const grantBulkOps = filteredGrants.map(g => {
+      const stuIdStr = g.studentId.toString();
+      const eff = resolveStuPolicy(stuIdStr);
+      const isWfh = g.accessType === 'wfh';
+      const activeMin = isWfh ? eff.wfhMinHours : eff.onsiteMinHours;
+      const activeMax = isWfh ? eff.wfhMaxHours : eff.onsiteMaxHours;
+      return {
+        updateOne: {
+          filter: { _id: g._id },
+          update: {
+            $set: {
+              workHours: activeMin,
+              minHours: activeMin,
+              maxHours: activeMax,
+              onsiteAllocated: eff.onsiteAllocated,
+              onsiteMinHours: eff.onsiteMinHours,
+              onsiteMaxHours: eff.onsiteMaxHours,
+              wfhAllocated: eff.wfhAllocated,
+              wfhMinHours: eff.wfhMinHours,
+              wfhMaxHours: eff.wfhMaxHours
+            }
+          }
         }
-      }
-    );
-  }
-  if (wfhGrantIds.length > 0) {
-    await CheckInAccess.updateMany(
-      { batchId, dateStr, studentId: { $in: wfhGrantIds } },
-      {
-        $set: {
-          workHours: setFields.wfhMinHours,
-          minHours: setFields.wfhMinHours,
-          maxHours: setFields.wfhMaxHours,
-          onsiteAllocated: setFields.onsiteAllocated,
-          onsiteMinHours: setFields.onsiteMinHours,
-          onsiteMaxHours: setFields.onsiteMaxHours,
-          wfhAllocated: setFields.wfhAllocated,
-          wfhMinHours: setFields.wfhMinHours,
-          wfhMaxHours: setFields.wfhMaxHours
-        }
-      }
-    );
+      };
+    });
+    await CheckInAccess.bulkWrite(grantBulkOps);
   }
 
   const attendances = studentIds.length > 0
@@ -1203,18 +1547,20 @@ const syncScopedStudentsForWorkload = async ({
     : [];
 
   for (const att of attendances) {
-    const mode = att.accessType || grantTypeMap.get(att.studentId.toString()) || 'on-site';
-    const activeMin = mode === 'wfh' ? setFields.wfhMinHours : setFields.onsiteMinHours;
-    const activeMax = mode === 'wfh' ? setFields.wfhMaxHours : setFields.onsiteMaxHours;
+    const stuIdStr = att.studentId.toString();
+    const eff = resolveStuPolicy(stuIdStr);
+    const mode = att.accessType || grantTypeMap.get(stuIdStr) || 'on-site';
+    const activeMin = mode === 'wfh' ? eff.wfhMinHours : eff.onsiteMinHours;
+    const activeMax = mode === 'wfh' ? eff.wfhMaxHours : eff.onsiteMaxHours;
     att.workHours = activeMin;
     att.minRequiredHours = activeMin;
     att.maxValidHours = activeMax;
-    att.onsiteAllocated = Boolean(setFields.onsiteAllocated || (att.onsiteDurationSeconds || 0) > 0);
-    att.onsiteMinHours = setFields.onsiteMinHours;
-    att.onsiteMaxHours = setFields.onsiteMaxHours;
-    att.wfhAllocated = Boolean(setFields.wfhAllocated || (att.wfhDurationSeconds || 0) > 0);
-    att.wfhMinHours = setFields.wfhMinHours;
-    att.wfhMaxHours = setFields.wfhMaxHours;
+    att.onsiteAllocated = Boolean(eff.onsiteAllocated || (att.onsiteDurationSeconds || 0) > 0);
+    att.onsiteMinHours = eff.onsiteMinHours;
+    att.onsiteMaxHours = eff.onsiteMaxHours;
+    att.wfhAllocated = Boolean(eff.wfhAllocated || (att.wfhDurationSeconds || 0) > 0);
+    att.wfhMinHours = eff.wfhMinHours;
+    att.wfhMaxHours = eff.wfhMaxHours;
     if (!att.isActive) {
       evaluateAttendanceRecord(att, 0);
     }
@@ -1229,7 +1575,7 @@ const syncScopedStudentsForWorkload = async ({
 // @access  Private (Mentor/Admin)
 const saveDailyWorkload = async (req, res) => {
   try {
-    const { batchId, dateStr: reqDateStr, saveOnly } = req.body;
+    const { batchId, dateStr: reqDateStr, saveOnly, autoCalculateClusterB = true } = req.body;
 
     if (!batchId) {
       return res.status(400).json({ message: 'batchId is required.' });
@@ -1245,6 +1591,7 @@ const saveDailyWorkload = async (req, res) => {
     await DailyWorkload.ensureClusterIndexes();
     const currentISTTime = getISTTimeStr();
     const { clusterKey, effectiveClusterId, setFields, batchAutoFields } = normalizeWorkloadFields(req.body, currentISTTime);
+    const scalingCtx = await loadBatchScalingContext(batchId);
 
     const workload = await DailyWorkload.findOneAndUpdate(
       { batchId, clusterKey, dateStr },
@@ -1264,7 +1611,7 @@ const saveDailyWorkload = async (req, res) => {
       await Batch.findByIdAndUpdate(batchId, { $set: batchAutoFields });
     }
 
-    const updatedAttendancesCount = await syncScopedStudentsForWorkload({
+    let updatedAttendancesCount = await syncScopedStudentsForWorkload({
       batchId,
       dateStr,
       clusterKey,
@@ -1272,11 +1619,45 @@ const saveDailyWorkload = async (req, res) => {
       setFields,
       currentISTTime,
       saveOnly: Boolean(saveOnly),
+      scalingCtx,
       DailyWorkload,
       Enrollment,
       Attendance,
       evaluateAttendanceRecord
     });
+
+    // Auto-calculate and persist Cluster B DailyWorkload whenever Cluster A or Batch Default is saved
+    let autoClusterBWorkload = null;
+    const isSourceForClusterB = clusterKey === 'batch' ||
+      (scalingCtx.clusterA && scalingCtx.clusterA._id.toString() === clusterKey);
+    if (autoCalculateClusterB !== false && isSourceForClusterB && scalingCtx.clusterB) {
+      const derived = await autoSyncClusterBDailyWorkloadFromSource({
+        batchId,
+        dateStr,
+        sourceWorkload: workload.toObject ? workload.toObject() : workload,
+        updatedBy: req.user._id,
+        DailyWorkload
+      });
+      if (derived) {
+        autoClusterBWorkload = derived;
+        const bKey = buildClusterKey(derived.clusterId);
+        // Pass unscaled Cluster A/Batch workload so each Cluster B student scales cleanly by their exact % once
+        updatedAttendancesCount += await syncScopedStudentsForWorkload({
+          batchId,
+          dateStr,
+          clusterKey: bKey,
+          effectiveClusterId: derived.clusterId,
+          setFields: workload.toObject ? workload.toObject() : workload,
+          currentISTTime,
+          saveOnly: Boolean(saveOnly),
+          scalingCtx,
+          DailyWorkload,
+          Enrollment,
+          Attendance,
+          evaluateAttendanceRecord
+        });
+      }
+    }
 
     const allTodayWorkloads = await DailyWorkload.find({ batchId, dateStr }).lean();
     const dailyWorkloadsByCluster = buildWorkloadsByClusterMap(allTodayWorkloads);
@@ -1289,6 +1670,7 @@ const saveDailyWorkload = async (req, res) => {
         clusterKey,
         dateStr,
         workload,
+        autoClusterBWorkload,
         dailyWorkloadsByCluster,
         updatedBy: req.user._id.toString()
       });
@@ -1298,12 +1680,18 @@ const saveDailyWorkload = async (req, res) => {
       require('./analyticsController').invalidateStudentAnalyticsCache();
     } catch {}
 
+    // Re-sync this week's published Cluster B task schedule timings whenever Cluster A/Batch working hours change
+    if (isSourceForClusterB) {
+      resyncClusterBTaskTimingsForDate({ batchId, dateStr, actor: req.user });
+    }
+
     res.status(200).json({
       success: true,
       message: saveOnly
-        ? 'Daily workload rules saved. Use Activate Daily Workload to grant student access.'
+        ? 'Daily workload rules saved. Cluster B hours auto-calculated; use Activate Daily Workload to grant access.'
         : 'Daily workload policy updated and attendance re-evaluated successfully.',
       workload,
+      autoClusterBWorkload,
       dailyWorkloadsByCluster,
       updatedAttendancesCount
     });
@@ -1312,12 +1700,36 @@ const saveDailyWorkload = async (req, res) => {
   }
 };
 
+/**
+ * Non-blocking helper to re-sync Cluster B task release/due schedule windows in this week
+ * whenever Cluster A / Batch working hours change on `dateStr`.
+ */
+const resyncClusterBTaskTimingsForDate = ({ batchId, dateStr, actor }) => {
+  try {
+    const Task = require('../models/Task');
+    const { autoSyncClusterBWorkloadForPublishedTasks } = require('./workloadPublicationController');
+    const { getISTWeekBucketForDateStr, resolveTaskEffectiveISTDateStr } = require('../utils/weeklyWorkloadPublication');
+    const bucket = getISTWeekBucketForDateStr(dateStr);
+    Task.find({ batchId, status: { $ne: 'draft' } })
+      .select('_id batchId clusterId clusterNameSnapshot category workloadCategory scheduledAt dueDate status')
+      .lean()
+      .then(batchTasks => {
+        const sameDayTasks = batchTasks.filter(t => resolveTaskEffectiveISTDateStr(t) === dateStr);
+        if (sameDayTasks.length > 0) {
+          return autoSyncClusterBWorkloadForPublishedTasks({ batchId, tasks: sameDayTasks, actor });
+        }
+        return null;
+      })
+      .catch(() => {});
+  } catch {}
+};
+
 // @desc    Bulk save or update daily workloads for multiple clusters (Batch Default, Cluster A, Cluster B, etc.) in one call
 // @route   POST /api/checkin-access/workloads/bulk
 // @access  Private (Mentor/Admin)
 const saveBulkDailyWorkloads = async (req, res) => {
   try {
-    const { batchId, dateStr: reqDateStr, workloads: rawWorkloads, saveOnly } = req.body;
+    const { batchId, dateStr: reqDateStr, workloads: rawWorkloads, saveOnly, autoCalculateClusterB = true } = req.body;
 
     if (!batchId) {
       return res.status(400).json({ message: 'batchId is required.' });
@@ -1338,6 +1750,35 @@ const saveBulkDailyWorkloads = async (req, res) => {
     const normalizedEntries = dedupeBulkWorkloads(rawWorkloads, currentISTTime);
     if (normalizedEntries.length === 0) {
       return res.status(400).json({ message: 'No valid workload entries provided.' });
+    }
+
+    const cAIdStr = scalingCtx.clusterA?._id?.toString();
+    const cBIdStr = scalingCtx.clusterB?._id?.toString();
+    let bulkSourceEntry = null;
+    if (autoCalculateClusterB !== false && scalingCtx.clusterB) {
+      bulkSourceEntry =
+        (cAIdStr && normalizedEntries.find(e => e.clusterKey === cAIdStr)) ||
+        normalizedEntries.find(e => e.clusterKey === 'batch') ||
+        null;
+      if (bulkSourceEntry) {
+        const bIdx = normalizedEntries.findIndex(e => e.clusterKey === cBIdStr);
+        const derived = deriveClusterBWorkloadFromSource({
+          sourceWorkload: bulkSourceEntry.setFields,
+          clusterBId: scalingCtx.clusterB._id,
+          clusterBEnrollments: scalingCtx.clusterBEnrollments,
+          existingClusterBWorkload: bIdx >= 0 ? normalizedEntries[bIdx].setFields : null,
+          dateStr,
+          festivalDateSet: scalingCtx.festivalDateSet
+        });
+        if (derived) {
+          const derivedNorm = normalizeWorkloadFields(derived, currentISTTime);
+          if (bIdx >= 0) {
+            normalizedEntries[bIdx] = derivedNorm;
+          } else {
+            normalizedEntries.push(derivedNorm);
+          }
+        }
+      }
     }
 
     const effectiveSaveOnly = saveOnly !== undefined ? Boolean(saveOnly) : true;
@@ -1380,10 +1821,12 @@ const saveBulkDailyWorkloads = async (req, res) => {
           dateStr,
           clusterKey,
           effectiveClusterId,
-          setFields,
+          // Use unscaled Cluster A / Batch source fields for Cluster B students so each scales once by exact %
+          setFields: (cBIdStr && clusterKey === cBIdStr && bulkSourceEntry) ? bulkSourceEntry.setFields : setFields,
           currentISTTime,
           saveOnly: effectiveSaveOnly,
           dedicatedClusterKeys,
+          scalingCtx,
           DailyWorkload,
           Enrollment,
           Attendance,
@@ -1408,9 +1851,14 @@ const saveBulkDailyWorkloads = async (req, res) => {
       require('./analyticsController').invalidateStudentAnalyticsCache();
     } catch {}
 
+    const touchedSource = normalizedEntries.some(e => e.clusterKey === 'batch' || (cAIdStr && e.clusterKey === cAIdStr));
+    if (touchedSource) {
+      resyncClusterBTaskTimingsForDate({ batchId, dateStr, actor: req.user });
+    }
+
     res.status(200).json({
       success: true,
-      message: `Saved workloads for ${savedWorkloads.length} cluster target(s).`,
+      message: `Saved workloads for ${savedWorkloads.length} cluster target(s) (Cluster B auto-calculated).`,
       count: savedWorkloads.length,
       workloads: savedWorkloads,
       dailyWorkloadsByCluster,
@@ -1454,6 +1902,7 @@ const activateDailyWorkload = async (req, res) => {
     const { evaluateAttendanceRecord } = require('./attendanceController');
 
     await DailyWorkload.ensureClusterIndexes();
+    const scalingCtx = await loadBatchScalingContext(batchId);
     const clusterKey = buildClusterKey(clusterId);
     const effectiveClusterId = clusterKey === 'batch' ? null : clusterKey;
 
@@ -1532,6 +1981,18 @@ const activateDailyWorkload = async (req, res) => {
       });
     }
 
+    const isSourceForClusterB = clusterKey === 'batch' ||
+      (scalingCtx.clusterA && scalingCtx.clusterA._id.toString() === clusterKey);
+    if (req.body.autoCalculateClusterB !== false && isSourceForClusterB && scalingCtx.clusterB) {
+      await autoSyncClusterBDailyWorkloadFromSource({
+        batchId,
+        dateStr,
+        sourceWorkload: workload.toObject ? workload.toObject() : workload,
+        updatedBy: req.user._id,
+        DailyWorkload
+      });
+    }
+
     const clusterSnapMap = await resolveClusterSnapshotMap(batchId, studentIds);
     const respectClusterWorkloads = Boolean(req.body.respectClusterWorkloads) && clusterKey === 'batch';
 
@@ -1559,16 +2020,48 @@ const activateDailyWorkload = async (req, res) => {
       }
     }
 
+    const clusterAKey = scalingCtx.clusterA?._id?.toString() || '';
     const resolveStudentPolicy = (sIdStr, isLeave) => {
       const snap = clusterSnapMap.get(sIdStr);
-      const stKey = respectClusterWorkloads ? buildClusterKey(snap?.clusterId) : clusterKey;
-      const dw = (respectClusterWorkloads && wlByKey.get(stKey)) || workload;
+      const isClusterB = resolveClusterTier(snap?.clusterWorkloadType || snap?.clusterName || '') === 'B';
+      const stKey = isClusterB
+        ? (clusterAKey && wlByKey.has(clusterAKey) ? clusterAKey : (wlByKey.has('batch') ? 'batch' : buildClusterKey(snap?.clusterId)))
+        : (respectClusterWorkloads ? buildClusterKey(snap?.clusterId) : clusterKey);
+      const rawBase = (respectClusterWorkloads && wlByKey.get(stKey)) || workload;
+      const baseDw = (isClusterB && String(rawBase?.notes || '').startsWith('Auto-calculated from Cluster A'))
+        ? (wlByKey.get(clusterAKey) || wlByKey.get('batch') || workload)
+        : rawBase;
+      const dw = resolveStudentEffectiveDailyWorkload({
+        baseWorkload: baseDw,
+        enrollment: snap?.enrollment,
+        clusterTier: snap?.clusterWorkloadType || '',
+        dateStr,
+        festivalDateSet: scalingCtx.festivalDateSet
+      }) || baseDw;
+
+      if (dw.holidayExempt) {
+        return {
+          snap,
+          holidayExempt: true,
+          holidayReason: dw.holidayReason || 'Holiday exemption',
+          studentOnsite: false,
+          studentWfh: false,
+          studentAccessType: 'on-site',
+          onsiteMin: 0,
+          onsiteMax: 0,
+          wfhMin: 0,
+          wfhMax: 0,
+          activeMin: 0,
+          activeMax: 0
+        };
+      }
+
       const stOnsiteEnabled = Boolean(dw.onsiteAllocated);
       const stWfhEnabled = Boolean(dw.wfhAllocated);
-      const stOnsiteMin = Number(dw.onsiteMinHours ?? effOnsiteMin) || effOnsiteMin;
-      const stOnsiteMax = Number(dw.onsiteMaxHours ?? effOnsiteMax) || effOnsiteMax;
-      const stWfhMin = Number(dw.wfhMinHours ?? effWfhMin) || effWfhMin;
-      const stWfhMax = Number(dw.wfhMaxHours ?? effWfhMax) || effWfhMax;
+      const stOnsiteMin = dw.onsiteMinHours !== undefined ? Number(dw.onsiteMinHours) : effOnsiteMin;
+      const stOnsiteMax = dw.onsiteMaxHours !== undefined ? Number(dw.onsiteMaxHours) : effOnsiteMax;
+      const stWfhMin = dw.wfhMinHours !== undefined ? Number(dw.wfhMinHours) : effWfhMin;
+      const stWfhMax = dw.wfhMaxHours !== undefined ? Number(dw.wfhMaxHours) : effWfhMax;
       const stAutoWfhTime = normalizeHHmm(dw.autoWfhTime, effAutoWfhTime);
       const stAutoOnsiteTime = normalizeHHmm(dw.autoOnsiteCheckoutTime, effAutoOnsiteTime);
       const stPreferWfh = !stOnsiteEnabled || (
@@ -1581,6 +2074,8 @@ const activateDailyWorkload = async (req, res) => {
       const studentAccessType = (isLeave || stPreferWfh || !studentOnsite) ? 'wfh' : 'on-site';
       return {
         snap,
+        holidayExempt: false,
+        holidayReason: '',
         studentOnsite,
         studentWfh: stWfhEnabled,
         studentAccessType,
@@ -1606,11 +2101,17 @@ const activateDailyWorkload = async (req, res) => {
 
     const activatedIds = [];
     let skippedLeaveCount = 0;
+    let skippedHolidayCount = 0;
 
     for (const rawId of studentIds) {
       const sIdStr = rawId.toString();
       const isLeave = leaveStudentSet.has(sIdStr);
       const policy = resolveStudentPolicy(sIdStr, isLeave);
+
+      if (policy.holidayExempt) {
+        skippedHolidayCount += 1;
+        continue;
+      }
 
       if (isLeave && !policy.studentWfh) {
         skippedLeaveCount += 1;
@@ -1642,9 +2143,10 @@ const activateDailyWorkload = async (req, res) => {
     }
 
     if (activatedIds.length === 0) {
-      return res.status(400).json({
-        message: 'All selected students are on approved leave today and WFH is not enabled in Daily Workload.'
-      });
+      const reasonMsg = skippedHolidayCount > 0 && skippedLeaveCount === 0
+        ? 'All selected students are exempt today under Sunday/Festival holiday preferences.'
+        : 'All selected students are on approved leave or holiday exemption today.';
+      return res.status(400).json({ message: reasonMsg });
     }
 
     // Sync Attendance records strictly for activated selected students
@@ -1717,12 +2219,16 @@ const activateDailyWorkload = async (req, res) => {
     if (skippedLeaveCount > 0) {
       msgParts.push(`${skippedLeaveCount} leave student(s) skipped (On-Site only).`);
     }
+    if (skippedHolidayCount > 0) {
+      msgParts.push(`${skippedHolidayCount} student(s) skipped (Sunday/Festival holiday exclusion).`);
+    }
 
     res.status(200).json({
       success: true,
       message: msgParts.join(' '),
       activatedCount: activatedIds.length,
       skippedLeaveCount,
+      skippedHolidayCount,
       workload
     });
   } catch (error) {
@@ -1740,7 +2246,8 @@ const overrideWorkloadForAllStudents = async (req, res) => {
       workloads: rawWorkloads,
       studentIds: rawStudentIds,
       dateStr: reqDateStr,
-      reevaluateAttendance = true
+      reevaluateAttendance = true,
+      autoCalculateClusterB = true
     } = req.body;
 
     if (!batchId) {
@@ -1756,6 +2263,7 @@ const overrideWorkloadForAllStudents = async (req, res) => {
 
     await DailyWorkload.ensureClusterIndexes();
     const currentISTTime = getISTTimeStr();
+    const scalingCtx = await loadBatchScalingContext(batchId);
 
     // 1. Load target approved enrollments and confirm assigned workloads exist before mutating
     const enrollQuery = { batchId, status: 'approved' };
@@ -1763,8 +2271,8 @@ const overrideWorkloadForAllStudents = async (req, res) => {
       enrollQuery.studentId = { $in: rawStudentIds };
     }
     const targetEnrollments = await Enrollment.find(enrollQuery)
-      .populate('clusterId', 'name color isDeleted')
-      .select('studentId clusterId clusterNameSnapshot')
+      .populate('clusterId', 'name color workloadType isDeleted')
+      .select('studentId clusterId clusterNameSnapshot clusterPreferences')
       .lean();
 
     const targetIds = targetEnrollments.map(e => e.studentId).filter(Boolean);
@@ -1807,6 +2315,30 @@ const overrideWorkloadForAllStudents = async (req, res) => {
     // 2. Save any pending cluster workload changes once assigned workloads are verified
     if (Array.isArray(rawWorkloads) && rawWorkloads.length > 0) {
       const normalizedEntries = dedupeBulkWorkloads(rawWorkloads, currentISTTime);
+      if (autoCalculateClusterB !== false && scalingCtx.clusterB) {
+        const cAIdStr = scalingCtx.clusterA?._id?.toString();
+        const cBIdStr = scalingCtx.clusterB._id.toString();
+        const sourceEntry =
+          (cAIdStr && normalizedEntries.find(e => e.clusterKey === cAIdStr)) ||
+          normalizedEntries.find(e => e.clusterKey === 'batch') ||
+          null;
+        if (sourceEntry) {
+          const bIdx = normalizedEntries.findIndex(e => e.clusterKey === cBIdStr);
+          const derived = deriveClusterBWorkloadFromSource({
+            sourceWorkload: sourceEntry.setFields,
+            clusterBId: scalingCtx.clusterB._id,
+            clusterBEnrollments: scalingCtx.clusterBEnrollments,
+            existingClusterBWorkload: bIdx >= 0 ? normalizedEntries[bIdx].setFields : null,
+            dateStr,
+            festivalDateSet: scalingCtx.festivalDateSet
+          });
+          if (derived) {
+            const derivedNorm = normalizeWorkloadFields(derived, currentISTTime);
+            if (bIdx >= 0) normalizedEntries[bIdx] = derivedNorm;
+            else normalizedEntries.push(derivedNorm);
+          }
+        }
+      }
       await Promise.all(
         normalizedEntries.map(({ clusterKey, setFields }) =>
           DailyWorkload.findOneAndUpdate(
@@ -1838,6 +2370,7 @@ const overrideWorkloadForAllStudents = async (req, res) => {
     let overriddenCount = 0;
     let markedPresentCount = 0;
     let skippedLeaveCount = 0;
+    let skippedHolidayCount = 0;
 
     for (const enr of targetEnrollments) {
       const sId = enr.studentId;
@@ -1853,9 +2386,36 @@ const overrideWorkloadForAllStudents = async (req, res) => {
       const existingGrant = grantByStudent.get(sIdStr) || null;
       const att = attByStudent.get(sIdStr) || null;
 
+      const isClusterB = resolveClusterTier(cDoc || cName) === 'B';
+      const cAKey = scalingCtx.clusterA?._id?.toString();
+      const rawBaseDw = isClusterB
+        ? ((cAKey && dailyWorkloadsByCluster[cAKey]) || dailyWorkloadsByCluster.batch || dailyWorkloadsByCluster[cKey] || null)
+        : (dailyWorkloadsByCluster[cKey] || dailyWorkloadsByCluster.batch || null);
+      const scaledDw = rawBaseDw
+        ? resolveStudentEffectiveDailyWorkload({
+            baseWorkload: rawBaseDw,
+            enrollment: enr,
+            clusterTier: cDoc?.workloadType || '',
+            dateStr,
+            festivalDateSet: scalingCtx.festivalDateSet
+          })
+        : null;
+
+      if (scaledDw?.holidayExempt) {
+        skippedHolidayCount += 1;
+        if (existingGrant) {
+          bulkCheckInOps.push({
+            deleteOne: { filter: { _id: existingGrant._id } }
+          });
+        }
+        continue;
+      }
+
       const policy = resolveOverridePolicyForStudent({
         studentClusterKey: cKey,
-        workloadsByCluster: dailyWorkloadsByCluster,
+        workloadsByCluster: scaledDw
+          ? { [cKey]: scaledDw, batch: scaledDw }
+          : dailyWorkloadsByCluster,
         existingGrantAccessType: existingGrant?.accessType || att?.accessType || null,
         isOnLeave,
         currentISTTime
@@ -1978,6 +2538,9 @@ const overrideWorkloadForAllStudents = async (req, res) => {
     if (skippedLeaveCount > 0) {
       msgParts.push(`${skippedLeaveCount} leave student(s) skipped (On-Site only).`);
     }
+    if (skippedHolidayCount > 0) {
+      msgParts.push(`${skippedHolidayCount} holiday-exempt student(s) cleared.`);
+    }
 
     res.status(200).json({
       success: true,
@@ -1986,7 +2549,239 @@ const overrideWorkloadForAllStudents = async (req, res) => {
       updatedAttendancesCount: attUpdates.length,
       markedPresentCount,
       skippedLeaveCount,
+      skippedHolidayCount,
       dailyWorkloadsByCluster
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// Helper: after adding/removing a festival date, sync today's Cluster B DailyWorkload and week's published tasks
+const syncAfterFestivalChange = async ({ batchId, targetDateStr, isAdded, actor }) => {
+  const DailyWorkload = require('../models/DailyWorkload');
+  const Enrollment = require('../models/Enrollment');
+  const Attendance = require('../models/Attendance');
+  const Task = require('../models/Task');
+  const StudentTaskAllocation = require('../models/StudentTaskAllocation');
+  const { evaluateAttendanceRecord } = require('./attendanceController');
+  const { resolveTaskEffectiveISTDateStr, getISTWeekBucketForDateStr } = require('../utils/weeklyWorkloadPublication');
+  const { autoSyncClusterBWorkloadForPublishedTasks } = require('./workloadPublicationController');
+
+  const todayStr = getISTDateStr();
+  if (targetDateStr === todayStr) {
+    const scalingCtx = await loadBatchScalingContext(batchId);
+    const sourceKeys = [
+      ...(scalingCtx.clusterA?._id ? [scalingCtx.clusterA._id.toString()] : []),
+      'batch'
+    ];
+    const sourceDw = await DailyWorkload.findOne({
+      batchId,
+      dateStr: todayStr,
+      clusterKey: { $in: sourceKeys }
+    }).sort({ clusterKey: 1 }).lean();
+
+    if (sourceDw && scalingCtx.clusterB) {
+      const derived = await autoSyncClusterBDailyWorkloadFromSource({
+        batchId,
+        dateStr: todayStr,
+        sourceWorkload: sourceDw,
+        updatedBy: actor?._id,
+        DailyWorkload
+      });
+      if (derived) {
+        await syncScopedStudentsForWorkload({
+          batchId,
+          dateStr: todayStr,
+          clusterKey: buildClusterKey(derived.clusterId),
+          effectiveClusterId: derived.clusterId,
+          setFields: derived.toObject ? derived.toObject() : derived,
+          currentISTTime: getISTTimeStr(),
+          saveOnly: true,
+          scalingCtx,
+          DailyWorkload,
+          Enrollment,
+          Attendance,
+          evaluateAttendanceRecord
+        });
+      }
+    }
+  }
+
+  // Update tasks falling on targetDateStr & re-sync Cluster B weekly allocations if applicable
+  const bucket = getISTWeekBucketForDateStr(targetDateStr);
+  const allBatchTasks = await Task.find({ batchId, status: { $ne: 'draft' } })
+    .select('_id title batchId clusterId clusterNameSnapshot category workloadCategory scheduledAt dueDate status')
+    .lean();
+
+  const sameDayTasks = allBatchTasks.filter(t => resolveTaskEffectiveISTDateStr(t) === targetDateStr);
+  if (sameDayTasks.length > 0) {
+    const sameDayIds = sameDayTasks.map(t => t._id);
+    if (isAdded) {
+      await Task.updateMany(
+        { _id: { $in: sameDayIds } },
+        { $set: { workloadCategory: 'festival_holiday' } }
+      );
+      await StudentTaskAllocation.updateMany(
+        {
+          batchId,
+          taskId: { $in: sameDayIds },
+          status: 'active',
+          'approvedExclusions.excludeFestivalWorkload': true
+        },
+        {
+          $set: {
+            status: 'removed',
+            removedAt: new Date(),
+            removalReason: `Marked Festival Holiday (${targetDateStr})`
+          }
+        }
+      );
+    } else {
+      await Task.updateMany(
+        { _id: { $in: sameDayIds }, workloadCategory: 'festival_holiday' },
+        { $set: { workloadCategory: 'regular_classroom' } }
+      );
+    }
+  }
+
+  const weekTasks = allBatchTasks.filter(t => {
+    const d = resolveTaskEffectiveISTDateStr(t);
+    return bucket.weekStartDate && bucket.weekEndDate && d >= bucket.weekStartDate && d <= bucket.weekEndDate;
+  });
+  if (weekTasks.length > 0) {
+    await autoSyncClusterBWorkloadForPublishedTasks({
+      batchId,
+      tasks: weekTasks,
+      actor
+    }).catch(err => console.warn('Festival task auto-sync warning:', err.message));
+  }
+};
+
+// @desc    Get festival/holiday dates configured by mentor for a batch
+// @route   GET /api/checkin-access/festivals/:batchId
+// @access  Private (Mentor/Admin)
+const getBatchFestivals = async (req, res) => {
+  try {
+    const { batchId } = req.params;
+    const Batch = require('../models/Batch');
+    const batch = await Batch.findById(batchId).select('batchName mentorId mentors festivalDates').lean();
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found.' });
+    }
+    if (!isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to manage festival dates for this batch.' });
+    }
+
+    const todayDateStr = getISTDateStr();
+    const festivalDates = [...(batch.festivalDates || [])]
+      .sort((a, b) => String(a.dateStr || '').localeCompare(String(b.dateStr || '')));
+    const todayFestival = festivalDates.find(f => f.dateStr === todayDateStr) || null;
+
+    res.status(200).json({
+      success: true,
+      batchId,
+      batchName: batch.batchName,
+      todayDateStr,
+      todayFestival,
+      festivalDates
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Add or update a festival/public holiday date for a batch
+// @route   POST /api/checkin-access/festivals/:batchId
+// @access  Private (Mentor/Admin)
+const upsertBatchFestival = async (req, res) => {
+  try {
+    const { batchId } = req.params;
+    const { dateStr, name } = req.body;
+    const normalizedDate = String(dateStr || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) {
+      return res.status(400).json({ message: 'Valid dateStr (YYYY-MM-DD) is required.' });
+    }
+
+    const Batch = require('../models/Batch');
+    const batch = await Batch.findById(batchId).select('batchName mentorId mentors festivalDates');
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found.' });
+    }
+    if (!isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to manage festival dates for this batch.' });
+    }
+
+    const festivalName = String(name || '').trim() || 'Festival Holiday';
+    const existingList = (batch.festivalDates || []).filter(f => f.dateStr !== normalizedDate);
+    existingList.push({ dateStr: normalizedDate, name: festivalName });
+    existingList.sort((a, b) => String(a.dateStr).localeCompare(String(b.dateStr)));
+
+    batch.festivalDates = existingList;
+    await batch.save();
+
+    await syncAfterFestivalChange({
+      batchId,
+      targetDateStr: normalizedDate,
+      isAdded: true,
+      actor: req.user
+    });
+
+    const todayDateStr = getISTDateStr();
+    const todayFestival = existingList.find(f => f.dateStr === todayDateStr) || null;
+
+    res.status(200).json({
+      success: true,
+      message: `Marked ${normalizedDate} (${festivalName}) as a Festival Holiday. Students with "No Festival" exclusion will receive 0 workload on this date.`,
+      todayDateStr,
+      todayFestival,
+      festivalDates: existingList
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Remove a festival/holiday date from a batch
+// @route   DELETE /api/checkin-access/festivals/:batchId/:dateStr
+// @access  Private (Mentor/Admin)
+const deleteBatchFestival = async (req, res) => {
+  try {
+    const { batchId, dateStr } = req.params;
+    const normalizedDate = String(dateStr || '').trim();
+
+    const Batch = require('../models/Batch');
+    const batch = await Batch.findById(batchId).select('batchName mentorId mentors festivalDates');
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found.' });
+    }
+    if (!isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to manage festival dates for this batch.' });
+    }
+
+    const existingList = (batch.festivalDates || [])
+      .filter(f => f.dateStr !== normalizedDate)
+      .sort((a, b) => String(a.dateStr).localeCompare(String(b.dateStr)));
+
+    batch.festivalDates = existingList;
+    await batch.save();
+
+    await syncAfterFestivalChange({
+      batchId,
+      targetDateStr: normalizedDate,
+      isAdded: false,
+      actor: req.user
+    });
+
+    const todayDateStr = getISTDateStr();
+    const todayFestival = existingList.find(f => f.dateStr === todayDateStr) || null;
+
+    res.status(200).json({
+      success: true,
+      message: `Removed Festival Holiday on ${normalizedDate}.`,
+      todayDateStr,
+      todayFestival,
+      festivalDates: existingList
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -2003,6 +2798,9 @@ module.exports = {
   saveBulkDailyWorkloads,
   overrideWorkloadForAllStudents,
   activateDailyWorkload,
+  getBatchFestivals,
+  upsertBatchFestival,
+  deleteBatchFestival,
   triggerAutoWfhGrant,
   triggerAutoOnsiteCheckoutAndRevoke,
   getISTTimeStr,

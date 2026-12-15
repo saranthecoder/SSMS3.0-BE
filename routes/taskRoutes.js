@@ -7,16 +7,22 @@ const {
   updateTask,
   cloneTask,
   deleteTask,
+  bulkDeleteTasks,
   getBatchTrackerData,
   toggleTaskSubmission,
   parseGoogleSheet,
+  parseCodingGoogleSheetEndpoint,
   bulkCreateTasks,
-  getTaskSequenceInfo
+  getTaskSequenceInfo,
+  getClusterBScheduledLoads
 } = require('../controllers/taskController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
 router.get('/sequence-info', protect, mentorOrAdmin, getTaskSequenceInfo);
+router.get('/cluster-b-loads', protect, mentorOrAdmin, getClusterBScheduledLoads);
+router.post('/bulk-delete', protect, mentorOrAdmin, bulkDeleteTasks);
 router.post('/parse-gsheet', protect, mentorOrAdmin, parseGoogleSheet);
+router.post('/parse-coding-gsheet', protect, mentorOrAdmin, parseCodingGoogleSheetEndpoint);
 router.post('/bulk', protect, mentorOrAdmin, bulkCreateTasks);
 
 router.route('/tracker/toggle')

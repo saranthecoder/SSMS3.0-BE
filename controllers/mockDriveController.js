@@ -167,12 +167,22 @@ const parseMockDriveGoogleSheet = async (req, res) => {
   }
 };
 
+const invalidateMockDriveCaches = (batchId = null, studentId = null) => {
+  try {
+    const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+    const { invalidateMonitorCache } = require('./publicController');
+    invalidateStudentAnalyticsCache(studentId || null);
+    invalidateLeaderboardCache(batchId || null);
+    if (typeof invalidateMonitorCache === 'function') invalidateMonitorCache();
+  } catch {}
+};
+
 // @desc    Confirm and save mock drive scores (auto-grading unmatched students to 0)
 // @route   POST /api/mock-drives
 // @access  Private/Admin
 const saveMockDrive = async (req, res) => {
   try {
-    const { title, testType = 'Mock Drive', batchId, maxMarks = 749, roundHeaders = [], scores } = req.body;
+    const { title, testType = 'Mock Drive', batchId, maxMarks = 749, roundHeaders = [], scores, hideFromLeaderboard = false } = req.body;
     if (!title) return res.status(400).json({ message: 'Title is required' });
     if (!batchId) return res.status(400).json({ message: 'Batch ID is required' });
     if (!scores || !Array.isArray(scores)) return res.status(400).json({ message: 'Scores list is required' });
@@ -184,6 +194,7 @@ const saveMockDrive = async (req, res) => {
       batchId,
       maxMarks,
       roundHeaders: Array.isArray(roundHeaders) ? roundHeaders : [],
+      hideFromLeaderboard: Boolean(hideFromLeaderboard),
       createdBy: req.user._id
     });
 
@@ -459,12 +470,12 @@ const getMockDriveScores = async (req, res) => {
   }
 };
 
-// @desc    Update mock drive metadata (title, maxMarks, date)
+// @desc    Update mock drive metadata (title, testType, maxMarks, date, hideFromLeaderboard)
 // @route   PUT /api/mock-drives/:id
 // @access  Private/Admin
 const updateMockDrive = async (req, res) => {
   try {
-    const { title, testType, maxMarks, date } = req.body;
+    const { title, testType, maxMarks, date, hideFromLeaderboard } = req.body;
     const mockDrive = await MockDrive.findById(req.params.id);
     if (!mockDrive) return res.status(404).json({ message: 'Mock drive not found' });
 
@@ -472,8 +483,12 @@ const updateMockDrive = async (req, res) => {
     if (testType !== undefined) mockDrive.testType = testType;
     mockDrive.maxMarks = maxMarks !== undefined ? Number(maxMarks) : mockDrive.maxMarks;
     mockDrive.date = date !== undefined ? date : mockDrive.date;
+    if (hideFromLeaderboard !== undefined) {
+      mockDrive.hideFromLeaderboard = Boolean(hideFromLeaderboard === true || String(hideFromLeaderboard).toLowerCase() === 'true');
+    }
 
     await mockDrive.save();
+    invalidateMockDriveCaches(mockDrive.batchId);
     res.json({ message: 'Mock drive updated successfully', mockDrive });
   } catch (error) {
     res.status(500).json({ message: error.message });

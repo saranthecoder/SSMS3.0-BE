@@ -203,3 +203,34 @@ test('evaluateBatchEligibility re-evaluates yesterday logged hours against yeste
   assert.strictEqual(eligibilityByStudent.stuAbsentShort.yesterdayStatus, 'Absent');
   assert.strictEqual(eligibilityByStudent.stuAbsentShort.presentYesterday, false);
 });
+
+test('evaluateBatchEligibility excludes isOptional tasks from check-in pending counts and eligibility', () => {
+  const batchId = 'b1';
+  const prevTasks = [
+    { _id: 't_req', title: 'W4D1T1', category: 'CW', batchId, clusterId: null, isOptional: false, createdAt: '2026-12-13T00:00:00Z' },
+    { _id: 't_opt', title: 'W4D1T2', category: 'HW', batchId, clusterId: null, isOptional: true, createdAt: '2026-12-13T00:00:00Z' }
+  ];
+
+  const { eligibilityByStudent, summary } = evaluateBatchEligibility({
+    studentIds: ['stuDoneRequired', 'stuMissedRequired'],
+    prevTasks,
+    enrollments: [
+      { studentId: 'stuDoneRequired', batchId, clusterId: null },
+      { studentId: 'stuMissedRequired', batchId, clusterId: null }
+    ],
+    submissions: [
+      { studentId: 'stuDoneRequired', taskId: 't_req', status: 'submitted' }
+    ]
+  });
+
+  assert.strictEqual(summary.totalPrevTasks, 1);
+  assert.strictEqual(summary.completedAllPrevTasksCount, 1);
+  assert.strictEqual(eligibilityByStudent.stuDoneRequired.totalPrevTasks, 1);
+  assert.strictEqual(eligibilityByStudent.stuDoneRequired.completedPrevTasksCount, 1);
+  assert.strictEqual(eligibilityByStudent.stuDoneRequired.completedAllPrevTasks, true);
+  assert.deepStrictEqual(eligibilityByStudent.stuDoneRequired.pendingPrevTasks, []);
+
+  assert.strictEqual(eligibilityByStudent.stuMissedRequired.completedAllPrevTasks, false);
+  assert.strictEqual(eligibilityByStudent.stuMissedRequired.pendingPrevTasks.length, 1);
+  assert.strictEqual(eligibilityByStudent.stuMissedRequired.pendingPrevTasks[0].title, 'W4D1T1');
+});

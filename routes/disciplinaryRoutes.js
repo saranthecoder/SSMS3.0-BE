@@ -7,6 +7,7 @@ const {
   getMyDisciplinaryStatus,
   submitDisciplinaryLetter,
   issueWarningCard,
+  issueMonetaryFine,
   getDisciplinaryOverview,
   reviewDisciplinaryAppeal,
   previewAbsenceCheck,
@@ -25,6 +26,7 @@ router.get('/my-status', protect, getMyDisciplinaryStatus);
 router.post('/submit-letter', protect, submitDisciplinaryLetter);
 
 router.post('/warnings', protect, mentorOrAdmin, issueWarningCard);
+router.post('/monetary-fine', protect, mentorOrAdmin, issueMonetaryFine);
 router.get('/overview', protect, mentorOrAdmin, getDisciplinaryOverview);
 router.get('/warning-pool/preview', protect, mentorOrAdmin, previewWarningPoolDistribution);
 router.post('/warning-pool/distribute', protect, mentorOrAdmin, distributeWarningPool);

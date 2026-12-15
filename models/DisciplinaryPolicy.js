@@ -36,9 +36,13 @@ const disciplinaryPolicySchema = new mongoose.Schema({
   },
   maxWarningsBeforeBlock: {
     type: Number,
-    default: 3,
+    default: 5,
     min: 1,
     max: 10
+  },
+  policyVersion: {
+    type: Number,
+    default: 2
   },
   coinPenaltyPercent: {
     type: Number,

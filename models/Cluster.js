@@ -25,6 +25,11 @@ const clusterSchema = new mongoose.Schema({
     enum: CLUSTER_COLORS,
     default: 'indigo'
   },
+  workloadType: {
+    type: String,
+    enum: ['structured', 'flexible'],
+    default: 'structured'
+  },
   createdBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',

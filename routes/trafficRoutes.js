@@ -6,6 +6,7 @@ const BackendServer = require('../models/BackendServer');
 const TrafficConfig = require('../models/TrafficConfig');
 
 const metricsService = require('../utils/metricsService');
+const socketHandlers = require('../sockets/socketHandlers');
 const RenderHostingUsage = require('../models/RenderHostingUsage');
 const {
   calculateUsageMetrics,
@@ -13,6 +14,69 @@ const {
   fetchRenderServicesIfConfigured,
   getOrInitUsageDoc
 } = require('../utils/renderUsageService');
+
+const normalizeMaintenanceState = async (configDoc) => {
+  if (!configDoc || !configDoc.maintenanceMode) {
+    return {
+      enabled: false,
+      endsAt: null,
+      message: '',
+      startedAt: null,
+      startedByName: ''
+    };
+  }
+  const m = configDoc.maintenanceMode;
+  if (m.enabled && m.endsAt && Date.now() >= new Date(m.endsAt).getTime()) {
+    configDoc.maintenanceMode.enabled = false;
+    configDoc.maintenanceMode.endsAt = null;
+    try {
+      await configDoc.save();
+      socketHandlers.broadcast('maintenance-updated', {
+        enabled: false,
+        endsAt: null,
+        message: '',
+        startedAt: null,
+        startedByName: ''
+      });
+    } catch {}
+    return {
+      enabled: false,
+      endsAt: null,
+      message: '',
+      startedAt: null,
+      startedByName: ''
+    };
+  }
+  return {
+    enabled: Boolean(m.enabled),
+    endsAt: m.endsAt || null,
+    message: m.message || '',
+    startedAt: m.startedAt || null,
+    startedByName: m.startedByName || ''
+  };
+};
+
+let maintenanceExpiryTimer = null;
+const scheduleMaintenanceExpiryBroadcast = (endsAtDate) => {
+  if (maintenanceExpiryTimer) {
+    clearTimeout(maintenanceExpiryTimer);
+    maintenanceExpiryTimer = null;
+  }
+  if (!endsAtDate) return;
+  const delayMs = new Date(endsAtDate).getTime() - Date.now();
+  // Node timers cap cleanly at ~24.8 days; for longer durations public-config & cron still auto-expire
+  if (delayMs > 0 && delayMs <= 2147483000) {
+    maintenanceExpiryTimer = setTimeout(async () => {
+      try {
+        const cfg = await TrafficConfig.findOne();
+        await normalizeMaintenanceState(cfg);
+      } catch {}
+    }, delayMs + 250);
+    if (typeof maintenanceExpiryTimer.unref === 'function') {
+      maintenanceExpiryTimer.unref();
+    }
+  }
+};
 
 // @route   GET /api/traffic/public-config
 // @desc    Get active servers and routing policy (Public endpoint for client Axios)
@@ -37,6 +101,7 @@ router.get('/public-config', async (req, res) => {
     }
 
     const config = await TrafficConfig.findOne();
+    const maintenanceMode = await normalizeMaintenanceState(config);
     const liveMetrics = metricsService.getSnapshot();
     const STALE_HEALTH_MS = 15 * 60 * 1000; // 15 minutes
     const now = Date.now();
@@ -48,6 +113,7 @@ router.get('/public-config', async (req, res) => {
       policy: config ? config.policy : 'round-robin',
       cpuThreshold: config ? config.cpuThreshold : 80,
       manualSelectedServerId: config ? config.manualSelectedServerId : null,
+      maintenanceMode,
       servers: servers.map(s => {
         const isStale = s.lastHealthCheck ? (now - new Date(s.lastHealthCheck).getTime() > STALE_HEALTH_MS) : true;
         const effectiveStatus = isStale ? 'unknown' : s.status;
@@ -354,6 +420,86 @@ router.post('/config', protect, admin, async (req, res) => {
     res.json(updatedConfig);
   } catch (error) {
     res.status(500).json({ message: 'Error updating traffic config', error: error.message });
+  }
+});
+
+// @route   GET /api/traffic/maintenance
+// @desc    Get current student portal maintenance mode status & expiry countdown timestamp
+// @access  Public
+router.get('/maintenance', async (req, res) => {
+  try {
+    const config = await TrafficConfig.findOne();
+    const maintenanceMode = await normalizeMaintenanceState(config);
+    res.json({ maintenanceMode });
+  } catch (error) {
+    res.status(500).json({ message: 'Error retrieving maintenance mode', error: error.message });
+  }
+});
+
+// @route   POST /api/traffic/maintenance
+// @desc    Admin activates/updates/ends student portal under-maintenance mode with timer
+// @access  Private/Admin
+router.post('/maintenance', protect, admin, async (req, res) => {
+  try {
+    const { enabled, durationMinutes, endsAt, message = '' } = req.body || {};
+    let config = await TrafficConfig.findOne();
+    if (!config) {
+      config = new TrafficConfig();
+    }
+
+    if (enabled) {
+      let parsedEnd = null;
+      if (endsAt) {
+        parsedEnd = new Date(endsAt);
+      } else {
+        const mins = Math.max(1, Math.min(10080, Number(durationMinutes) || 15));
+        parsedEnd = new Date(Date.now() + mins * 60 * 1000);
+      }
+
+      if (Number.isNaN(parsedEnd.getTime()) || parsedEnd.getTime() <= Date.now()) {
+        return res.status(400).json({ message: 'Maintenance end time must be in the future.' });
+      }
+
+      config.maintenanceMode = {
+        enabled: true,
+        endsAt: parsedEnd,
+        message: String(message || '').trim() || 'Platform upgrades & scheduled maintenance in progress. Please wait until the timer completes.',
+        startedAt: new Date(),
+        startedByName: req.user?.name || 'Admin'
+      };
+      await config.save();
+      const state = await normalizeMaintenanceState(config);
+      scheduleMaintenanceExpiryBroadcast(parsedEnd);
+      try {
+        socketHandlers.broadcast('maintenance-updated', state);
+      } catch {}
+      return res.json({
+        success: true,
+        message: 'Student panel is now in Under Maintenance mode.',
+        maintenanceMode: state
+      });
+    }
+
+    config.maintenanceMode = {
+      enabled: false,
+      endsAt: null,
+      message: '',
+      startedAt: null,
+      startedByName: ''
+    };
+    await config.save();
+    scheduleMaintenanceExpiryBroadcast(null);
+    const cleared = { enabled: false, endsAt: null, message: '', startedAt: null, startedByName: '' };
+    try {
+      socketHandlers.broadcast('maintenance-updated', cleared);
+    } catch {}
+    res.json({
+      success: true,
+      message: 'Maintenance mode ended. Student panel restored to normal.',
+      maintenanceMode: cleared
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Error updating maintenance mode', error: error.message });
   }
 });
 

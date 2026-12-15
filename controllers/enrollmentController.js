@@ -66,9 +66,21 @@ const approveEnrollment = async (req, res) => {
       enrollment.status = 'approved';
       const updatedEnrollment = await enrollment.save();
 
-      // Automatically add newly approved student into the official batch classroom group
+      // Automatically add newly approved student into the official batch classroom group & default Cluster A
       if (enrollment.batchId) {
         ensureBatchCommonGroup(enrollment.batchId).catch(err => console.warn('Enrollment group sync error:', err.message));
+        try {
+          const { ensureDefaultClusterAForBatch } = require('./clusterController');
+          await ensureDefaultClusterAForBatch({
+            batchId: enrollment.batchId,
+            studentIds: [enrollment.studentId],
+            actorId: req.user._id,
+            shiftReasonOverride: 'assigned',
+            onlyUnassigned: true
+          });
+        } catch (clusterErr) {
+          console.warn('Default Cluster A enrollment assignment warning:', clusterErr.message);
+        }
       }
 
       try {

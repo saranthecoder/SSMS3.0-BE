@@ -475,7 +475,7 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       LeetcodeSubmission.aggregate(leetcodeAggPipeline),
 
       MockDriveScore.find()
-        .populate('mockDriveId', 'title testType maxMarks roundHeaders date')
+        .populate('mockDriveId', 'title testType maxMarks roundHeaders date hideFromLeaderboard')
         .lean(),
 
       Enrollment.find()
@@ -859,12 +859,10 @@ const buildMonitorPayload = async (pin, cacheKey) => {
       });
     });
 
-    const studentMockScores = {};
-    effectiveMockDriveScores.forEach(score => {
-      if (score.studentId && score.attended) {
-        const sId = score.studentId._id ? score.studentId._id.toString() : score.studentId.toString();
-        studentMockScores[sId] = (studentMockScores[sId] || 0) + (score.totalMarks || 0);
-      }
+    const { resolveBatchLeaderboardMode, aggregateVisibleMockScores } = require('../utils/leaderboardHelper');
+    const studentMockScores = aggregateVisibleMockScores({
+      mockDriveScores: effectiveMockDriveScores,
+      requireAttended: true
     });
 
     // Pre-index active student set in O(N)
@@ -878,6 +876,9 @@ const buildMonitorPayload = async (pin, cacheKey) => {
     const studentData = effectiveStudents.map(student => {
       const sId = student._id.toString();
       const batchId = studentBatchMap[sId] || null;
+      const batchObj = batchId ? hydrateBatch(batchId) : null;
+      const leaderboardMode = resolveBatchLeaderboardMode(batchObj);
+      const isMockOnly = leaderboardMode === 'mock_drive_only';
       const clusterMeta = studentClusterMap[sId] || { clusterId: null, clusterName: '', clusterColor: 'indigo' };
       const att = attendanceMap[sId] || { totalSeconds: 0, daysPresentCount: 0 };
       const isActive = activeStudentSet.has(sId);
@@ -890,10 +891,12 @@ const buildMonitorPayload = async (pin, cacheKey) => {
         avgGrade: 0
       };
 
-      const totalTaskScore = subStats.totalTaskScore;
       const totalMockDriveScore = studentMockScores[sId] || 0;
-      const streakScore = (student.leetcodeStreak || 0) * 10;
-      const overallScore = totalTaskScore + totalMockDriveScore + streakScore;
+      const totalTaskScore = isMockOnly ? 0 : subStats.totalTaskScore;
+      const streakScore = isMockOnly ? 0 : (student.leetcodeStreak || 0) * 10;
+      const overallScore = isMockOnly
+        ? totalMockDriveScore
+        : (totalTaskScore + totalMockDriveScore + streakScore);
 
       return {
         ...student,
@@ -911,6 +914,8 @@ const buildMonitorPayload = async (pin, cacheKey) => {
         avgGrade: subStats.avgGrade,
         totalTaskScore,
         totalMockDriveScore,
+        leetcodeStreak: isMockOnly ? 0 : (student.leetcodeStreak || 0),
+        leaderboardMode,
         overallScore
       };
     });

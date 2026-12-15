@@ -211,7 +211,7 @@ const gradeAndFinalizeAttempt = async (
           try {
             const socketHandlers = require('../sockets/socketHandlers');
             socketHandlers.emitToUser(studentUser._id.toString(), 'coins-received', {
-              sender: { name: 'SSMS Quizzes' },
+              sender: { name: 'SRSMS Quizzes' },
               amount: actualCoins,
               xpAmount: actualXp,
               newCoins: studentUser.coins,

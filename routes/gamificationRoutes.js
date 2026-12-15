@@ -1,9 +1,10 @@
 const router = require('express').Router();
-const { protect, admin } = require('../middleware/authMiddleware');
+const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 const {
   getGamificationStatus,
   claimDailyLogin,
   dailySpin,
+  buySpinTicket,
   openChestEndpoint,
   buyChestEndpoint,
   getStreaks,
@@ -24,6 +25,17 @@ const {
   allocateCoinsAndXP,
   getAdminGamificationEvents
 } = require('../controllers/gamificationController');
+const {
+  getBankAccount,
+  manageVaultBalance,
+  searchStudentByRollNumber,
+  lookupBankAccount,
+  transferBankCoins,
+  getMentorTreasury,
+  getTreasuryStudents,
+  sendTreasuryRewards,
+  freezeStudentBankAccounts
+} = require('../controllers/bankController');
 
 // Status & Profile
 router.get('/status', protect, getGamificationStatus);
@@ -32,9 +44,21 @@ router.get('/streaks', protect, getStreaks);
 router.get('/reward-history', protect, getRewardHistory);
 router.get('/achievements', protect, getAchievements);
 
+// SR Bank of India & Mentor Treasury
+router.get('/bank', protect, getBankAccount);
+router.post('/bank/vault', protect, manageVaultBalance);
+router.get('/bank/search-roll', protect, searchStudentByRollNumber);
+router.get('/bank/lookup-account', protect, lookupBankAccount);
+router.post('/bank/transfer', protect, transferBankCoins);
+router.get('/bank/mentor-treasury', protect, mentorOrAdmin, getMentorTreasury);
+router.get('/bank/treasury-students', protect, mentorOrAdmin, getTreasuryStudents);
+router.post('/bank/send-rewards', protect, mentorOrAdmin, sendTreasuryRewards);
+router.post('/bank/freeze', protect, mentorOrAdmin, freezeStudentBankAccounts);
+
 // Daily Systems
 router.post('/daily-login', protect, claimDailyLogin);
 router.post('/daily-spin', protect, dailySpin);
+router.post('/buy-spin-ticket', protect, buySpinTicket);
 router.post('/open-chest', protect, openChestEndpoint);
 router.post('/buy-chest', protect, buyChestEndpoint);
 
@@ -52,9 +76,11 @@ router.delete('/admin/shop/:id', protect, admin, deleteShopItem);
 router.post('/admin/allocate-coins', protect, admin, allocateCoinsAndXP);
 router.get('/admin/events', protect, admin, getAdminGamificationEvents);
 
-// Missions
+// Missions & Daily Quests
 router.get('/missions', protect, getMissions);
 router.post('/missions/:id/claim', protect, claimMissionReward);
+router.get('/daily-quests', protect, getMissions);
+router.post('/daily-quests/:id/claim', protect, claimMissionReward);
 
 // Leaderboards
 router.get('/leaderboards/:type', protect, getLeaderboard);

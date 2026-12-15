@@ -2,7 +2,8 @@ const Attendance = require('../models/Attendance');
 const CheckInAccess = require('../models/CheckInAccess');
 const DailyWorkload = require('../models/DailyWorkload');
 const ClusterMembership = require('../models/ClusterMembership');
-const { buildClusterKey, resolveClusterIdForDate, normalizeIdStr } = require('../utils/clusterHelper');
+const { buildClusterKey, resolveClusterIdForDate, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
+const { buildFestivalDateSet, resolveStudentEffectiveDailyWorkload } = require('../utils/workloadPayload');
 
 const getISTDateStr = (date = new Date()) => {
   const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
@@ -15,7 +16,10 @@ const getISTDateStr = (date = new Date()) => {
 const getBatchHourLimits = async (studentId, dateStr = null, forcedAccessType = null) => {
   try {
     const Enrollment = require('../models/Enrollment');
-    const enrollment = await Enrollment.findOne({ studentId, status: 'approved' }).populate('batchId').lean();
+    const enrollment = await Enrollment.findOne({ studentId, status: 'approved' })
+      .populate('batchId')
+      .populate('clusterId', 'name workloadType isDeleted')
+      .lean();
     const batch = enrollment && enrollment.batchId ? enrollment.batchId : null;
 
     const targetDate = dateStr || getISTDateStr();
@@ -26,22 +30,52 @@ const getBatchHourLimits = async (studentId, dateStr = null, forcedAccessType = 
 
     let dailyWl = null;
     if (batch && batch._id) {
-      const cKey = buildClusterKey(access?.clusterId || enrollment?.clusterId);
-      if (cKey !== 'batch') {
-        dailyWl = await DailyWorkload.findOne({ batchId: batch._id, clusterKey: cKey, dateStr: targetDate }).lean();
-      }
-      if (!dailyWl) {
-        dailyWl = await DailyWorkload.findOne({ batchId: batch._id, clusterKey: 'batch', dateStr: targetDate }).lean();
+      const isClusterB = resolveClusterTier(enrollment?.clusterId || enrollment?.clusterNameSnapshot || '') === 'B';
+      if (isClusterB) {
+        const Cluster = require('../models/Cluster');
+        const clusterA = await Cluster.findOne({ batchId: batch._id, isDeleted: false, workloadType: 'A' }).select('_id').lean();
+        if (clusterA?._id) {
+          dailyWl = await DailyWorkload.findOne({ batchId: batch._id, clusterKey: buildClusterKey(clusterA._id), dateStr: targetDate }).lean();
+        }
+        if (!dailyWl) {
+          dailyWl = await DailyWorkload.findOne({ batchId: batch._id, clusterKey: 'batch', dateStr: targetDate }).lean();
+        }
+      } else {
+        const cKey = buildClusterKey(access?.clusterId || enrollment?.clusterId);
+        if (cKey !== 'batch') {
+          dailyWl = await DailyWorkload.findOne({ batchId: batch._id, clusterKey: cKey, dateStr: targetDate }).lean();
+        }
+        if (!dailyWl) {
+          dailyWl = await DailyWorkload.findOne({ batchId: batch._id, clusterKey: 'batch', dateStr: targetDate }).lean();
+        }
       }
     }
 
+    const festivalDateSet = buildFestivalDateSet(batch?.festivalDates);
+    const effectiveDw = dailyWl
+      ? resolveStudentEffectiveDailyWorkload({
+          baseWorkload: dailyWl,
+          enrollment,
+          dateStr: targetDate,
+          festivalDateSet
+        })
+      : null;
+
     const mode = forcedAccessType || (access && access.accessType) || 'on-site';
 
-    // Default admin/workload limits based on work mode
-    const defaultOnsiteMin = (dailyWl && dailyWl.onsiteMinHours) || batch?.onsiteMinHours || 2;
-    const defaultOnsiteMax = (dailyWl && dailyWl.onsiteMaxHours) || batch?.onsiteMaxHours || 10;
-    const defaultWfhMin = (dailyWl && dailyWl.wfhMinHours) || batch?.wfhMinHours || 3;
-    const defaultWfhMax = (dailyWl && dailyWl.wfhMaxHours) || batch?.wfhMaxHours || 10;
+    // Default admin/workload limits based on work mode (respects Cluster B % scaling + exclusions)
+    const defaultOnsiteMin = (effectiveDw && effectiveDw.onsiteMinHours !== undefined)
+      ? effectiveDw.onsiteMinHours
+      : ((dailyWl && dailyWl.onsiteMinHours) || batch?.onsiteMinHours || 2);
+    const defaultOnsiteMax = (effectiveDw && effectiveDw.onsiteMaxHours !== undefined)
+      ? effectiveDw.onsiteMaxHours
+      : ((dailyWl && dailyWl.onsiteMaxHours) || batch?.onsiteMaxHours || 10);
+    const defaultWfhMin = (effectiveDw && effectiveDw.wfhMinHours !== undefined)
+      ? effectiveDw.wfhMinHours
+      : ((dailyWl && dailyWl.wfhMinHours) || batch?.wfhMinHours || 3);
+    const defaultWfhMax = (effectiveDw && effectiveDw.wfhMaxHours !== undefined)
+      ? effectiveDw.wfhMaxHours
+      : ((dailyWl && dailyWl.wfhMaxHours) || batch?.wfhMaxHours || 10);
 
     let minRequired = (mode === 'wfh') ? defaultWfhMin : defaultOnsiteMin;
     let maxAllowed = (mode === 'wfh') ? defaultWfhMax : defaultOnsiteMax;
@@ -391,6 +425,35 @@ const checkIn = async (req, res) => {
       accessQuery.batchId = allowedBatchId;
     }
     const access = await CheckInAccess.findOne(accessQuery);
+
+    const MobileCollectionSession = require('../models/MobileCollectionSession');
+    const MobileCollectionRecord = require('../models/MobileCollectionRecord');
+    const { evaluateMobileCheckInRestriction } = require('../utils/mobileCollectionHelper');
+
+    const checkBatchId = access?.batchId || allowedBatchId || (myEnrollments[0]?.batchId?._id || myEnrollments[0]?.batchId || null);
+    const effectiveCheckType = access?.accessType || 'on-site';
+    if (checkBatchId && effectiveCheckType !== 'wfh') {
+      const [mobBatch, mobSession, mobRecord] = await Promise.all([
+        Batch.findById(checkBatchId).select('requireMobileCollection').lean(),
+        MobileCollectionSession.findOne({ batchId: checkBatchId, dateStr }).select('isActive isEnforced').lean(),
+        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: checkBatchId, dateStr }).select('status scannedAt confirmedAt').lean()
+      ]);
+      const mobGate = evaluateMobileCheckInRestriction({
+        batch: mobBatch,
+        session: mobSession,
+        record: mobRecord,
+        accessType: effectiveCheckType,
+        isTempAccessWithoutCheckIn: false
+      });
+      if (!mobGate.allowed) {
+        return res.status(403).json({
+          message: mobGate.message,
+          code: mobGate.code,
+          mobileStatus: mobGate.status
+        });
+      }
+    }
+
     if (!access) {
       return res.status(400).json({ message: 'Check-in access not granted for this batch today. Please contact your admin.' });
     }

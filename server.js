@@ -1,4 +1,8 @@
 const express = require('express');
+const dns = require('dns');
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {}
 const mongoose = require('mongoose');
 const dotenv = require('dotenv');
 const cookieParser = require('cookie-parser');
@@ -15,9 +19,13 @@ connectDB().then(async () => {
   try {
     const DailyWorkload = require('./models/DailyWorkload');
     const QuizAttempt = require('./models/QuizAttempt');
+    const MobileCollectionSession = require('./models/MobileCollectionSession');
+    const MobileCollectionRecord = require('./models/MobileCollectionRecord');
     await Promise.all([
       DailyWorkload.ensureClusterIndexes(),
-      QuizAttempt.ensureAttemptIndexes()
+      QuizAttempt.ensureAttemptIndexes(),
+      MobileCollectionSession.createIndexes(),
+      MobileCollectionRecord.createIndexes()
     ]);
   } catch (err) {
     console.warn('Database index init warning:', err.message);
@@ -28,6 +36,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 
 // Socket.io setup
@@ -158,6 +167,9 @@ const reportRoutes = require('./routes/reportRoutes');
 const clusterRoutes = require('./routes/clusterRoutes');
 const disciplinaryRoutes = require('./routes/disciplinaryRoutes');
 const quizRoutes = require('./routes/quizRoutes');
+const workloadPublicationRoutes = require('./routes/workloadPublicationRoutes');
+const codeRoutes = require('./routes/codeRoutes');
+const mobileCollectionRoutes = require('./routes/mobileCollectionRoutes');
 const path = require('path');
 const fs = require('fs');
 const cloudinary = require('cloudinary').v2;
@@ -241,6 +253,9 @@ app.use('/api/reports', reportRoutes);
 app.use('/api/clusters', clusterRoutes);
 app.use('/api/disciplinary', disciplinaryRoutes);
 app.use('/api/quizzes', quizRoutes);
+app.use('/api/workload-publications', workloadPublicationRoutes);
+app.use('/api/code', codeRoutes);
+app.use('/api/mobile-collection', mobileCollectionRoutes);
 
 // Custom Domain Proxy Route: Serves Cloudinary / MongoDB / Disk files under your domain name
 const Upload = require('./models/Upload');
@@ -278,7 +293,22 @@ const serveUploadedFile = async (req, res) => {
       return res.sendFile(filePath);
     }
 
-    // 4. Not found
+    // 4. For missing legacy uploaded images (e.g. stale profile avatars), return fallback logo instead of 404 console spam
+    if (/\.(png|jpe?g|gif|webp|avif|svg)$/i.test(filename || '')) {
+      const fallbackLogoPath = path.join(__dirname, '..', 'SSMS-FE', 'public', 'logo.png');
+      if (fs.existsSync(fallbackLogoPath)) {
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        return res.sendFile(fallbackLogoPath);
+      }
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      return res.status(200).send(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#0f172a"/><text x="32" y="39" font-family="sans-serif" font-size="22" font-weight="bold" text-anchor="middle" fill="#e2e8f0">SR</text></svg>'
+      );
+    }
+
+    // 5. Not found
     res.removeHeader('Content-Type');
     return res.status(404).send('File not found: ' + filename);
   } catch (error) {
@@ -494,6 +524,25 @@ cron.schedule('* * * * *', async () => {
       if (normalizeHHmm(dw.autoOnsiteCheckoutTime, '17:00') <= currentISTTime) {
         await triggerAutoOnsiteCheckoutAndRevoke(dw.batchId, dateStr, dw.clusterId || null);
       }
+    }
+
+    // Auto-clear expired Under Maintenance mode and broadcast restoration
+    const TrafficConfig = require('./models/TrafficConfig');
+    const expiredCfg = await TrafficConfig.findOneAndUpdate(
+      { 'maintenanceMode.enabled': true, 'maintenanceMode.endsAt': { $ne: null, $lte: new Date() } },
+      { $set: { 'maintenanceMode.enabled': false, 'maintenanceMode.endsAt': null } },
+      { returnDocument: 'after' }
+    );
+    if (expiredCfg) {
+      try {
+        socketHandlers.broadcast('maintenance-updated', {
+          enabled: false,
+          endsAt: null,
+          message: '',
+          startedAt: null,
+          startedByName: ''
+        });
+      } catch {}
     }
   } catch (err) {
     console.error('Auto-Schedule WFH/Onsite cron error:', err.message);

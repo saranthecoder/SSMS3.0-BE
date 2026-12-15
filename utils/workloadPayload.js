@@ -1,5 +1,11 @@
-const { buildClusterKey } = require('./clusterHelper');
+const { buildClusterKey, resolveClusterTier, normalizeIdStr } = require('./clusterHelper');
 const { normalizeHHmm, getISTTimeStr } = require('./autoWfhScheduler');
+
+const isSundayDateStr = (dateStr = '') => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr))) return false;
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 0;
+};
 
 const parseWorkloadHours = (raw, fallback) => {
   if (raw === undefined || raw === null || raw === '') return fallback;
@@ -184,11 +190,197 @@ const hasAssignedAttendanceRecord = (att) => {
   );
 };
 
+/**
+ * Scales daily check-in hours cleanly by Cluster B percentage (100/75/50/25) to nearest 0.5h.
+ */
+const scaleClusterBHours = (hours, workloadPercent = 100) => {
+  const num = Number(hours);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  const pct = [25, 50, 75, 100].includes(Number(workloadPercent)) ? Number(workloadPercent) : 100;
+  if (pct === 100) return num;
+  const rounded = Math.round(((num * pct) / 100) * 2) / 2;
+  return Math.max(0.5, rounded);
+};
+
+const buildFestivalDateSet = (festivalDates = []) => {
+  const set = new Set();
+  for (const item of Array.isArray(festivalDates) ? festivalDates : []) {
+    const ds = typeof item === 'string' ? item.trim() : String(item?.dateStr || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(ds)) {
+      set.add(ds);
+    }
+  }
+  return set;
+};
+
+/**
+ * Resolves personalized Check-In hours & Sunday/Festival/WFH exclusions for one Cluster B student
+ * using the Mentor-configured Cluster A / Batch DailyWorkload, approved Cluster B preferences,
+ * and batch festival calendar. Cluster A & non-Cluster-B students return baseWorkload untouched.
+ */
+const resolveStudentEffectiveDailyWorkload = ({
+  baseWorkload,
+  enrollment = null,
+  clusterTier = '',
+  dateStr = '',
+  festivalDateSet = null
+}) => {
+  if (!baseWorkload) return null;
+
+  const tier = clusterTier || resolveClusterTier(
+    enrollment?.clusterId?.name || enrollment?.clusterId?.workloadType || enrollment?.clusterNameSnapshot || ''
+  );
+
+  if (tier !== 'B') {
+    return {
+      ...baseWorkload,
+      holidayExempt: false,
+      holidayReason: '',
+      appliedWorkloadPercent: 100,
+      isClusterBScaled: false
+    };
+  }
+
+  const prefs = enrollment?.clusterPreferences || {};
+  const rawPct = prefs.workloadPercent ?? prefs.approvedWorkloadPercent;
+  const pct = [25, 50, 75, 100].includes(Number(rawPct)) ? Number(rawPct) : 100;
+
+  if (dateStr && isSundayDateStr(dateStr) && prefs.excludeSundayWorkload) {
+    return {
+      ...baseWorkload,
+      onsiteAllocated: false,
+      onsiteMinHours: 0,
+      onsiteMaxHours: baseWorkload.onsiteMaxHours ?? 10,
+      wfhAllocated: false,
+      wfhMinHours: 0,
+      wfhMaxHours: baseWorkload.wfhMaxHours ?? 10,
+      autoWfhEnabled: false,
+      autoOnsiteCheckoutEnabled: false,
+      holidayExempt: true,
+      holidayReason: 'Sunday Holiday (Cluster B preference)',
+      appliedWorkloadPercent: pct,
+      isClusterBScaled: true
+    };
+  }
+
+  if (dateStr && festivalDateSet && festivalDateSet.has(dateStr) && prefs.excludeFestivalWorkload) {
+    return {
+      ...baseWorkload,
+      onsiteAllocated: false,
+      onsiteMinHours: 0,
+      onsiteMaxHours: baseWorkload.onsiteMaxHours ?? 10,
+      wfhAllocated: false,
+      wfhMinHours: 0,
+      wfhMaxHours: baseWorkload.wfhMaxHours ?? 10,
+      autoWfhEnabled: false,
+      autoOnsiteCheckoutEnabled: false,
+      holidayExempt: true,
+      holidayReason: 'Festival Holiday (Cluster B preference)',
+      appliedWorkloadPercent: pct,
+      isClusterBScaled: true
+    };
+  }
+
+  const rawOnsiteMin = parseWorkloadHours(baseWorkload.onsiteMinHours, 2);
+  const rawOnsiteMax = parseWorkloadHours(baseWorkload.onsiteMaxHours, 10);
+  const rawWfhMin = parseWorkloadHours(baseWorkload.wfhMinHours, 3);
+  const rawWfhMax = parseWorkloadHours(baseWorkload.wfhMaxHours, 10);
+
+  // On-Site hours stay the same for every cluster/tier; only WFH hours scale by Cluster B %.
+  const fixedOnsiteMin = baseWorkload.onsiteAllocated ? rawOnsiteMin : 0;
+  const fixedOnsiteMax = baseWorkload.onsiteAllocated
+    ? Math.max(fixedOnsiteMin || 1, rawOnsiteMax)
+    : rawOnsiteMax;
+  const excludeWfh = Boolean(prefs.excludeDailyWfhWorkload);
+  const effectiveWfhAllocated = Boolean(baseWorkload.wfhAllocated) && !excludeWfh;
+  const scaledWfhMin = effectiveWfhAllocated ? scaleClusterBHours(rawWfhMin, pct) : 0;
+
+  return {
+    ...baseWorkload,
+    onsiteAllocated: Boolean(baseWorkload.onsiteAllocated),
+    onsiteMinHours: fixedOnsiteMin,
+    onsiteMaxHours: fixedOnsiteMax,
+    wfhAllocated: effectiveWfhAllocated,
+    wfhMinHours: scaledWfhMin,
+    wfhMaxHours: Math.max(scaledWfhMin || 1, rawWfhMax),
+    autoWfhEnabled: effectiveWfhAllocated ? Boolean(baseWorkload.autoWfhEnabled) : false,
+    holidayExempt: false,
+    holidayReason: '',
+    appliedWorkloadPercent: pct,
+    isClusterBScaled: true
+  };
+};
+
+/**
+ * Derives a default Cluster B DailyWorkload document automatically from Cluster A (or Batch Default)
+ * keeping On-Site hours identical for everyone, scaling only WFH hours by active Cluster B %,
+ * and preserving/accepting Cluster B CO (auto-checkout) & Auto-WFH schedule settings.
+ */
+const deriveClusterBWorkloadFromSource = ({
+  sourceWorkload,
+  clusterBId,
+  clusterBEnrollments = [],
+  existingClusterBWorkload = null,
+  dateStr = '',
+  festivalDateSet = null
+}) => {
+  if (!sourceWorkload || !clusterBId) return null;
+
+  const pcts = (clusterBEnrollments || [])
+    .map(e => Number(e?.clusterPreferences?.workloadPercent))
+    .filter(p => [25, 50, 75, 100].includes(p));
+  const avgPct = pcts.length > 0
+    ? pcts.reduce((a, b) => a + b, 0) / pcts.length
+    : 50;
+  // Snap baseline preview hours cleanly to closest standard Cluster B tier (rounding up on exact midpoint tie)
+  const snapTier = [100, 75, 50, 25].reduce((best, cand) =>
+    Math.abs(cand - avgPct) < Math.abs(best - avgPct) ? cand : best
+  , 100);
+
+  const isFest = Boolean(dateStr && festivalDateSet && festivalDateSet.has(dateStr));
+  const isSun = Boolean(dateStr && isSundayDateStr(dateStr));
+
+  // On-Site stays the same as Cluster A / Batch Default; only WFH scales by Cluster B %
+  const onsiteMinHours = sourceWorkload.onsiteAllocated
+    ? parseWorkloadHours(sourceWorkload.onsiteMinHours, 4)
+    : 0;
+  const wfhMinHours = sourceWorkload.wfhAllocated
+    ? scaleClusterBHours(parseWorkloadHours(sourceWorkload.wfhMinHours, 4), snapTier)
+    : 0;
+
+  const hasCustomAutoWfh = existingClusterBWorkload && typeof existingClusterBWorkload.autoWfhEnabled === 'boolean';
+  const hasCustomAutoOnsite = existingClusterBWorkload && typeof existingClusterBWorkload.autoOnsiteCheckoutEnabled === 'boolean';
+
+  return {
+    clusterId: normalizeIdStr(clusterBId),
+    clusterKey: normalizeIdStr(clusterBId),
+    onsiteAllocated: Boolean(sourceWorkload.onsiteAllocated),
+    onsiteMinHours,
+    onsiteMaxHours: Math.max(onsiteMinHours || 1, parseWorkloadHours(sourceWorkload.onsiteMaxHours, 10)),
+    wfhAllocated: Boolean(sourceWorkload.wfhAllocated),
+    wfhMinHours,
+    wfhMaxHours: Math.max(wfhMinHours || 1, parseWorkloadHours(sourceWorkload.wfhMaxHours, 10)),
+    autoWfhEnabled: hasCustomAutoWfh ? existingClusterBWorkload.autoWfhEnabled : Boolean(sourceWorkload.autoWfhEnabled),
+    autoWfhTime: normalizeHHmm(existingClusterBWorkload?.autoWfhTime || sourceWorkload.autoWfhTime, '19:00'),
+    autoOnsiteCheckoutEnabled: hasCustomAutoOnsite ? existingClusterBWorkload.autoOnsiteCheckoutEnabled : Boolean(sourceWorkload.autoOnsiteCheckoutEnabled),
+    autoOnsiteCheckoutTime: normalizeHHmm(existingClusterBWorkload?.autoOnsiteCheckoutTime || sourceWorkload.autoOnsiteCheckoutTime, '17:00'),
+    notes: isFest
+      ? `Auto-calculated from Cluster A (Festival date: excluded students exempt)`
+      : isSun
+      ? `Auto-calculated from Cluster A (Sunday: excluded students exempt)`
+      : `Auto-calculated from Cluster A (On-Site same for all; WFH scaled to chosen % & exclusions)`
+  };
+};
+
 module.exports = {
   parseWorkloadHours,
   normalizeWorkloadFields,
   dedupeBulkWorkloads,
   buildWorkloadsByClusterMap,
   resolveOverridePolicyForStudent,
-  hasAssignedAttendanceRecord
+  hasAssignedAttendanceRecord,
+  scaleClusterBHours,
+  buildFestivalDateSet,
+  resolveStudentEffectiveDailyWorkload,
+  deriveClusterBWorkloadFromSource
 };
