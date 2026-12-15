@@ -49,7 +49,7 @@ const buildClientOrigin = (req) => {
 
 const buildSessionQrPayload = (session, req) => {
   if (!session) return null;
-  const intervalSec = Math.max(15, Number(session.rotationIntervalSeconds || 120));
+  const intervalSec = Math.max(15, Number(session.rotationIntervalSeconds || 300));
   const rotatedMs = session.qrRotatedAt ? new Date(session.qrRotatedAt).getTime() : Date.now();
   // Give 2 rotation cycles + 15s grace so camera capture right near a tick remains valid
   const ttlMs = (intervalSec * 2 + 15) * 1000;
@@ -264,7 +264,7 @@ const generateDailySession = async (req, res) => {
     const actor = getActorSnapshot(req.user, req);
     let session = await MobileCollectionSession.findOne({ batchId, dateStr });
     const parsedInterval = rotationIntervalSeconds !== undefined
-      ? Math.min(1800, Math.max(15, Number(rotationIntervalSeconds) || 120))
+      ? Math.min(1800, Math.max(15, Number(rotationIntervalSeconds) || 300))
       : undefined;
 
     if (!session) {
@@ -275,7 +275,7 @@ const generateDailySession = async (req, res) => {
         currentTokenNonce: generateNonce(16),
         previousTokenNonce: '',
         qrRotatedAt: new Date(),
-        rotationIntervalSeconds: parsedInterval || 120,
+        rotationIntervalSeconds: parsedInterval || 300,
         isActive: true,
         isEnforced: isEnforced !== undefined ? Boolean(isEnforced) : true,
         autoEnableCheckInOnConfirm: autoEnableCheckInOnConfirm !== undefined ? Boolean(autoEnableCheckInOnConfirm) : true,
@@ -355,9 +355,21 @@ const getLiveSessionDashboard = async (req, res) => {
     const isToday = dateStr === todayDateStr;
 
     let session = await MobileCollectionSession.findOne({ batchId, dateStr });
-    if (session && isToday && session.isActive) {
-      const rotated = rotateSessionNonceIfDue(session, Date.now(), false);
-      if (rotated) {
+    if (session) {
+      const hasExplicitRotationSetting = (session.auditLogs || []).some(
+        l => l.action === 'SESSION_SETTINGS_UPDATED' && String(l.details || '').includes('rotationInterval=')
+      );
+      let dirty = false;
+      if (session.rotationIntervalSeconds === 30 && !hasExplicitRotationSetting) {
+        session.rotationIntervalSeconds = 300;
+        session.qrRotatedAt = new Date();
+        dirty = true;
+      }
+      if (isToday && session.isActive) {
+        const rotated = rotateSessionNonceIfDue(session, Date.now(), false);
+        if (rotated) dirty = true;
+      }
+      if (dirty) {
         await session.save();
       }
     }
@@ -516,7 +528,11 @@ const updateSessionSettings = async (req, res) => {
       changes.push(`autoEnableCheckIn=${session.autoEnableCheckInOnConfirm}`);
     }
     if (rotationIntervalSeconds !== undefined) {
-      session.rotationIntervalSeconds = Math.min(1800, Math.max(15, Number(rotationIntervalSeconds) || 120));
+      const nextInterval = Math.min(1800, Math.max(15, Number(rotationIntervalSeconds) || 300));
+      if (session.rotationIntervalSeconds !== nextInterval) {
+        session.rotationIntervalSeconds = nextInterval;
+        session.qrRotatedAt = new Date();
+      }
       changes.push(`rotationInterval=${session.rotationIntervalSeconds}s`);
     }
 
@@ -536,10 +552,12 @@ const updateSessionSettings = async (req, res) => {
     });
     await session.save();
 
+    const qr = buildSessionQrPayload(session, req);
     emitMobileUpdate(session.batchId, [], { action: 'session_toggled', dateStr: session.dateStr });
 
     res.status(200).json({
       session,
+      qr,
       requireMobileCollection: Boolean(batch.requireMobileCollection)
     });
   } catch (error) {
