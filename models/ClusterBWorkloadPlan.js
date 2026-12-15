@@ -31,7 +31,7 @@ const selectedTaskRefSchema = new mongoose.Schema({
   },
   taskType: {
     type: String,
-    enum: ['text', 'file', 'link'],
+    enum: ['text', 'file', 'link', 'coding'],
     default: 'text'
   },
   taskCategory: {
@@ -52,6 +52,14 @@ const selectedTaskRefSchema = new mongoose.Schema({
     default: null
   },
   scheduledAt: {
+    type: Date,
+    default: null
+  },
+  workWindowStart: {
+    type: Date,
+    default: null
+  },
+  workWindowEnd: {
     type: Date,
     default: null
   },

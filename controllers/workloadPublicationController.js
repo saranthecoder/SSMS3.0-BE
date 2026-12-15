@@ -86,8 +86,9 @@ const loadWorkingHoursAndClusterBInputs = async ({
 }) => {
   const DailyWorkload = require('../models/DailyWorkload');
   const [dbTasks, enrollments, activeWeekAllocs, batchDoc, batchClusters, weekDailyWorkloads] = await Promise.all([
-    taskIds.length > 0 ? Task.find({ _id: { $in: taskIds } }).lean() : Promise.resolve([]),
+    taskIds.length > 0 ? Task.find({ _id: { $in: taskIds } }).select('-codingSpec').lean() : Promise.resolve([]),
     Enrollment.find({ batchId, status: 'approved' })
+      .select('batchId studentId clusterId clusterNameSnapshot clusterPreferences clusterAssignedAt status')
       .populate('studentId', 'name rollNumber email profileImage')
       .populate('clusterId', 'name color workloadType isDeleted')
       .lean(),
@@ -173,7 +174,7 @@ const loadWorkingHoursAndClusterBInputs = async ({
   };
 };
 
-const executeClusterBCalculationInternal = async (pub, { resolvedRule, generatedBy, preserveExistingActive = false, scheduleOverride = null }) => {
+const executeClusterBCalculationInternal = async (pub, { resolvedRule, strictPercentReduction = false, generatedBy, preserveExistingActive = false, scheduleOverride = null, preloadedInputs = null }) => {
   const taskIds = Array.from(
     new Set((pub?.tasks || []).map(item => normalizeIdStr(item.taskId)).filter(id => mongoose.Types.ObjectId.isValid(id)))
   );
@@ -184,7 +185,7 @@ const executeClusterBCalculationInternal = async (pub, { resolvedRule, generated
     existingActiveTaskIdsByStudentMap,
     clusterBEnrollments,
     membershipsByStudentMap
-  } = await loadWorkingHoursAndClusterBInputs({
+  } = preloadedInputs || await loadWorkingHoursAndClusterBInputs({
     batchId: pub.batchId,
     taskIds,
     startDateStr: pub.weekStartDate,
@@ -200,6 +201,7 @@ const executeClusterBCalculationInternal = async (pub, { resolvedRule, generated
     membershipsByStudentMap,
     existingActiveTaskIdsByStudentMap: preserveExistingActive ? existingActiveTaskIdsByStudentMap : null,
     roundingRule: resolvedRule,
+    strictPercentReduction,
     generatedBy: generatedBy || pub.publishedBy,
     workingHoursContext,
     scheduleOverride
@@ -243,18 +245,18 @@ const executeClusterBCalculationInternal = async (pub, { resolvedRule, generated
   };
 };
 
-const runClusterBCalculationForPublication = async (publicationInput, { roundingRule = DEFAULT_ROUNDING_RULE, generatedBy = null, preserveExistingActive = false, scheduleOverride = null } = {}) => {
+const runClusterBCalculationForPublication = async (publicationInput, { roundingRule = DEFAULT_ROUNDING_RULE, strictPercentReduction = false, generatedBy = null, preserveExistingActive = false, scheduleOverride = null, preloadedInputs = null } = {}) => {
   const pub = typeof publicationInput?.toObject === 'function' ? publicationInput.toObject() : publicationInput;
   const resolvedRule = normalizeRoundingRule(roundingRule);
   const flightKey = scheduleOverride
-    ? `${normalizeIdStr(pub._id)}:${resolvedRule}:${scheduleOverride.mode}:${scheduleOverride.startTime || ''}:${scheduleOverride.endTime || ''}`
+    ? `${normalizeIdStr(pub._id)}:${resolvedRule}:${strictPercentReduction ? 'strict' : 'std'}:${scheduleOverride.mode}:${scheduleOverride.startTime || ''}:${scheduleOverride.endTime || ''}`
     : `${normalizeIdStr(pub._id)}:${resolvedRule}:${preserveExistingActive ? 'inc' : 'full'}`;
 
   if (inFlightCalculations.has(flightKey)) {
     return inFlightCalculations.get(flightKey);
   }
 
-  const jobPromise = executeClusterBCalculationInternal(pub, { resolvedRule, generatedBy, preserveExistingActive, scheduleOverride })
+  const jobPromise = executeClusterBCalculationInternal(pub, { resolvedRule, strictPercentReduction, generatedBy, preserveExistingActive, scheduleOverride, preloadedInputs })
     .finally(() => {
       inFlightCalculations.delete(flightKey);
     });
@@ -730,8 +732,8 @@ const markClusterBWorkloadReviewed = async (req, res) => {
  * Loads publication + plan + active week allocations + student submissions + run history to compute
  * an accurate Allocation / Difference Preview before allocating or modifying future workloads.
  */
-const loadAllocationPreviewData = async ({ pub, actorId = null, allowReplaceUnsubmitted = false }) => {
-  let plan = await ClusterBWorkloadPlan.findOne({ publicationId: pub._id }).lean();
+const loadAllocationPreviewData = async ({ pub, actorId = null, allowReplaceUnsubmitted = false, preloadedPlan = null }) => {
+  let plan = preloadedPlan || await ClusterBWorkloadPlan.findOne({ publicationId: pub._id }).lean();
   if (!plan) {
     const calcRes = await runClusterBCalculationForPublication(pub, { generatedBy: actorId || pub.publishedBy });
     plan = calcRes.plan;
@@ -777,33 +779,11 @@ const loadAllocationPreviewData = async ({ pub, actorId = null, allowReplaceUnsu
 };
 
 /**
- * Executes atomic idempotent student writes with optional transaction support and safe standalone fallback.
+ * Executes atomic idempotent student bulk writes without per-student transaction overhead.
  */
 const writeStudentAllocationOps = async (ops) => {
   if (!Array.isArray(ops) || ops.length === 0) return;
-
-  let session = null;
-  try {
-    session = await mongoose.startSession();
-    let executedInTx = false;
-    try {
-      await session.withTransaction(async () => {
-        await StudentTaskAllocation.bulkWrite(ops, { ordered: false, session });
-        executedInTx = true;
-      });
-    } catch (txErr) {
-      // Standalone MongoDB servers (without replica set) reject transactions; fall back to idempotent atomic upserts
-      if (!executedInTx && /Transaction|replica set|mongos/i.test(String(txErr?.message || ''))) {
-        await StudentTaskAllocation.bulkWrite(ops, { ordered: false });
-      } else {
-        throw txErr;
-      }
-    }
-  } finally {
-    if (session) {
-      await session.endSession().catch(() => {});
-    }
-  }
+  await StudentTaskAllocation.bulkWrite(ops, { ordered: false });
 };
 
 /**
@@ -864,9 +844,10 @@ const executeClusterBAllocationRun = async ({
   confirmDiff = false,
   applyFutureRemovals = false,
   allowReplaceUnsubmitted = false,
+  preloadedPlan = null,
   perStudentHook = null
 }) => {
-  const previewCtx = await loadAllocationPreviewData({ pub, actorId: actor?._id, allowReplaceUnsubmitted });
+  const previewCtx = await loadAllocationPreviewData({ pub, actorId: actor?._id, allowReplaceUnsubmitted, preloadedPlan });
   const { plan, diffPreview, latestRun } = previewCtx;
 
   let effectiveRunType = runType;
@@ -960,109 +941,164 @@ const executeClusterBAllocationRun = async ({
   let totalTasksAllocated = 0;
   let notificationsSent = 0;
 
-  // Execute per-student allocation in bounded concurrent chunks for large-batch performance
-  // while strictly preserving independent per-student error isolation.
-  const ALLOCATION_CHUNK_SIZE = 25;
-  for (let offset = 0; offset < targetPreviews.length; offset += ALLOCATION_CHUNK_SIZE) {
-    const chunk = targetPreviews.slice(offset, offset + ALLOCATION_CHUNK_SIZE);
-    const chunkOutcomes = await Promise.all(chunk.map(async (sp) => {
-      const sIdStr = normalizeIdStr(sp.studentId);
-      const clusterMeta = clusterByStudentMap.get(sIdStr) || {};
-      const enrichedPreview = { ...sp, clusterId: clusterMeta.clusterId || null, clusterName: clusterMeta.clusterName || 'Cluster B' };
+  // Fast batch path: build all student bulk operations in memory and execute in a single
+  // StudentTaskAllocation.bulkWrite round-trip, falling back to per-student isolation on errors/hooks.
+  const now = new Date();
+  const actionType = effectiveRunType === 'retry_failed' ? 'retried' : 'allocated';
+  const preparedEntries = targetPreviews.map((sp) => {
+    const sIdStr = normalizeIdStr(sp.studentId);
+    const clusterMeta = clusterByStudentMap.get(sIdStr) || {};
+    const enrichedPreview = { ...sp, clusterId: clusterMeta.clusterId || null, clusterName: clusterMeta.clusterName || 'Cluster B' };
+    const built = buildStudentAllocationBulkOps({
+      publication: pub,
+      plan,
+      runId: runDoc._id,
+      studentPreview: enrichedPreview,
+      actor,
+      applyFutureRemovals: Boolean(applyFutureRemovals && confirmDiff),
+      actionType,
+      now
+    });
+    return { sp, enrichedPreview, ...built };
+  });
 
-      try {
-        if (typeof perStudentHook === 'function') {
-          await perStudentHook(enrichedPreview);
-        }
-
-        const now = new Date();
-        const { ops, allocatedTaskIds, newlyTargetedCount, removedFutureCount } = buildStudentAllocationBulkOps({
-          publication: pub,
-          plan,
-          runId: runDoc._id,
-          studentPreview: enrichedPreview,
-          actor,
-          applyFutureRemovals: Boolean(applyFutureRemovals && confirmDiff),
-          actionType: effectiveRunType === 'retry_failed' ? 'retried' : 'allocated',
-          now
-        });
-
-        await writeStudentAllocationOps(ops);
-
-        let notified = false;
-        if (newlyTargetedCount > 0 || (effectiveRunType === 'retry_failed' && (sp.unchangedCount || 0) > 0)) {
-          const notifyIds = allocatedTaskIds.length > 0 ? allocatedTaskIds : (sp.unchangedTasks || []).map(u => u.taskId);
-          notified = await notifyStudentOfAllocatedTasks({
-            studentId: sp.studentId,
-            allocatedTaskIds: notifyIds,
-            publication: pub,
-            workloadPercent: sp.approvedWorkloadPercent,
-            source: 'saru_ai',
-            actorName: actor.name || actor.role
-          });
-        }
-
-        return {
-          ok: true,
-          newlyTargetedCount,
-          notified,
-          studentResult: {
-            studentId: sp.studentId,
-            studentName: sp.studentName,
-            rollNumber: sp.rollNumber,
-            approvedWorkloadPercent: sp.approvedWorkloadPercent,
-            expectedTaskCount: sp.counts?.totalCount || 0,
-            allocatedCount: newlyTargetedCount,
-            alreadyActiveCount: sp.unchangedCount || 0,
-            removedFutureCount,
-            allocationSource: 'saru_ai',
-            status: 'allocated',
-            taskIds: allocatedTaskIds,
-            notified,
-            errorMessage: '',
-            retriedAt: effectiveRunType === 'retry_failed' ? now : null
-          }
-        };
-      } catch (studentErr) {
-        const msg = studentErr?.message || 'Unknown allocation error';
-        return {
-          ok: false,
-          errorEntry: {
-            studentId: sp.studentId,
-            studentName: sp.studentName,
-            step: effectiveRunType === 'retry_failed' ? 'retry_failed_allocation' : 'allocate_student_tasks',
-            message: msg,
-            timestamp: new Date()
-          },
-          studentResult: {
-            studentId: sp.studentId,
-            studentName: sp.studentName,
-            rollNumber: sp.rollNumber,
-            approvedWorkloadPercent: sp.approvedWorkloadPercent,
-            expectedTaskCount: sp.counts?.totalCount || 0,
-            allocatedCount: 0,
-            alreadyActiveCount: sp.unchangedCount || 0,
-            removedFutureCount: 0,
-            allocationSource: 'saru_ai',
-            status: 'failed',
-            taskIds: [],
-            notified: false,
-            errorMessage: msg,
-            retriedAt: effectiveRunType === 'retry_failed' ? new Date() : null
-          }
-        };
+  let batchWriteSucceeded = false;
+  if (typeof perStudentHook !== 'function') {
+    const combinedOps = [];
+    preparedEntries.forEach((entry) => {
+      if (entry.ops.length > 0) combinedOps.push(...entry.ops);
+    });
+    try {
+      if (combinedOps.length > 0) {
+        await writeStudentAllocationOps(combinedOps);
       }
-    }));
+      batchWriteSucceeded = true;
+    } catch {
+      batchWriteSucceeded = false;
+    }
+  }
 
-    for (const outcome of chunkOutcomes) {
-      studentResults.push(outcome.studentResult);
-      if (outcome.ok) {
-        succeededStudents += 1;
-        totalTasksAllocated += outcome.newlyTargetedCount;
-        if (outcome.notified) notificationsSent += 1;
-      } else {
-        failedStudents += 1;
-        errors.push(outcome.errorEntry);
+  if (batchWriteSucceeded) {
+    for (const { sp, allocatedTaskIds, newlyTargetedCount, removedFutureCount } of preparedEntries) {
+      let notified = false;
+      if (newlyTargetedCount > 0 || (effectiveRunType === 'retry_failed' && (sp.unchangedCount || 0) > 0)) {
+        const notifyIds = allocatedTaskIds.length > 0 ? allocatedTaskIds : (sp.unchangedTasks || []).map(u => u.taskId);
+        notified = await notifyStudentOfAllocatedTasks({
+          studentId: sp.studentId,
+          allocatedTaskIds: notifyIds,
+          publication: pub,
+          workloadPercent: sp.approvedWorkloadPercent,
+          source: 'saru_ai',
+          actorName: actor.name || actor.role
+        });
+      }
+      succeededStudents += 1;
+      totalTasksAllocated += newlyTargetedCount;
+      if (notified) notificationsSent += 1;
+      studentResults.push({
+        studentId: sp.studentId,
+        studentName: sp.studentName,
+        rollNumber: sp.rollNumber,
+        approvedWorkloadPercent: sp.approvedWorkloadPercent,
+        expectedTaskCount: sp.counts?.totalCount || 0,
+        allocatedCount: newlyTargetedCount,
+        alreadyActiveCount: sp.unchangedCount || 0,
+        removedFutureCount,
+        allocationSource: 'saru_ai',
+        status: 'allocated',
+        taskIds: allocatedTaskIds,
+        notified,
+        errorMessage: '',
+        retriedAt: effectiveRunType === 'retry_failed' ? now : null
+      });
+    }
+  } else {
+    const ALLOCATION_CHUNK_SIZE = 25;
+    for (let offset = 0; offset < preparedEntries.length; offset += ALLOCATION_CHUNK_SIZE) {
+      const chunk = preparedEntries.slice(offset, offset + ALLOCATION_CHUNK_SIZE);
+      const chunkOutcomes = await Promise.all(chunk.map(async ({ sp, enrichedPreview, ops, allocatedTaskIds, newlyTargetedCount, removedFutureCount }) => {
+        try {
+          if (typeof perStudentHook === 'function') {
+            await perStudentHook(enrichedPreview);
+          }
+
+          await writeStudentAllocationOps(ops);
+
+          let notified = false;
+          if (newlyTargetedCount > 0 || (effectiveRunType === 'retry_failed' && (sp.unchangedCount || 0) > 0)) {
+            const notifyIds = allocatedTaskIds.length > 0 ? allocatedTaskIds : (sp.unchangedTasks || []).map(u => u.taskId);
+            notified = await notifyStudentOfAllocatedTasks({
+              studentId: sp.studentId,
+              allocatedTaskIds: notifyIds,
+              publication: pub,
+              workloadPercent: sp.approvedWorkloadPercent,
+              source: 'saru_ai',
+              actorName: actor.name || actor.role
+            });
+          }
+
+          return {
+            ok: true,
+            newlyTargetedCount,
+            notified,
+            studentResult: {
+              studentId: sp.studentId,
+              studentName: sp.studentName,
+              rollNumber: sp.rollNumber,
+              approvedWorkloadPercent: sp.approvedWorkloadPercent,
+              expectedTaskCount: sp.counts?.totalCount || 0,
+              allocatedCount: newlyTargetedCount,
+              alreadyActiveCount: sp.unchangedCount || 0,
+              removedFutureCount,
+              allocationSource: 'saru_ai',
+              status: 'allocated',
+              taskIds: allocatedTaskIds,
+              notified,
+              errorMessage: '',
+              retriedAt: effectiveRunType === 'retry_failed' ? now : null
+            }
+          };
+        } catch (studentErr) {
+          const msg = studentErr?.message || 'Unknown allocation error';
+          return {
+            ok: false,
+            errorEntry: {
+              studentId: sp.studentId,
+              studentName: sp.studentName,
+              step: effectiveRunType === 'retry_failed' ? 'retry_failed_allocation' : 'allocate_student_tasks',
+              message: msg,
+              timestamp: new Date()
+            },
+            studentResult: {
+              studentId: sp.studentId,
+              studentName: sp.studentName,
+              rollNumber: sp.rollNumber,
+              approvedWorkloadPercent: sp.approvedWorkloadPercent,
+              expectedTaskCount: sp.counts?.totalCount || 0,
+              allocatedCount: 0,
+              alreadyActiveCount: sp.unchangedCount || 0,
+              removedFutureCount: 0,
+              allocationSource: 'saru_ai',
+              status: 'failed',
+              taskIds: [],
+              notified: false,
+              errorMessage: msg,
+              retriedAt: effectiveRunType === 'retry_failed' ? new Date() : null
+            }
+          };
+        }
+      }));
+
+      for (const outcome of chunkOutcomes) {
+        studentResults.push(outcome.studentResult);
+        if (outcome.ok) {
+          succeededStudents += 1;
+          totalTasksAllocated += outcome.newlyTargetedCount;
+          if (outcome.notified) notificationsSent += 1;
+        } else {
+          failedStudents += 1;
+          errors.push(outcome.errorEntry);
+        }
       }
     }
   }
@@ -1661,10 +1697,12 @@ const getWorkloadDashboard = async (req, res) => {
       weekAllocations,
       weekRuns,
       pendingRequests,
-      batchTasks
+      batchTasks,
+      allActiveBatchAllocations
     ] = await Promise.all([
       Cluster.find({ batchId: { $in: scopedBatchIds }, isDeleted: false }).sort({ createdAt: 1 }).lean(),
       Enrollment.find({ batchId: { $in: scopedBatchIds }, status: 'approved' })
+        .select('batchId studentId clusterId clusterNameSnapshot clusterPreferences clusterAssignedAt status')
         .populate('studentId', 'name rollNumber email profileImage')
         .populate('clusterId', 'name color workloadType isDeleted')
         .lean(),
@@ -1682,7 +1720,10 @@ const getWorkloadDashboard = async (req, res) => {
           { weekKey: range.weekKey },
           { weekStartDate: { $lte: range.weekEndDate }, weekEndDate: { $gte: range.weekStartDate } }
         ]
-      }).sort({ weekEndDate: 1, publicationVersion: -1 }).lean(),
+      })
+        .select('-studentPlans.selectedTasks.description -studentPlans.selectedTasks.selectionReason -studentPlans.selectedTasks.requiredLinks')
+        .sort({ weekEndDate: 1, publicationVersion: -1 })
+        .lean(),
       StudentTaskAllocation.find({
         batchId: { $in: scopedBatchIds },
         status: 'active',
@@ -1706,9 +1747,14 @@ const getWorkloadDashboard = async (req, res) => {
         batchId: { $in: scopedBatchIds },
         status: { $ne: 'draft' }
       })
-        .select('batchId clusterId title category workloadCategory maxMarks dueDate scheduledAt createdAt status isOptional')
+        .select('batchId clusterId clusterNameSnapshot title category workloadCategory maxMarks dueDate scheduledAt createdAt status isOptional')
         .populate('clusterId', 'name workloadType isDeleted')
-        .lean()
+        .sort({ scheduledAt: -1, createdAt: -1 })
+        .lean(),
+      StudentTaskAllocation.find({
+        batchId: { $in: scopedBatchIds },
+        status: 'active'
+      }).select('batchId taskId').lean()
     ]);
 
     // Filter tasks inside this week
@@ -1900,6 +1946,39 @@ const getWorkloadDashboard = async (req, res) => {
     const activeLatestRun = latestRunByBatch.get(focusBatchIdStr) || null;
     const activeRunHistory = weekRuns.filter(r => normalizeIdStr(r.batchId) === focusBatchIdStr);
 
+    const allocScopeSet = new Set(
+      (batchId && batchId !== 'all')
+        ? [String(batchId)]
+        : (focusBatchIdStr ? [focusBatchIdStr] : scopedBatchIds.map(String))
+    );
+    const allocatedIdSet = new Set();
+    for (const a of allActiveBatchAllocations) {
+      if (allocScopeSet.has(normalizeIdStr(a.batchId))) {
+        const tid = normalizeIdStr(a.taskId);
+        if (tid) allocatedIdSet.add(tid);
+      }
+    }
+    const allocatedSourceTaskIds = Array.from(allocatedIdSet);
+
+    const plannerSourceTasks = batchTasks
+      .filter(t => {
+        if (focusBatchIdStr && normalizeIdStr(t.batchId) !== focusBatchIdStr) return false;
+        const cName = t.clusterId?.name || t.clusterNameSnapshot || '';
+        const isClusterB = t.clusterId?.workloadType === 'flexible' || /\bcluster[\s_-]*b\b/i.test(cName);
+        return !isClusterB;
+      })
+      .map(t => ({
+        _id: t._id,
+        title: t.title,
+        category: t.category || 'General',
+        workloadCategory: t.workloadCategory || 'regular_classroom',
+        maxMarks: t.maxMarks || 10,
+        scheduledAt: t.scheduledAt || null,
+        dueDate: t.dueDate || null,
+        createdAt: t.createdAt || null,
+        isOptional: Boolean(t.isOptional)
+      }));
+
     // Derive aggregate status labels cleanly across scoped batches
     const primaryWeeklyStatus = (batchId && batchId !== 'all' && batchSummaries[0])
       ? batchSummaries[0].weeklyStatus
@@ -1997,9 +2076,14 @@ const getWorkloadDashboard = async (req, res) => {
 
       const fmtWindowTime = (dt) => {
         if (!dt) return '';
-        const d = new Date(dt);
-        if (Number.isNaN(d.getTime())) return '';
-        return d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true });
+        const ms = dt instanceof Date ? dt.getTime() : new Date(dt).getTime();
+        if (!Number.isFinite(ms)) return '';
+        const ist = new Date(ms + 19800000);
+        const h24 = ist.getUTCHours();
+        const mins = ist.getUTCMinutes();
+        const suffix = h24 >= 12 ? 'pm' : 'am';
+        const h12 = h24 % 12 || 12;
+        return `${String(h12).padStart(2, '0')}:${String(mins).padStart(2, '0')} ${suffix}`;
       };
       const taskTimes = (summary.allocatedTasks || [])
         .map(t => ({
@@ -2049,6 +2133,8 @@ const getWorkloadDashboard = async (req, res) => {
       activeDiffPreview,
       activeLatestRun,
       activeRunHistory,
+      allocatedSourceTaskIds,
+      plannerSourceTasks,
       students: studentRows
     });
   } catch (error) {
@@ -2329,7 +2415,8 @@ const autoSyncClusterBWorkloadForPublishedTasks = async ({
   batchId,
   tasks = [],
   actor = null,
-  roundingRule = DEFAULT_ROUNDING_RULE
+  roundingRule = 'round',
+  strictPercentReduction = true
 } = {}) => {
   if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
     return { skipped: true, reason: 'invalid_batch' };
@@ -2424,6 +2511,7 @@ const autoSyncClusterBWorkloadForPublishedTasks = async ({
 
     const calcRes = await runClusterBCalculationForPublication(createdPub, {
       roundingRule,
+      strictPercentReduction,
       generatedBy: actorObj._id,
       preserveExistingActive: true
     });
@@ -2434,7 +2522,8 @@ const autoSyncClusterBWorkloadForPublishedTasks = async ({
       approvalNote: 'Auto-split & allocated by SaRu AI upon Cluster A task allocation',
       runType: 'initial_allocation',
       confirmDiff: true,
-      applyFutureRemovals: false
+      applyFutureRemovals: false,
+      preloadedPlan: calcRes.plan
     });
 
     totalClusterBStudents = Math.max(totalClusterBStudents, calcRes.plan?.summaryStats?.totalClusterBStudents || 0);
@@ -2469,7 +2558,7 @@ const autoSyncClusterBWorkloadForPublishedTasks = async ({
   };
 };
 
-const validateDailySplitRequest = async ({ req, batchId, dateStr: rawDateStr, taskIds = [], scheduleMode = 'custom_window', startTime = '', endTime = '' }) => {
+const validateDailySplitRequest = async ({ req, batchId, dateStr: rawDateStr, taskIds = [], scheduleMode = 'custom_window', startTime = '', endTime = '', loadExistingActive = false }) => {
   const batch = await validateBatchAccess(req, batchId);
   const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(String(rawDateStr || '').trim())
     ? String(rawDateStr).trim()
@@ -2513,7 +2602,7 @@ const validateDailySplitRequest = async ({ req, batchId, dateStr: rawDateStr, ta
     startDateStr: dateStr,
     endDateStr: dateStr,
     weekKey,
-    preserveExistingActive: false
+    preserveExistingActive: Boolean(loadExistingActive)
   });
 
   const validSourceTasks = inputs.dbTasks.filter(t => {
@@ -2563,7 +2652,7 @@ const previewDailyClusterBSplit = async (req, res) => {
       scheduleMode,
       startTime,
       endTime,
-      roundingRule = DEFAULT_ROUNDING_RULE
+      roundingRule = 'round'
     } = req.body;
 
     const ctx = await validateDailySplitRequest({
@@ -2606,6 +2695,7 @@ const previewDailyClusterBSplit = async (req, res) => {
       clusterBEnrollments: ctx.inputs.clusterBEnrollments,
       membershipsByStudentMap: ctx.inputs.membershipsByStudentMap,
       roundingRule: normalizeRoundingRule(roundingRule),
+      strictPercentReduction: true,
       generatedBy: req.user._id,
       workingHoursContext: ctx.inputs.workingHoursContext,
       scheduleOverride: ctx.scheduleOverride
@@ -2654,10 +2744,12 @@ const assignDailyClusterBSplit = async (req, res) => {
       scheduleMode,
       startTime,
       endTime,
-      roundingRule = DEFAULT_ROUNDING_RULE,
-      approvalNote = ''
+      roundingRule = 'round',
+      approvalNote = '',
+      replaceExisting = false
     } = req.body;
 
+    const shouldReplace = Boolean(replaceExisting);
     const ctx = await validateDailySplitRequest({
       req,
       batchId,
@@ -2665,7 +2757,8 @@ const assignDailyClusterBSplit = async (req, res) => {
       taskIds,
       scheduleMode,
       startTime,
-      endTime
+      endTime,
+      loadExistingActive: !shouldReplace
     });
 
     const snap = await createVersionedPublicationSnapshot({
@@ -2687,9 +2780,11 @@ const assignDailyClusterBSplit = async (req, res) => {
 
     const calcRes = await runClusterBCalculationForPublication(createdPub, {
       roundingRule: normalizeRoundingRule(roundingRule),
+      strictPercentReduction: true,
       generatedBy: req.user._id,
-      preserveExistingActive: false,
-      scheduleOverride: ctx.scheduleOverride
+      preserveExistingActive: !shouldReplace,
+      scheduleOverride: ctx.scheduleOverride,
+      preloadedInputs: ctx.inputs
     });
 
     const allocRes = await executeClusterBAllocationRun({
@@ -2698,8 +2793,10 @@ const assignDailyClusterBSplit = async (req, res) => {
       approvalNote: approvalNote || `SaRu AI ${ctx.scheduleOverride.mode} split assigned (${ctx.dateStr})`,
       runType: 'initial_allocation',
       confirmDiff: true,
-      applyFutureRemovals: true,
-      allowReplaceUnsubmitted: true
+      // Keep previously assigned Cluster B tasks intact when adding new loads unless replaceExisting=true is explicitly requested
+      applyFutureRemovals: shouldReplace,
+      allowReplaceUnsubmitted: shouldReplace,
+      preloadedPlan: calcRes.plan
     });
 
     const tierSummaries = summarizePlanByPercentTier(calcRes.plan);

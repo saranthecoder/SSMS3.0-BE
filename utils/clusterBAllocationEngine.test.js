@@ -368,4 +368,44 @@ test('Phase 7: Allocation bulkOps persist unique taskTitleSnapshot per Cluster B
   });
   assert.equal(replaceDiff.studentPreviews[0].futureRemovableCount, releasedUnsubmittedAllocs.length - 1);
   assert.equal(replaceDiff.studentPreviews[0].protectedCount, 0);
+
+  // Additive split assignment (replaceExisting=false) preserves all previously assigned active tasks while adding new ones
+  const newTaskId = oid();
+  const additivePlan = {
+    ...b75.plan,
+    studentPlans: [{
+      ...b75.plan.studentPlans[0],
+      selectedTasks: [{
+        taskId: newTaskId,
+        title: 'W4D2T99C_A',
+        allocatedTitle: 'W4D2T99C_A2',
+        taskCategory: 'CW',
+        workloadCategory: 'regular_classroom',
+        maxMarks: 10,
+        scheduledAt: new Date(Date.now() + 3600000),
+        dueDate: new Date(Date.now() + 7200000)
+      }]
+    }]
+  };
+  const additiveDiff = buildAllocationDiffPreview({
+    plan: additivePlan,
+    existingAllocations: releasedUnsubmittedAllocs,
+    submissions: [],
+    allowReplaceUnsubmitted: false
+  });
+  assert.equal(additiveDiff.studentPreviews[0].toAddCount, 1);
+  assert.equal(additiveDiff.studentPreviews[0].protectedCount, releasedUnsubmittedAllocs.length);
+  assert.equal(additiveDiff.studentPreviews[0].futureRemovableCount, 0);
+
+  const additiveOps = buildStudentAllocationBulkOps({
+    publication: b75.publication,
+    plan: additivePlan,
+    runId: oid(),
+    studentPreview: additiveDiff.studentPreviews[0],
+    actor: { _id: b75.mentorId, name: 'Mentor' },
+    applyFutureRemovals: false
+  });
+  assert.equal(additiveOps.newlyTargetedCount, 1);
+  assert.equal(additiveOps.removedFutureCount, 0);
+  assert.ok(!additiveOps.ops.some(op => op.updateOne?.update?.$set?.status === 'removed'));
 });
