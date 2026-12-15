@@ -247,6 +247,17 @@ test('codingAutoGrade redacts hidden test cases for students and computes propor
   assert.equal(graded.finalMarks, 9);
   assert.match(graded.feedback, /SaRu AI Coding Auto-Grader/);
   assert.match(graded.feedback, /2\/3 Test Cases/);
+
+  const fullPassGraded = computeCodingAutoGrade({
+    passedCount: 10,
+    totalCount: 10,
+    maxMarks: 10,
+    latePenalty: 0,
+    language: 'java'
+  });
+  assert.equal(fullPassGraded.rawMarks, 10);
+  assert.equal(fullPassGraded.finalMarks, 10);
+  assert.equal(fullPassGraded.passPercent, 100);
 });
 
 test('parseCodingFromText parses pasted TSV and Input:/Output: blocks with OptimalTC/OptimalSC aliases', () => {

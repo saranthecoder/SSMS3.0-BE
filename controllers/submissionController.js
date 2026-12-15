@@ -570,12 +570,12 @@ const submitCodingTask = async (req, res) => {
     const submitTime = new Date();
     let isLate = false;
     let delayHours = 0;
-    let latePenalty = 0;
+    // Coding IDE auto-grading awards marks strictly by test cases passed; track late timestamps for audit only.
+    const latePenalty = 0;
     const effectiveDueDate = studentAllocRecord?.dueDate || task.dueDate;
     if (effectiveDueDate && submitTime.getTime() > new Date(effectiveDueDate).getTime()) {
       isLate = true;
       delayHours = Math.ceil((submitTime.getTime() - new Date(effectiveDueDate).getTime()) / (1000 * 60 * 60));
-      latePenalty = delayHours * 1;
     }
 
     const taskMarks = Number(task.maxMarks) > 0 ? Number(task.maxMarks) : 10;
@@ -730,6 +730,7 @@ const submitCodingTask = async (req, res) => {
           passed: r.passed,
           status: r.status,
           runtimeMs: r.runtimeMs,
+          stderr: r.stderr || '',
           ...(r.isSample ? { input: r.input, expectedOutput: r.expectedOutput, actualOutput: r.actualOutput } : {})
         }))
       },
