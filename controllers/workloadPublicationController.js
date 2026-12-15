@@ -442,6 +442,84 @@ const getWeeklyWorkloadPublicationById = async (req, res) => {
 };
 
 // @desc    Publish (or publish a new version of) Cluster A Weekly Workload without duplicating/mutating tasks
+// Concurrency-safe, supersede-aware snapshot creator shared by publish, auto-sync, and daily-split assign
+const createVersionedPublicationSnapshot = async ({
+  batch,
+  actor,
+  weekStartDate,
+  weekEndDate,
+  weekKey,
+  weekLabel = '',
+  taskEntries = [],
+  dbTasks = [],
+  changeSummary = '',
+  clusterByIdMap = new Map()
+}) => {
+  let minVersionOverride = 0;
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    // Query highest version across ALL statuses (including superseded/cleared) so deleted/cleared loads never collide on v1
+    const highestDoc = await WeeklyWorkloadPublication.findOne({
+      batchId: batch._id,
+      weekKey
+    })
+      .sort({ version: -1 })
+      .lean();
+
+    const activeLatestDoc = (highestDoc && highestDoc.isLatestVersion)
+      ? highestDoc
+      : await WeeklyWorkloadPublication.findOne({
+          batchId: batch._id,
+          weekKey,
+          isLatestVersion: true
+        })
+          .sort({ version: -1 })
+          .lean();
+
+    const previousRef = activeLatestDoc || highestDoc || null;
+    const baseVersion = Math.max(Number(highestDoc?.version) || 0, minVersionOverride);
+    const effectivePrev = baseVersion > 0
+      ? { ...(previousRef || {}), version: baseVersion, _id: previousRef?._id || null }
+      : null;
+
+    const built = buildPublicationSnapshotPayload({
+      batch,
+      actor,
+      weekStartDate,
+      weekEndDate,
+      weekKey,
+      weekLabel,
+      taskEntries,
+      dbTasks,
+      previousLatestPublication: effectivePrev,
+      changeSummary,
+      clusterByIdMap
+    });
+
+    if (!built.valid) {
+      return { valid: false, statusCode: built.statusCode || 400, message: built.message };
+    }
+
+    await WeeklyWorkloadPublication.updateMany(
+      { batchId: batch._id, weekKey, isLatestVersion: true },
+      { $set: { isLatestVersion: false, status: 'superseded' } }
+    );
+
+    try {
+      const createdDoc = await WeeklyWorkloadPublication.create(built.payload);
+      return { valid: true, publication: createdDoc, previousLatest: activeLatestDoc || null };
+    } catch (dupErr) {
+      if (dupErr?.code === 11000 && attempt < 4) {
+        minVersionOverride = Math.max(minVersionOverride + 1, built.payload.version);
+        continue;
+      }
+      throw dupErr;
+    }
+  }
+
+  return { valid: false, statusCode: 409, message: 'Could not allocate next publication version safely.' };
+};
+
 // @route   POST /api/workload-publications/publish
 // @access  Private (Mentor/Admin)
 const publishWeeklyWorkload = async (req, res) => {
@@ -476,54 +554,24 @@ const publishWeeklyWorkload = async (req, res) => {
     ]);
 
     const clusterByIdMap = new Map(clusters.map(c => [c._id.toString(), c]));
-    let createdDoc = null;
-    let previousLatest = null;
+    const snap = await createVersionedPublicationSnapshot({
+      batch,
+      actor: req.user,
+      weekStartDate: range.weekStartDate,
+      weekEndDate: range.weekEndDate,
+      weekKey: range.weekKey,
+      weekLabel,
+      taskEntries,
+      dbTasks,
+      changeSummary,
+      clusterByIdMap
+    });
 
-    // Concurrency-safe versioned publication write (retries on unique index version collision)
-    for (let attempt = 0; attempt < 3; attempt++) {
-      previousLatest = await WeeklyWorkloadPublication.findOne({
-        batchId: batch._id,
-        weekKey: range.weekKey,
-        isLatestVersion: true
-      })
-        .sort({ version: -1 })
-        .lean();
-
-      const built = buildPublicationSnapshotPayload({
-        batch,
-        actor: req.user,
-        weekStartDate: range.weekStartDate,
-        weekEndDate: range.weekEndDate,
-        weekKey: range.weekKey,
-        weekLabel,
-        taskEntries,
-        dbTasks,
-        previousLatestPublication: previousLatest,
-        changeSummary,
-        clusterByIdMap
-      });
-
-      if (!built.valid) {
-        return res.status(built.statusCode || 400).json({ message: built.message });
-      }
-
-      if (previousLatest) {
-        await WeeklyWorkloadPublication.updateMany(
-          { batchId: batch._id, weekKey: range.weekKey, isLatestVersion: true },
-          { $set: { isLatestVersion: false, status: 'superseded' } }
-        );
-      }
-
-      try {
-        createdDoc = await WeeklyWorkloadPublication.create(built.payload);
-        break;
-      } catch (dupErr) {
-        if (dupErr?.code === 11000 && attempt < 2) {
-          continue;
-        }
-        throw dupErr;
-      }
+    if (!snap.valid) {
+      return res.status(snap.statusCode || 400).json({ message: snap.message });
     }
+    const createdDoc = snap.publication;
+    const previousLatest = snap.previousLatest;
 
     // Rule: Trigger SaRu AI Cluster B workload calculation ONLY after successful Cluster A publication
     const finalPublication = await triggerClusterBGenerationProcess(createdDoc, {
@@ -2358,47 +2406,19 @@ const autoSyncClusterBWorkloadForPublishedTasks = async ({
       workloadCategory: t.workloadCategory || t.suggestedWorkloadCategory
     }));
 
-    let createdPub = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const previousLatest = await WeeklyWorkloadPublication.findOne({
-        batchId: batch._id,
-        weekKey: bucket.weekKey,
-        isLatestVersion: true
-      })
-        .sort({ version: -1 })
-        .lean();
-
-      const built = buildPublicationSnapshotPayload({
-        batch,
-        actor: actorObj,
-        weekStartDate: bucket.weekStartDate,
-        weekEndDate: bucket.weekEndDate,
-        weekKey: bucket.weekKey,
-        weekLabel: `Week ${bucket.weekStartDate} – ${bucket.weekEndDate}`,
-        taskEntries,
-        dbTasks: allPublishedBatchTasks,
-        previousLatestPublication: previousLatest,
-        changeSummary: `Auto-synced on Cluster A task allocation (${eligibleTasks.length} new task(s))`,
-        clusterByIdMap
-      });
-
-      if (!built.valid) break;
-
-      if (previousLatest) {
-        await WeeklyWorkloadPublication.updateMany(
-          { batchId: batch._id, weekKey: bucket.weekKey, isLatestVersion: true },
-          { $set: { isLatestVersion: false, status: 'superseded' } }
-        );
-      }
-
-      try {
-        createdPub = await WeeklyWorkloadPublication.create(built.payload);
-        break;
-      } catch (dupErr) {
-        if (dupErr?.code === 11000 && attempt < 2) continue;
-        throw dupErr;
-      }
-    }
+    const snap = await createVersionedPublicationSnapshot({
+      batch,
+      actor: actorObj,
+      weekStartDate: bucket.weekStartDate,
+      weekEndDate: bucket.weekEndDate,
+      weekKey: bucket.weekKey,
+      weekLabel: `Week ${bucket.weekStartDate} – ${bucket.weekEndDate}`,
+      taskEntries,
+      dbTasks: allPublishedBatchTasks,
+      changeSummary: `Auto-synced on Cluster A task allocation (${eligibleTasks.length} new task(s))`,
+      clusterByIdMap
+    });
+    const createdPub = snap.valid ? snap.publication : null;
 
     if (!createdPub) continue;
 
@@ -2648,49 +2668,22 @@ const assignDailyClusterBSplit = async (req, res) => {
       endTime
     });
 
-    let createdPub = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const previousLatest = await WeeklyWorkloadPublication.findOne({
-        batchId: ctx.batch._id,
-        weekKey: ctx.weekKey,
-        isLatestVersion: true
-      })
-        .sort({ version: -1 })
-        .lean();
-
-      const built = buildPublicationSnapshotPayload({
-        batch: ctx.batch,
-        actor: req.user,
-        weekStartDate: ctx.dateStr,
-        weekEndDate: ctx.dateStr,
-        weekKey: ctx.weekKey,
-        weekLabel: `Daily ${ctx.dateStr}`,
-        taskEntries: ctx.taskEntries,
-        dbTasks: ctx.validSourceTasks,
-        previousLatestPublication: previousLatest,
-        changeSummary: `Mentor SaRu AI Split (${ctx.scheduleOverride.mode} @ ${ctx.scheduleOverride.startTime}${ctx.scheduleOverride.endTime ? '–' + ctx.scheduleOverride.endTime : ''})`,
-        clusterByIdMap: ctx.inputs.clusterByIdMap
-      });
-
-      if (!built.valid) {
-        return res.status(400).json({ message: built.message || 'Could not publish split workload.' });
-      }
-
-      if (previousLatest) {
-        await WeeklyWorkloadPublication.updateMany(
-          { batchId: ctx.batch._id, weekKey: ctx.weekKey, isLatestVersion: true },
-          { $set: { isLatestVersion: false, status: 'superseded' } }
-        );
-      }
-
-      try {
-        createdPub = await WeeklyWorkloadPublication.create(built.payload);
-        break;
-      } catch (dupErr) {
-        if (dupErr?.code === 11000 && attempt < 2) continue;
-        throw dupErr;
-      }
+    const snap = await createVersionedPublicationSnapshot({
+      batch: ctx.batch,
+      actor: req.user,
+      weekStartDate: ctx.dateStr,
+      weekEndDate: ctx.dateStr,
+      weekKey: ctx.weekKey,
+      weekLabel: `Daily ${ctx.dateStr}`,
+      taskEntries: ctx.taskEntries,
+      dbTasks: ctx.validSourceTasks,
+      changeSummary: `Mentor SaRu AI Split (${ctx.scheduleOverride.mode} @ ${ctx.scheduleOverride.startTime}${ctx.scheduleOverride.endTime ? '–' + ctx.scheduleOverride.endTime : ''})`,
+      clusterByIdMap: ctx.inputs.clusterByIdMap
+    });
+    if (!snap.valid) {
+      return res.status(snap.statusCode || 400).json({ message: snap.message || 'Could not publish split workload.' });
     }
+    const createdPub = snap.publication;
 
     const calcRes = await runClusterBCalculationForPublication(createdPub, {
       roundingRule: normalizeRoundingRule(roundingRule),
@@ -2885,6 +2878,7 @@ module.exports = {
   getStudentWorkloadDetails,
   getMyWeeklyWorkload,
   autoSyncClusterBWorkloadForPublishedTasks,
+  createVersionedPublicationSnapshot,
   previewDailyClusterBSplit,
   assignDailyClusterBSplit,
   clearClusterBAssignedLoads

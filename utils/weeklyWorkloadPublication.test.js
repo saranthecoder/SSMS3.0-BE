@@ -188,4 +188,80 @@ describe('Weekly Workload Publication (Phase 5)', () => {
     });
     assert.equal(taskModelDoc.validateSync(), undefined);
   });
+
+  it('allocates next version safely after superseded/cleared publications and E11000 races', async () => {
+    const { createVersionedPublicationSnapshot } = require('../controllers/workloadPublicationController');
+    const batchId = new mongoose.Types.ObjectId();
+    const mentorId = new mongoose.Types.ObjectId();
+    const clAId = new mongoose.Types.ObjectId();
+    const t1Id = new mongoose.Types.ObjectId();
+    const supId = new mongoose.Types.ObjectId();
+
+    const batch = { _id: batchId, batchName: 'Test Batch' };
+    const actor = { _id: mentorId, name: 'Mentor', role: 'mentor' };
+    const clusterByIdMap = new Map([[clAId.toString(), { _id: clAId, name: 'Cluster A', workloadType: 'A' }]]);
+    const dbTasks = [{
+      _id: t1Id,
+      batchId,
+      title: 'W4D2T1C_A',
+      description: 'desc',
+      category: 'CW',
+      taskType: 'coding',
+      maxMarks: 20,
+      status: 'published',
+      clusterId: { _id: clAId, name: 'Cluster A', workloadType: 'A' }
+    }];
+
+    const origFindOne = WeeklyWorkloadPublication.findOne;
+    const origUpdateMany = WeeklyWorkloadPublication.updateMany;
+    const origCreate = WeeklyWorkloadPublication.create;
+
+    const createdVersions = [];
+    let failFirstWith11000 = true;
+
+    try {
+      WeeklyWorkloadPublication.findOne = (q) => ({
+        sort: () => ({
+          lean: async () => (
+            q.isLatestVersion
+              ? null // simulates previous publication marked superseded after Clear Cluster B Loads
+              : { _id: supId, version: 1, isLatestVersion: false, status: 'superseded' }
+          )
+        })
+      });
+      WeeklyWorkloadPublication.updateMany = async () => ({ modifiedCount: 0 });
+      WeeklyWorkloadPublication.create = async (payload) => {
+        createdVersions.push(payload.version);
+        if (failFirstWith11000) {
+          failFirstWith11000 = false;
+          const err = new Error('E11000 duplicate key');
+          err.code = 11000;
+          throw err;
+        }
+        return { _id: new mongoose.Types.ObjectId(), ...payload };
+      };
+
+      const res = await createVersionedPublicationSnapshot({
+        batch,
+        actor,
+        weekStartDate: '2026-12-15',
+        weekEndDate: '2026-12-15',
+        weekKey: '2026-12-15_to_2026-12-15',
+        weekLabel: 'Daily 2026-12-15',
+        taskEntries: [{ taskId: t1Id, workloadCategory: 'regular_classroom' }],
+        dbTasks,
+        changeSummary: 'Test assign after clear',
+        clusterByIdMap
+      });
+
+      assert.equal(res.valid, true);
+      // Must NOT try version 1 when superseded v1 exists; tries v2 -> E11000 -> retries v3 cleanly
+      assert.deepEqual(createdVersions, [2, 3]);
+      assert.equal(res.publication.version, 3);
+    } finally {
+      WeeklyWorkloadPublication.findOne = origFindOne;
+      WeeklyWorkloadPublication.updateMany = origUpdateMany;
+      WeeklyWorkloadPublication.create = origCreate;
+    }
+  });
 });
