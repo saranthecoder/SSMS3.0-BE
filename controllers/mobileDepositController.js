@@ -1,0 +1,970 @@
+const mongoose = require('mongoose');
+const MobileDeposit = require('../models/MobileDeposit');
+const MobileDepositCommand = require('../models/MobileDepositCommand');
+const MobileDepositLogs = require('../models/MobileDepositLogs');
+const Enrollment = require('../models/Enrollment');
+const Batch = require('../models/Batch');
+const User = require('../models/User');
+const socketHandlers = require('../sockets/socketHandlers');
+const { isBatchMentorOrAdmin, normalizeIdStr } = require('../utils/clusterHelper');
+const {
+  ENROLLMENT_STATUS,
+  DEPOSIT_STATUS,
+  COMMAND_TYPE,
+  COMMAND_STATUS,
+  ACTIVE_COMMAND_STATUSES,
+  createSignedMobileCommandSpec,
+  validateStudentDepositRequest,
+  validateCommandAcknowledgement,
+  dispatchFcmRemoteCommand,
+  isDeviceOnline,
+  computeMobileDepositSummary
+} = require('../utils/mobileDepositHelper');
+
+const writeDepositLog = async ({
+  studentId,
+  mentorId = null,
+  actorId = null,
+  actorRole = '',
+  deviceId = '',
+  commandId = '',
+  action,
+  result,
+  details = ''
+}) => {
+  try {
+    return await MobileDepositLogs.create({
+      studentId,
+      mentorId,
+      actorId,
+      actorRole,
+      deviceId,
+      commandId,
+      action,
+      timestamp: new Date(),
+      result,
+      details
+    });
+  } catch (err) {
+    console.warn('[MobileDepositLogs] Log write warning:', err.message);
+    return null;
+  }
+};
+
+const resolveStudentBatchAndMentor = async (studentId) => {
+  const enrollments = await Enrollment.find({ studentId, status: 'approved' })
+    .populate({
+      path: 'batchId',
+      select: 'batchName status mentorId mentors description',
+      populate: { path: 'mentorId', select: 'name email phone' }
+    })
+    .lean();
+
+  const active = enrollments.find(e => e.batchId && e.batchId.status === 'Active') || enrollments[0] || null;
+  const batch = active?.batchId || null;
+  let mentorDoc = batch?.mentorId && typeof batch.mentorId === 'object' ? batch.mentorId : null;
+  if (!mentorDoc && Array.isArray(batch?.mentors) && batch.mentors.length > 0) {
+    mentorDoc = await User.findById(batch.mentors[0]).select('name email phone').lean();
+  }
+
+  return {
+    enrollment: active,
+    batch,
+    batchId: batch?._id || null,
+    batchName: batch?.batchName || '',
+    mentorId: mentorDoc?._id || null,
+    mentor: mentorDoc
+      ? {
+          _id: mentorDoc._id,
+          name: mentorDoc.name || 'Assigned Mentor',
+          email: mentorDoc.email || '',
+          phone: mentorDoc.phone || ''
+        }
+      : null
+  };
+};
+
+const authorizeStaffForStudentDeposit = async (staffUser, studentId, existingDeposit = null) => {
+  if (!staffUser) return { allowed: false, statusCode: 401, message: 'Not authorized' };
+  if (staffUser.role === 'admin') return { allowed: true };
+  if (staffUser.role !== 'mentor') {
+    return { allowed: false, statusCode: 403, message: 'Mentor or Admin role required.' };
+  }
+
+  const mentorIdStr = normalizeIdStr(staffUser._id);
+  if (existingDeposit?.mentorId && normalizeIdStr(existingDeposit.mentorId) === mentorIdStr) {
+    return { allowed: true };
+  }
+
+  const [mentorBatches, studentEnrollments] = await Promise.all([
+    Batch.find({ $or: [{ mentorId: staffUser._id }, { mentors: staffUser._id }] }).select('_id').lean(),
+    Enrollment.find({ studentId, status: 'approved' }).select('batchId').lean()
+  ]);
+
+  const mentorBatchSet = new Set(mentorBatches.map(b => normalizeIdStr(b._id)));
+  const sharesBatch = studentEnrollments.some(e => mentorBatchSet.has(normalizeIdStr(e.batchId)));
+  if (sharesBatch) return { allowed: true };
+
+  return {
+    allowed: false,
+    statusCode: 403,
+    message: 'Mentors can only manage mobile deposit/release commands for students assigned to their batches.'
+  };
+};
+
+const dispatchCommandToDevice = async ({ command, deposit }) => {
+  const commandPayload = {
+    commandId: command.commandId,
+    studentId: String(command.studentId),
+    deviceId: command.deviceId,
+    commandType: command.commandType,
+    nonce: command.nonce,
+    expiresAt: new Date(command.expiresAt).toISOString(),
+    signature: command.signature
+  };
+
+  // Emit over authenticated Socket.IO channel immediately as low-latency companion
+  try {
+    socketHandlers.emitToUser(String(command.studentId), 'mobile-deposit-command', commandPayload);
+  } catch {}
+
+  const fcmRes = await dispatchFcmRemoteCommand({
+    fcmToken: deposit?.fcmToken || '',
+    commandPayload
+  });
+
+  command.lastDispatchAttemptAt = new Date();
+  command.retryCount = Number(command.retryCount || 0) + 1;
+  if (fcmRes.delivered) {
+    command.commandStatus = COMMAND_STATUS.DISPATCHED;
+    command.fcmMessageId = fcmRes.messageId || '';
+    command.dispatchError = '';
+  } else {
+    command.commandStatus = COMMAND_STATUS.OFFLINE_PENDING;
+    command.dispatchError = fcmRes.reason || 'DEFERRED';
+  }
+  await command.save();
+
+  return fcmRes;
+};
+
+const emitDashboardUpdate = ({ studentId, mentorId = null, action, depositStatus }) => {
+  try {
+    const payload = {
+      studentId: String(studentId),
+      action,
+      depositStatus,
+      timestamp: new Date().toISOString()
+    };
+    socketHandlers.emitToUser(String(studentId), 'mobile-deposit-updated', payload);
+    if (mentorId) {
+      socketHandlers.emitToUser(String(mentorId), 'mobile-deposit-updated', payload);
+    }
+    socketHandlers.broadcast('mobile-deposit-updated', payload);
+  } catch {}
+};
+
+// @desc    Student fetches profile + batch + assigned mentor + deposit state after SSMS login
+// @route   GET /api/mobile-deposit/student-context
+// @access  Private (Student)
+const getStudentMobileContext = async (req, res) => {
+  try {
+    if (req.user.role !== 'student') {
+      return res.status(403).json({ message: 'Student account required.' });
+    }
+
+    const [ctx, deposit, pendingCommands] = await Promise.all([
+      resolveStudentBatchAndMentor(req.user._id),
+      MobileDeposit.findOne({ studentId: req.user._id }).lean(),
+      MobileDepositCommand.find({
+        studentId: req.user._id,
+        commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
+        expiresAt: { $gt: new Date() }
+      })
+        .sort({ createdAt: 1 })
+        .lean()
+    ]);
+
+    res.json({
+      student: {
+        _id: req.user._id,
+        rollNumber: req.user.rollNumber || '',
+        name: req.user.name || '',
+        email: req.user.email || '',
+        department: deposit?.department || req.user.department || '',
+        batchId: ctx.batchId,
+        batchName: ctx.batchName,
+        mentor: ctx.mentor
+      },
+      deposit: deposit || null,
+      pendingCommands
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Device heartbeat / enrollment sync / FCM token registration & missed command pull
+// @route   POST /api/mobile-deposit/sync
+// @access  Private (Student)
+const syncStudentDevice = async (req, res) => {
+  try {
+    if (req.user.role !== 'student') {
+      return res.status(403).json({ message: 'Student account required.' });
+    }
+
+    const {
+      deviceId,
+      fcmToken,
+      deviceEnrollmentStatus,
+      lockTaskActive,
+      deviceModel,
+      androidVersion,
+      appVersion,
+      department
+    } = req.body || {};
+
+    const cleanDeviceId = String(deviceId || '').trim();
+    if (!cleanDeviceId) {
+      return res.status(400).json({ message: 'deviceId is required for sync.' });
+    }
+
+    const ctx = await resolveStudentBatchAndMentor(req.user._id);
+    const existing = await MobileDeposit.findOne({ studentId: req.user._id });
+    if (existing?.deviceId && existing.deviceId !== cleanDeviceId) {
+      await writeDepositLog({
+        studentId: req.user._id,
+        mentorId: existing.mentorId || ctx.mentorId,
+        actorId: req.user._id,
+        actorRole: 'student',
+        deviceId: cleanDeviceId,
+        action: 'UNREGISTERED_DEVICE_SYNC_BLOCKED',
+        result: 'REJECTED',
+        details: `Mismatched deviceId ${cleanDeviceId}; registered device is ${existing.deviceId}`
+      });
+      return res.status(403).json({
+        message: `This student account is bound to registered device ${existing.deviceId}.`
+      });
+    }
+
+    const now = new Date();
+    let deposit = existing;
+    if (!deposit) {
+      deposit = await MobileDeposit.create({
+        studentId: req.user._id,
+        deviceId: cleanDeviceId,
+        fcmToken: fcmToken ? String(fcmToken).trim() : '',
+        deviceModel: deviceModel ? String(deviceModel).trim() : '',
+        androidVersion: androidVersion ? String(androidVersion).trim() : '',
+        appVersion: appVersion ? String(appVersion).trim() : '',
+        deviceEnrollmentStatus: Object.values(ENROLLMENT_STATUS).includes(deviceEnrollmentStatus)
+          ? deviceEnrollmentStatus
+          : ENROLLMENT_STATUS.NOT_ENROLLED,
+        depositStatus: DEPOSIT_STATUS.NOT_DEPOSITED,
+        isKioskLocked: false,
+        lastSync: now,
+        mentorId: ctx.mentorId,
+        batchId: ctx.batchId,
+        batchNameSnapshot: ctx.batchName,
+        department: department ? String(department).trim() : ''
+      });
+      await writeDepositLog({
+        studentId: req.user._id,
+        mentorId: ctx.mentorId,
+        actorId: req.user._id,
+        actorRole: 'student',
+        deviceId: cleanDeviceId,
+        action: 'DEVICE_REGISTERED',
+        result: deposit.deviceEnrollmentStatus,
+        details: `Registered ${deposit.deviceModel || 'Android device'}`
+      });
+    } else {
+      if (fcmToken !== undefined) deposit.fcmToken = String(fcmToken || '').trim();
+      if (deviceModel) deposit.deviceModel = String(deviceModel).trim();
+      if (androidVersion) deposit.androidVersion = String(androidVersion).trim();
+      if (appVersion) deposit.appVersion = String(appVersion).trim();
+      if (department) deposit.department = String(department).trim();
+      if (Object.values(ENROLLMENT_STATUS).includes(deviceEnrollmentStatus)) {
+        deposit.deviceEnrollmentStatus = deviceEnrollmentStatus;
+      }
+      if (typeof lockTaskActive === 'boolean') {
+        deposit.isKioskLocked = lockTaskActive && deposit.deviceEnrollmentStatus === ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED;
+      }
+      deposit.lastSync = now;
+      deposit.mentorId = ctx.mentorId || deposit.mentorId;
+      deposit.batchId = ctx.batchId || deposit.batchId;
+      deposit.batchNameSnapshot = ctx.batchName || deposit.batchNameSnapshot;
+      await deposit.save();
+    }
+
+    const pendingCommands = await MobileDepositCommand.find({
+      studentId: req.user._id,
+      deviceId: cleanDeviceId,
+      commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
+      expiresAt: { $gt: now }
+    })
+      .sort({ createdAt: 1 })
+      .lean();
+
+    res.json({ deposit, pendingCommands });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Student deposits their enrolled Android device (ONLY records DEPOSITED if Device Owner kiosk lock is active)
+// @route   POST /api/mobile-deposit/deposit
+// @access  Private (Student)
+const depositMobile = async (req, res) => {
+  try {
+    if (req.user.role !== 'student') {
+      return res.status(403).json({ message: 'Only student accounts can initiate mobile deposit.' });
+    }
+
+    const {
+      deviceId,
+      deviceEnrollmentStatus,
+      lockTaskActive,
+      fcmToken,
+      deviceModel,
+      androidVersion,
+      appVersion,
+      department
+    } = req.body || {};
+
+    const ctx = await resolveStudentBatchAndMentor(req.user._id);
+    const existing = await MobileDeposit.findOne({ studentId: req.user._id });
+
+    const validation = validateStudentDepositRequest({
+      existingDeposit: existing,
+      requestedDeviceId: deviceId,
+      deviceEnrollmentStatus,
+      lockTaskActive
+    });
+
+    if (!validation.allowed) {
+      await writeDepositLog({
+        studentId: req.user._id,
+        mentorId: existing?.mentorId || ctx.mentorId,
+        actorId: req.user._id,
+        actorRole: 'student',
+        deviceId: String(deviceId || ''),
+        action: 'DEPOSIT_REJECTED',
+        result: validation.code,
+        details: validation.message
+      });
+      return res.status(validation.statusCode).json({
+        message: validation.message,
+        code: validation.code
+      });
+    }
+
+    const now = new Date();
+    let deposit = existing;
+    if (!deposit) {
+      deposit = new MobileDeposit({
+        studentId: req.user._id,
+        deviceId: validation.deviceId
+      });
+    }
+
+    deposit.deviceEnrollmentStatus = ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED;
+    deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
+    deposit.isKioskLocked = true;
+    deposit.depositTime = now;
+    deposit.releaseTime = null;
+    deposit.lastSync = now;
+    deposit.mentorId = ctx.mentorId || deposit.mentorId;
+    deposit.batchId = ctx.batchId || deposit.batchId;
+    deposit.batchNameSnapshot = ctx.batchName || deposit.batchNameSnapshot;
+    if (fcmToken !== undefined) deposit.fcmToken = String(fcmToken || '').trim();
+    if (deviceModel) deposit.deviceModel = String(deviceModel).trim();
+    if (androidVersion) deposit.androidVersion = String(androidVersion).trim();
+    if (appVersion) deposit.appVersion = String(appVersion).trim();
+    if (department) deposit.department = String(department).trim();
+
+    await deposit.save();
+
+    // Mark any prior pending LOCK commands as acknowledged cleanly
+    await MobileDepositCommand.updateMany(
+      {
+        studentId: req.user._id,
+        deviceId: validation.deviceId,
+        commandType: COMMAND_TYPE.LOCK,
+        commandStatus: { $in: ACTIVE_COMMAND_STATUSES }
+      },
+      {
+        $set: {
+          commandStatus: COMMAND_STATUS.ACKNOWLEDGED,
+          acknowledgedAt: now,
+          acknowledgementResult: 'CONFIRMED_BY_DEPOSIT'
+        }
+      }
+    );
+
+    await writeDepositLog({
+      studentId: req.user._id,
+      mentorId: deposit.mentorId,
+      actorId: req.user._id,
+      actorRole: 'student',
+      deviceId: deposit.deviceId,
+      action: 'MOBILE_DEPOSITED_LOCKED',
+      result: 'DEPOSITED',
+      details: 'Device Owner Lock Task Mode active and deposit recorded'
+    });
+
+    emitDashboardUpdate({
+      studentId: req.user._id,
+      mentorId: deposit.mentorId,
+      action: 'DEPOSITED',
+      depositStatus: DEPOSIT_STATUS.DEPOSITED
+    });
+
+    res.status(200).json({
+      message: 'MOBILE SUCCESSFULLY DEPOSITED',
+      deposit
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Get single student's deposit status + pending commands + recent audit logs
+// @route   GET /api/mobile-deposit/status/:studentId
+// @access  Private (Student self OR authorized Mentor OR Admin)
+const getStudentDepositStatus = async (req, res) => {
+  try {
+    const targetStudentId = req.params.studentId === 'me' ? String(req.user._id) : req.params.studentId;
+    if (!mongoose.Types.ObjectId.isValid(targetStudentId)) {
+      return res.status(400).json({ message: 'Invalid studentId.' });
+    }
+
+    if (req.user.role === 'student' && normalizeIdStr(req.user._id) !== normalizeIdStr(targetStudentId)) {
+      return res.status(403).json({ message: 'Not authorized to inspect another student\'s deposit status.' });
+    }
+
+    const deposit = await MobileDeposit.findOne({ studentId: targetStudentId })
+      .populate('studentId', 'name rollNumber email')
+      .populate('mentorId', 'name email')
+      .populate('batchId', 'batchName')
+      .lean();
+
+    if (req.user.role !== 'student') {
+      const authCheck = await authorizeStaffForStudentDeposit(req.user, targetStudentId, deposit);
+      if (!authCheck.allowed) {
+        return res.status(authCheck.statusCode).json({ message: authCheck.message });
+      }
+    }
+
+    const now = new Date();
+    const [pendingCommands, logs] = await Promise.all([
+      MobileDepositCommand.find({
+        studentId: targetStudentId,
+        commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
+        expiresAt: { $gt: now }
+      })
+        .sort({ createdAt: 1 })
+        .lean(),
+      MobileDepositLogs.find({ studentId: targetStudentId })
+        .sort({ timestamp: -1 })
+        .limit(25)
+        .lean()
+    ]);
+
+    res.json({
+      studentId: targetStudentId,
+      deposit: deposit || null,
+      depositStatus: deposit?.depositStatus || DEPOSIT_STATUS.NOT_DEPOSITED,
+      isOnline: isDeviceOnline(deposit?.lastSync),
+      pendingCommands,
+      logs
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Mentor/Admin dashboard data: summary cards, scoped student table, audit logs
+// @route   GET /api/mobile-deposit/all
+// @access  Private (Mentor/Admin)
+const getAllDeposits = async (req, res) => {
+  try {
+    const { batchId, retryOffline } = req.query || {};
+    const isAdmin = req.user.role === 'admin';
+
+    let batchFilter = { status: { $in: ['Active', 'Upcoming'] } };
+    if (!isAdmin) {
+      batchFilter = { $or: [{ mentorId: req.user._id }, { mentors: req.user._id }] };
+    }
+    if (batchId && batchId !== 'all') {
+      if (!mongoose.Types.ObjectId.isValid(batchId)) {
+        return res.status(400).json({ message: 'Invalid batchId filter.' });
+      }
+      if (!isAdmin) {
+        const chosenBatch = await Batch.findById(batchId).select('_id mentorId mentors').lean();
+        if (!chosenBatch || !isBatchMentorOrAdmin(req.user, chosenBatch)) {
+          return res.status(403).json({ message: 'Not authorized to view this batch.' });
+        }
+      }
+      batchFilter = { _id: batchId };
+    }
+
+    const batches = await Batch.find(batchFilter)
+      .select('_id batchName mentorId status')
+      .populate('mentorId', 'name email')
+      .lean();
+    const scopedBatchIds = batches.map(b => b._id);
+
+    const enrollments = scopedBatchIds.length > 0
+      ? await Enrollment.find({ batchId: { $in: scopedBatchIds }, status: 'approved' })
+          .populate('studentId', 'name rollNumber email profileImage')
+          .populate('batchId', 'batchName mentorId')
+          .lean()
+      : [];
+
+    // Deduplicate students across enrollments, preferring active batch enrollment
+    const studentEnrollmentMap = new Map();
+    for (const enr of enrollments) {
+      if (!enr?.studentId?._id) continue;
+      const key = normalizeIdStr(enr.studentId._id);
+      if (!studentEnrollmentMap.has(key)) {
+        studentEnrollmentMap.set(key, enr);
+      }
+    }
+
+    const studentIds = Array.from(studentEnrollmentMap.values()).map(e => e.studentId._id);
+    const [deposits, activeCommands, recentLogs] = await Promise.all([
+      MobileDeposit.find({ studentId: { $in: studentIds } })
+        .populate('mentorId', 'name email')
+        .lean(),
+      MobileDepositCommand.find({
+        studentId: { $in: studentIds },
+        commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
+        expiresAt: { $gt: new Date() }
+      })
+        .sort({ createdAt: -1 })
+        .lean(),
+      MobileDepositLogs.find({ studentId: { $in: studentIds } })
+        .populate('studentId', 'name rollNumber')
+        .populate('actorId', 'name role')
+        .sort({ timestamp: -1 })
+        .limit(100)
+        .lean()
+    ]);
+
+    if (String(retryOffline) === 'true' && activeCommands.length > 0) {
+      const depByStudent = new Map(deposits.map(d => [normalizeIdStr(d.studentId), d]));
+      const cmdDocs = await MobileDepositCommand.find({
+        _id: { $in: activeCommands.map(c => c._id) },
+        commandStatus: COMMAND_STATUS.OFFLINE_PENDING
+      });
+      await Promise.all(
+        cmdDocs.map(cmd => dispatchCommandToDevice({
+          command: cmd,
+          deposit: depByStudent.get(normalizeIdStr(cmd.studentId))
+        }))
+      );
+    }
+
+    const depositMap = new Map(deposits.map(d => [normalizeIdStr(d.studentId), d]));
+    const activeCmdMap = new Map();
+    for (const cmd of activeCommands) {
+      const key = normalizeIdStr(cmd.studentId);
+      if (!activeCmdMap.has(key)) activeCmdMap.set(key, cmd);
+    }
+
+    const batchMentorById = new Map(
+      batches.map(b => [normalizeIdStr(b._id), b.mentorId || null])
+    );
+
+    const students = Array.from(studentEnrollmentMap.values())
+      .map(enr => {
+        const s = enr.studentId;
+        const sKey = normalizeIdStr(s._id);
+        const dep = depositMap.get(sKey) || null;
+        const cmd = activeCmdMap.get(sKey) || null;
+        const assignedMentor = dep?.mentorId || batchMentorById.get(normalizeIdStr(enr.batchId?._id)) || null;
+        return {
+          studentId: s._id,
+          rollNumber: s.rollNumber || '',
+          name: s.name || 'Student',
+          email: s.email || '',
+          profileImage: s.profileImage || '',
+          batchId: dep?.batchId || enr.batchId?._id || null,
+          batchName: dep?.batchNameSnapshot || enr.batchId?.batchName || '',
+          department: dep?.department || '',
+          mentorName: assignedMentor?.name || '',
+          deviceId: dep?.deviceId || '',
+          deviceModel: dep?.deviceModel || '',
+          deviceEnrollmentStatus: dep?.deviceEnrollmentStatus || ENROLLMENT_STATUS.NOT_ENROLLED,
+          depositStatus: dep?.depositStatus || DEPOSIT_STATUS.NOT_DEPOSITED,
+          isKioskLocked: Boolean(dep?.isKioskLocked),
+          depositTime: dep?.depositTime || null,
+          releaseTime: dep?.releaseTime || null,
+          lastSync: dep?.lastSync || null,
+          isOnline: isDeviceOnline(dep?.lastSync),
+          pendingCommand: cmd
+            ? {
+                commandId: cmd.commandId,
+                commandType: cmd.commandType,
+                commandStatus: cmd.commandStatus,
+                createdAt: cmd.createdAt
+              }
+            : null
+        };
+      })
+      .sort((a, b) => (a.rollNumber || a.name).localeCompare(b.rollNumber || b.name));
+
+    const summary = computeMobileDepositSummary(students);
+
+    res.json({
+      summary,
+      batches: batches.map(b => ({ _id: b._id, batchName: b.batchName })),
+      students,
+      logs: recentLogs
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+const issueCommandForStudent = async ({
+  targetStudentId,
+  commandType,
+  actorUser
+}) => {
+  const deposit = await MobileDeposit.findOne({ studentId: targetStudentId });
+  if (!deposit) {
+    return { ok: false, statusCode: 404, message: 'No registered Android device found for this student.' };
+  }
+
+  const authCheck = await authorizeStaffForStudentDeposit(actorUser, targetStudentId, deposit);
+  if (!authCheck.allowed) {
+    return { ok: false, statusCode: authCheck.statusCode, message: authCheck.message };
+  }
+
+  if (deposit.deviceEnrollmentStatus !== ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED) {
+    return {
+      ok: false,
+      statusCode: 400,
+      message: 'Device is not enrolled in Android Enterprise Device Owner mode.'
+    };
+  }
+
+  if (commandType === COMMAND_TYPE.RELEASE && ![DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE].includes(deposit.depositStatus)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      message: `Cannot release device with current status ${deposit.depositStatus}.`
+    };
+  }
+
+  // Prevent duplicate active commands of the same type for this device
+  const now = new Date();
+  const existingCmd = await MobileDepositCommand.findOne({
+    studentId: targetStudentId,
+    deviceId: deposit.deviceId,
+    commandType,
+    commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
+    expiresAt: { $gt: now }
+  });
+
+  if (existingCmd) {
+    const fcmRes = await dispatchCommandToDevice({ command: existingCmd, deposit });
+    return {
+      ok: true,
+      reusedExisting: true,
+      command: existingCmd,
+      deposit,
+      fcmDelivered: Boolean(fcmRes.delivered),
+      dispatchReason: fcmRes.reason || ''
+    };
+  }
+
+  const spec = createSignedMobileCommandSpec({
+    studentId: deposit.studentId,
+    deviceId: deposit.deviceId,
+    commandType,
+    requestedBy: actorUser._id,
+    now
+  });
+  const command = await MobileDepositCommand.create(spec);
+
+  deposit.depositStatus = commandType === COMMAND_TYPE.RELEASE
+    ? DEPOSIT_STATUS.PENDING_RELEASE
+    : DEPOSIT_STATUS.PENDING_LOCK;
+  await deposit.save();
+
+  const fcmRes = await dispatchCommandToDevice({ command, deposit });
+
+  await writeDepositLog({
+    studentId: deposit.studentId,
+    mentorId: deposit.mentorId || actorUser._id,
+    actorId: actorUser._id,
+    actorRole: actorUser.role,
+    deviceId: deposit.deviceId,
+    commandId: command.commandId,
+    action: `${commandType}_COMMAND_CREATED`,
+    result: command.commandStatus,
+    details: fcmRes.delivered
+      ? `Dispatched via FCM (${fcmRes.messageId || 'ok'}) — awaiting device confirmation`
+      : `Marked Pending (${fcmRes.reason || 'OFFLINE_PENDING'}) — will execute when device syncs`
+  });
+
+  emitDashboardUpdate({
+    studentId: deposit.studentId,
+    mentorId: deposit.mentorId,
+    action: commandType === COMMAND_TYPE.RELEASE ? 'PENDING_RELEASE' : 'PENDING_LOCK',
+    depositStatus: deposit.depositStatus
+  });
+
+  return {
+    ok: true,
+    reusedExisting: false,
+    command,
+    deposit,
+    fcmDelivered: Boolean(fcmRes.delivered),
+    dispatchReason: fcmRes.reason || ''
+  };
+};
+
+// @desc    Mentor/Admin issues remote RELEASE command (stays PENDING_RELEASE until Android confirms exit from Lock Task Mode)
+// @route   POST /api/mobile-deposit/release/:studentId
+// @access  Private (Mentor for assigned student OR Admin)
+const releaseStudentDevice = async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ message: 'Invalid studentId.' });
+    }
+
+    const outcome = await issueCommandForStudent({
+      targetStudentId: studentId,
+      commandType: COMMAND_TYPE.RELEASE,
+      actorUser: req.user
+    });
+
+    if (!outcome.ok) {
+      return res.status(outcome.statusCode).json({ message: outcome.message });
+    }
+
+    res.status(200).json({
+      message: outcome.fcmDelivered
+        ? 'Release command sent via FCM. Awaiting confirmation from student device.'
+        : 'Release command queued (Pending Release) — device will unlock automatically once online.',
+      commandId: outcome.command.commandId,
+      commandStatus: outcome.command.commandStatus,
+      depositStatus: outcome.deposit.depositStatus,
+      fcmDelivered: outcome.fcmDelivered
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Admin-only bulk release of all currently deposited devices (tracks each individual command & ACK)
+// @route   POST /api/mobile-deposit/release-all
+// @access  Private (Admin ONLY per SSMS role security rules)
+const releaseAllDevices = async (req, res) => {
+  try {
+    if (req.user.role !== 'admin') {
+      return res.status(403).json({ message: 'Only Admins are permitted to execute bulk Release All.' });
+    }
+
+    const { batchId } = req.body || {};
+    const query = {
+      depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE] },
+      deviceEnrollmentStatus: ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED
+    };
+    if (batchId && batchId !== 'all') {
+      if (!mongoose.Types.ObjectId.isValid(batchId)) {
+        return res.status(400).json({ message: 'Invalid batchId.' });
+      }
+      query.batchId = batchId;
+    }
+
+    const targets = await MobileDeposit.find(query).select('studentId').lean();
+    if (targets.length === 0) {
+      return res.status(200).json({
+        message: 'No currently deposited devices found to release.',
+        totalRequested: 0,
+        commands: []
+      });
+    }
+
+    const results = [];
+    for (const row of targets) {
+      const outcome = await issueCommandForStudent({
+        targetStudentId: row.studentId,
+        commandType: COMMAND_TYPE.RELEASE,
+        actorUser: req.user
+      });
+      if (outcome.ok) {
+        results.push({
+          studentId: row.studentId,
+          commandId: outcome.command.commandId,
+          commandStatus: outcome.command.commandStatus,
+          depositStatus: outcome.deposit.depositStatus,
+          fcmDelivered: outcome.fcmDelivered
+        });
+      }
+    }
+
+    res.status(200).json({
+      message: `Issued ${results.length} individual release command(s). Each device remains Pending Release until its Android app confirms kiosk unlock.`,
+      totalRequested: results.length,
+      commands: results
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Mentor/Admin issues remote LOCK command for an enrolled device
+// @route   POST /api/mobile-deposit/lock/:studentId
+// @access  Private (Mentor for assigned student OR Admin)
+const lockStudentDevice = async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ message: 'Invalid studentId.' });
+    }
+
+    const outcome = await issueCommandForStudent({
+      targetStudentId: studentId,
+      commandType: COMMAND_TYPE.LOCK,
+      actorUser: req.user
+    });
+
+    if (!outcome.ok) {
+      return res.status(outcome.statusCode).json({ message: outcome.message });
+    }
+
+    res.status(200).json({
+      message: outcome.fcmDelivered
+        ? 'Lock command sent via FCM. Awaiting device lock confirmation.'
+        : 'Lock command queued (Pending Lock) — device will enter kiosk lock when online.',
+      commandId: outcome.command.commandId,
+      commandStatus: outcome.command.commandStatus,
+      depositStatus: outcome.deposit.depositStatus,
+      fcmDelivered: outcome.fcmDelivered
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Android device confirms successful or failed execution of LOCK/RELEASE command
+// @route   POST /api/mobile-deposit/device-acknowledgement
+// @access  Private (Student device)
+const acknowledgeDeviceCommand = async (req, res) => {
+  try {
+    const {
+      commandId,
+      deviceId,
+      signature,
+      executionStatus = 'SUCCESS',
+      lockTaskActive
+    } = req.body || {};
+
+    if (!commandId) {
+      return res.status(400).json({ message: 'commandId is required.' });
+    }
+
+    const command = await MobileDepositCommand.findOne({ commandId: String(commandId).trim() });
+    const check = validateCommandAcknowledgement({
+      command,
+      studentId: req.user._id,
+      deviceId,
+      signature,
+      executionStatus,
+      lockTaskActive,
+      now: new Date()
+    });
+
+    if (!check.valid) {
+      await writeDepositLog({
+        studentId: req.user._id,
+        actorId: req.user._id,
+        actorRole: req.user.role,
+        deviceId: String(deviceId || ''),
+        commandId: String(commandId || ''),
+        action: 'COMMAND_ACK_REJECTED',
+        result: check.code,
+        details: check.message
+      });
+      return res.status(check.statusCode).json({ message: check.message, code: check.code });
+    }
+
+    const now = new Date();
+    const deposit = await MobileDeposit.findOne({ studentId: req.user._id, deviceId: command.deviceId });
+    if (!deposit) {
+      return res.status(404).json({ message: 'Registered student mobile deposit record not found.' });
+    }
+
+    command.commandStatus = check.nextCommandStatus;
+    command.acknowledgedAt = now;
+    command.acknowledgementResult = check.succeeded
+      ? (command.commandType === COMMAND_TYPE.RELEASE ? 'UNLOCKED_CONFIRMED' : 'LOCKED_CONFIRMED')
+      : check.reason;
+    await command.save();
+
+    if (check.succeeded) {
+      if (command.commandType === COMMAND_TYPE.RELEASE) {
+        deposit.depositStatus = DEPOSIT_STATUS.RELEASED;
+        deposit.isKioskLocked = false;
+        deposit.releaseTime = now;
+      } else {
+        deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
+        deposit.isKioskLocked = true;
+        deposit.depositTime = now;
+        deposit.releaseTime = null;
+      }
+      deposit.lastSync = now;
+      await deposit.save();
+    }
+
+    await writeDepositLog({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      deviceId: deposit.deviceId,
+      commandId: command.commandId,
+      action: command.commandType === COMMAND_TYPE.RELEASE ? 'RELEASE_ACKNOWLEDGED' : 'LOCK_ACKNOWLEDGED',
+      result: command.acknowledgementResult,
+      details: check.succeeded
+        ? `Device verified ${deposit.depositStatus} (isKioskLocked=${deposit.isKioskLocked})`
+        : check.reason
+    });
+
+    emitDashboardUpdate({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId,
+      action: command.acknowledgementResult,
+      depositStatus: deposit.depositStatus
+    });
+
+    res.status(200).json({
+      message: check.succeeded
+        ? `Command acknowledged: device is now ${deposit.depositStatus}.`
+        : check.reason,
+      command,
+      deposit
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+module.exports = {
+  getStudentMobileContext,
+  syncStudentDevice,
+  depositMobile,
+  getStudentDepositStatus,
+  getAllDeposits,
+  releaseStudentDevice,
+  releaseAllDevices,
+  lockStudentDevice,
+  acknowledgeDeviceCommand
+};

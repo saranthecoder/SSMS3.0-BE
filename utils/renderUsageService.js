@@ -315,20 +315,29 @@ async function getOrInitUsageDoc() {
 
 /**
  * Computes individual Render free-tier usage (750h/mo default) for a single registered server.
- * Automatically resets at 1st of each UTC month and accrues live hours while active/online.
+ * Supports shared Render workspace pooling (multiple services burning the same 750h quota at 24h * N/day),
+ * stops burn accrual when offline/paused, and flags uncalibrated clock estimates vs Render-synced data.
  */
-function calculateServerFreeUsage(server, now = new Date()) {
+function calculateServerFreeUsage(server, now = new Date(), options = {}) {
   const year = now.getUTCFullYear();
   const month = now.getUTCMonth();
   const monthKey = `${year}-${String(month + 1).padStart(2, '0')}`;
   const periodStart = new Date(Date.UTC(year, month, 1, 0, 0, 0, 0));
   const nextReset = new Date(Date.UTC(year, month + 1, 1, 0, 0, 0, 0));
+  const msUntilReset = Math.max(0, nextReset.getTime() - now.getTime());
   const daysRemainingInMonth = Math.max(0, new Date(Date.UTC(year, month + 1, 0)).getUTCDate() - now.getUTCDate());
+  const exactDaysUntilReset = msUntilReset / (1000 * 60 * 60 * 24);
 
   const limitHours = typeof server?.renderMonthlyLimitHours === 'number' && server.renderMonthlyLimitHours > 0
     ? server.renderMonthlyLimitHours
     : 750;
 
+  const accountLabel = String(server?.renderAccountLabel || '').trim();
+  const configuredServices = Math.max(1, Number(server?.renderWorkspaceServiceCount || 1) || 1);
+  const groupedOnlineServices = Math.max(0, Number(options?.sharedWorkspaceActiveCount || 0) || 0);
+  const effectiveWorkspaceServices = Math.max(configuredServices, groupedOnlineServices);
+
+  const isRunning = server?.isActive !== false && server?.status !== 'offline';
   const isSameMonthSync = Boolean(
     server?.renderUsageMonth === monthKey &&
     server?.renderUsageSyncedAt &&
@@ -341,8 +350,8 @@ function calculateServerFreeUsage(server, now = new Date()) {
     isManualSync = true;
     const baseConsumed = Number(server.renderConsumedHours || 0);
     const syncedAtMs = new Date(server.renderUsageSyncedAt).getTime();
-    const isRunning = server.isActive !== false && server.status !== 'offline';
-    const extraHours = isRunning ? Math.max(0, (now.getTime() - syncedAtMs) / (1000 * 60 * 60)) : 0;
+    const elapsedSinceSync = Math.max(0, (now.getTime() - syncedAtMs) / (1000 * 60 * 60));
+    const extraHours = isRunning ? (elapsedSinceSync * effectiveWorkspaceServices) : 0;
     consumedHours = Number((baseConsumed + extraHours).toFixed(1));
   } else {
     const startMs = server?.createdAt
@@ -352,13 +361,32 @@ function calculateServerFreeUsage(server, now = new Date()) {
     const uptimeHours = typeof server?.uptimeSeconds === 'number' && server.uptimeSeconds > 0
       ? Math.min(trackedHours || (server.uptimeSeconds / 3600), server.uptimeSeconds / 3600)
       : 0;
-    consumedHours = Number(Math.max(trackedHours, uptimeHours).toFixed(1));
+    consumedHours = Number((Math.max(trackedHours, uptimeHours) * effectiveWorkspaceServices).toFixed(1));
   }
+
+  const probeTrackedHours = server?.probeUsageMonth === monthKey
+    ? Number(Number(server.probeAccumulatedHours || 0).toFixed(1))
+    : 0;
 
   const remainingHours = Number(Math.max(0, limitHours - consumedHours).toFixed(1));
   const percent = limitHours > 0 ? Number(((consumedHours / limitHours) * 100).toFixed(1)) : 0;
+  const dailyBurnHours = isRunning ? (24 * effectiveWorkspaceServices) : 0;
   const daysLeftAt24h = Number((remainingHours / 24).toFixed(1));
-  const alertLevel = percent >= 90 ? 'critical' : percent >= 70 ? 'warning' : 'normal';
+  const daysLeftAtCurrentBurn = dailyBurnHours > 0
+    ? Number((remainingHours / dailyBurnHours).toFixed(1))
+    : null;
+  const estimatedExhaustionDate = (dailyBurnHours > 0 && remainingHours > 0)
+    ? new Date(now.getTime() + (remainingHours / dailyBurnHours) * 24 * 60 * 60 * 1000).toISOString()
+    : (remainingHours <= 0 ? now.toISOString() : null);
+  const survivesUntilReset = dailyBurnHours === 0
+    ? remainingHours > 0
+    : (remainingHours / dailyBurnHours) >= exactDaysUntilReset;
+
+  const alertLevel = remainingHours <= 0 || percent >= 90
+    ? 'critical'
+    : (!survivesUntilReset || percent >= 70)
+      ? 'warning'
+      : 'normal';
 
   return {
     limitHours,
@@ -366,6 +394,15 @@ function calculateServerFreeUsage(server, now = new Date()) {
     remainingHours,
     percent,
     daysLeftAt24h,
+    daysLeftAtCurrentBurn,
+    dailyBurnHours,
+    effectiveWorkspaceServices,
+    workspaceServiceCount: configuredServices,
+    accountLabel,
+    estimatedExhaustionDate,
+    survivesUntilReset,
+    probeTrackedHours,
+    isUncalibratedEstimate: !isManualSync,
     alertLevel,
     monthKey,
     nextReset: nextReset.toISOString(),

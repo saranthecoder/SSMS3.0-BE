@@ -382,6 +382,10 @@ const generateDailySession = async (req, res) => {
     }
 
     if (session.isEnforced !== false) {
+      if (!batch.requireMobileCollection) {
+        batch.requireMobileCollection = true;
+        await batch.save();
+      }
       await revokeUnsubmittedOnsiteCheckInAccess({ batchId, dateStr });
     }
 
@@ -454,6 +458,8 @@ const getLiveSessionDashboard = async (req, res) => {
         .populate('confirmedBy', 'name role')
         .populate('adminReviewedBy', 'name role')
         .populate('returnedBy', 'name role')
+        .populate('depositCycles.confirmedBy', 'name role')
+        .populate('depositCycles.releasedBy', 'name role')
         .lean(),
       Attendance.find({ dateStr }).select('studentId status isActive accessType checkInTime').lean(),
       CheckInAccess.find({ batchId, dateStr }).select('studentId accessType').lean(),
@@ -637,6 +643,224 @@ const updateSessionSettings = async (req, res) => {
       requireMobileCollection: Boolean(batch.requireMobileCollection)
     });
   } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Toggle batch-wide daily morning mobile collection enforcement even before QR generation
+// @route   PATCH /api/mobile-collection/batch/:batchId/enforce
+// @access  Private (Mentor/Admin)
+const updateBatchMobileEnforcement = async (req, res) => {
+  try {
+    const { batchId } = req.params;
+    const { requireMobileCollection } = req.body;
+    const batch = await Batch.findById(batchId).select('_id batchName mentorId mentors requireMobileCollection');
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found.' });
+    }
+    if (!isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to update mobile policy for this batch.' });
+    }
+
+    const nextRequired = requireMobileCollection !== undefined ? Boolean(requireMobileCollection) : !batch.requireMobileCollection;
+    batch.requireMobileCollection = nextRequired;
+    await batch.save();
+
+    const dateStr = getISTDateStr();
+    const session = await MobileCollectionSession.findOne({ batchId, dateStr });
+    if (session) {
+      session.isEnforced = nextRequired;
+      const actor = getActorSnapshot(req.user, req);
+      session.auditLogs.push({
+        action: 'BATCH_ENFORCEMENT_UPDATED',
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        actorRole: actor.actorRole,
+        details: `Batch requireMobileCollection=${nextRequired}`
+      });
+      await session.save();
+    }
+
+    if (nextRequired) {
+      await revokeUnsubmittedOnsiteCheckInAccess({ batchId, dateStr });
+    }
+
+    emitMobileUpdate(batchId, [], { action: 'session_toggled', dateStr });
+    res.status(200).json({
+      batchId: batch._id,
+      requireMobileCollection: Boolean(batch.requireMobileCollection),
+      session
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+const upsertAwaitingDepositRecord = async ({
+  studentUser,
+  batchId,
+  enrollment,
+  sessionId = null,
+  dateStr,
+  nonce = '',
+  deviceTag = '',
+  initialAction = 'QR_SCANNED',
+  redepositAction = 'QR_SCANNED_REDEPOSIT',
+  initialNote = 'Student scanned live QR code — awaiting physical submission at front bench',
+  redepositNoteBuilder,
+  ipAddress = ''
+}) => {
+  const existing = await MobileCollectionRecord.findOne({
+    studentId: studentUser._id,
+    batchId,
+    dateStr
+  });
+
+  const scanCheck = canStudentScanQr(existing);
+  if (!scanCheck.allowed) {
+    return { allowed: false, scanCheck, record: existing };
+  }
+
+  const now = new Date();
+  const cObj = enrollment?.clusterId && typeof enrollment.clusterId === 'object' && !enrollment.clusterId.isDeleted
+    ? enrollment.clusterId
+    : null;
+
+  let record = existing;
+  if (!record) {
+    record = await MobileCollectionRecord.create({
+      studentId: studentUser._id,
+      batchId,
+      sessionId,
+      dateStr,
+      clusterId: cObj?._id || enrollment?.clusterId || null,
+      clusterNameSnapshot: cObj?.name || enrollment?.clusterNameSnapshot || '',
+      status: MOBILE_STATUS.AWAITING_DEPOSIT,
+      depositCount: 0,
+      scannedAt: now,
+      scannedNonce: nonce,
+      scanCount: 1,
+      deviceTag: deviceTag ? String(deviceTag).trim().slice(0, 60) : '',
+      auditLogs: [{
+        action: initialAction,
+        fromStatus: '',
+        toStatus: MOBILE_STATUS.AWAITING_DEPOSIT,
+        actorId: studentUser._id,
+        actorName: studentUser.name,
+        actorRole: studentUser.role || 'student',
+        note: initialNote,
+        ipAddress,
+        timestamp: now
+      }]
+    });
+  } else {
+    const prevStatus = record.status;
+    const isRedeposit = prevStatus === MOBILE_STATUS.RELEASED_FOR_BREAK || Boolean(record.initialCheckInGranted) || (record.depositCount || 0) >= 1;
+    const nextRound = (record.depositCount || 0) + 1;
+    record.status = MOBILE_STATUS.AWAITING_DEPOSIT;
+    if (sessionId) record.sessionId = sessionId;
+    record.scannedAt = now;
+    if (nonce) record.scannedNonce = nonce;
+    record.scanCount = (record.scanCount || 0) + 1;
+    record.returnedAt = null;
+    record.returnedBy = null;
+    if (deviceTag) record.deviceTag = String(deviceTag).trim().slice(0, 60);
+    record.auditLogs.push({
+      action: isRedeposit ? redepositAction : initialAction,
+      fromStatus: prevStatus,
+      toStatus: MOBILE_STATUS.AWAITING_DEPOSIT,
+      actorId: studentUser._id,
+      actorName: studentUser.name,
+      actorRole: studentUser.role || 'student',
+      note: isRedeposit
+        ? (redepositNoteBuilder ? redepositNoteBuilder(nextRound) : `Round #${nextRound} re-deposit submitted — awaiting physical confirmation`)
+        : initialNote,
+      ipAddress,
+      timestamp: now
+    });
+    await record.save();
+  }
+
+  emitMobileUpdate(batchId, [studentUser._id], {
+    action: 'qr_scanned',
+    studentId: studentUser._id,
+    status: record.status,
+    dateStr
+  });
+
+  return { allowed: true, record };
+};
+
+// @desc    Student submits mobile directly from the React Native App -> sets status to Awaiting Deposit
+// @route   POST /api/mobile-collection/app-submit
+// @access  Private (Student)
+const appSubmitMobile = async (req, res) => {
+  try {
+    if (req.user.role !== 'student') {
+      return res.status(403).json({ message: 'Only student accounts can submit mobile deposits.' });
+    }
+
+    const { deviceTag, deviceModel } = req.body || {};
+    const dateStr = getISTDateStr();
+
+    const myEnrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
+      .populate('batchId', 'batchName status requireMobileCollection')
+      .populate('clusterId', 'name isDeleted')
+      .lean();
+
+    const activeEnrollments = myEnrollments.filter(e => e.batchId && e.batchId.status === 'Active');
+    const primaryEnrollment = activeEnrollments[0] || myEnrollments[0] || null;
+    const primaryBatch = primaryEnrollment?.batchId || null;
+
+    if (!primaryBatch) {
+      return res.status(403).json({ message: 'You do not have an approved active batch enrollment.' });
+    }
+
+    const session = await MobileCollectionSession.findOne({ batchId: primaryBatch._id, dateStr }).lean();
+    if (session && session.isActive === false) {
+      return res.status(400).json({ message: 'Today\'s Mobile Collection session is currently paused by Mentor/Admin.' });
+    }
+    if (!session && !primaryBatch.requireMobileCollection) {
+      return res.status(400).json({ message: 'Daily Mobile Collection is not active for your batch today.' });
+    }
+
+    const tagText = String(deviceTag || deviceModel || '').trim().slice(0, 60);
+    const actorIp = req?.ip || req?.headers?.['x-forwarded-for'] || '';
+    const outcome = await upsertAwaitingDepositRecord({
+      studentUser: req.user,
+      batchId: primaryBatch._id,
+      enrollment: primaryEnrollment,
+      sessionId: session?._id || null,
+      dateStr,
+      nonce: 'mobile-app',
+      deviceTag: tagText,
+      initialAction: 'APP_MOBILE_SUBMITTED',
+      redepositAction: 'APP_REDEPOSIT_SUBMITTED',
+      initialNote: 'Submitted from SRSMS Mobile App — awaiting physical confirmation at front bench',
+      redepositNoteBuilder: (nextRound) => `Round #${nextRound} post-break re-deposit submitted via SRSMS Mobile App — workload continues`,
+      ipAddress: actorIp
+    });
+
+    if (!outcome.allowed) {
+      return res.status(409).json({
+        message: outcome.scanCheck.message,
+        code: outcome.scanCheck.code,
+        record: outcome.record
+      });
+    }
+
+    const roundNum = (outcome.record.depositCount || 0) + 1;
+    res.status(200).json({
+      message: roundNum > 1
+        ? `Round #${roundNum} re-deposit submitted! Hand over your mobile at the front bench for Mentor/Admin confirmation.`
+        : 'Mobile submission sent! Status is Awaiting Deposit — hand over your phone at the front bench for Mentor/Admin confirmation to unlock check-in.',
+      roundNumber: roundNum,
+      record: outcome.record
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({ message: 'Duplicate submit blocked: Daily record already exists for today.' });
+    }
     res.status(500).json({ message: error.message });
   }
 };
@@ -1033,8 +1257,13 @@ const confirmPhysicalDeposit = async (req, res) => {
         const nextCycleNumber = (Number(rec.depositCount || 0)) + 1;
         // Grant On-Site Check-In access ONLY for the morning initial deposit (Cycle 1), never on 2nd+ re-deposits
         const shouldGrantInitialCheckIn = !rec.initialCheckInGranted && nextCycleNumber === 1;
+        const isWalkUpAfterBreak = prevStatus === MOBILE_STATUS.RELEASED_FOR_BREAK;
+        const cycleScannedAt = isWalkUpAfterBreak ? null : (rec.scannedAt || null);
 
         rec.status = MOBILE_STATUS.DEPOSITED;
+        if (isWalkUpAfterBreak) {
+          rec.scannedAt = null;
+        }
         rec.confirmedAt = now;
         rec.confirmedBy = req.user._id;
         rec.returnedAt = null;
@@ -1070,7 +1299,7 @@ const confirmPhysicalDeposit = async (req, res) => {
 
         rec.depositCycles.push({
           cycleNumber: nextCycleNumber,
-          scannedAt: rec.scannedAt || null,
+          scannedAt: cycleScannedAt,
           confirmedAt: now,
           confirmedBy: req.user._id,
           deviceTag: rec.deviceTag || '',
@@ -1385,8 +1614,10 @@ const getCollectionHistory = async (req, res) => {
         .populate('confirmedBy', 'name role')
         .populate('adminReviewedBy', 'name role')
         .populate('returnedBy', 'name role')
+        .populate('depositCycles.confirmedBy', 'name role')
+        .populate('depositCycles.releasedBy', 'name role')
         .sort({ dateStr: -1, updatedAt: -1 })
-        .limit(400)
+        .limit(1000)
         .lean(),
       MobileCollectionSession.find({
         ...(query.batchId ? { batchId: query.batchId } : {}),
@@ -1444,6 +1675,15 @@ const getMyMobileCollectionStatus = async (req, res) => {
     }
 
     const batchId = primaryBatch._id;
+    const { startDate, endDate, limit: rawLimit } = req.query || {};
+    const historyQuery = { studentId: req.user._id, batchId };
+    if (startDate || endDate) {
+      historyQuery.dateStr = {};
+      if (startDate) historyQuery.dateStr.$gte = String(startDate);
+      if (endDate) historyQuery.dateStr.$lte = String(endDate);
+    }
+    const historyLimit = Math.min(365, Math.max(1, Number(rawLimit) || 60));
+
     const [session, record, checkInAccess, history, clusters, batchMeta] = await Promise.all([
       MobileCollectionSession.findOne({ batchId, dateStr })
         .select('dateStr sessionCode isActive isEnforced autoEnableCheckInOnConfirm note createdAt qrRotatedAt')
@@ -1451,13 +1691,19 @@ const getMyMobileCollectionStatus = async (req, res) => {
       MobileCollectionRecord.findOne({ studentId: req.user._id, batchId, dateStr })
         .populate('confirmedBy', 'name role')
         .populate('adminReviewedBy', 'name role')
+        .populate('returnedBy', 'name role')
+        .populate('depositCycles.confirmedBy', 'name role')
+        .populate('depositCycles.releasedBy', 'name role')
         .lean(),
       CheckInAccess.findOne({ studentId: req.user._id, batchId, dateStr }).select('accessType').lean(),
-      MobileCollectionRecord.find({ studentId: req.user._id, batchId })
+      MobileCollectionRecord.find(historyQuery)
         .sort({ dateStr: -1 })
-        .limit(14)
+        .limit(historyLimit)
         .populate('confirmedBy', 'name role')
         .populate('adminReviewedBy', 'name role')
+        .populate('returnedBy', 'name role')
+        .populate('depositCycles.confirmedBy', 'name role')
+        .populate('depositCycles.releasedBy', 'name role')
         .lean(),
       Cluster.find({ batchId, isDeleted: false }).select('_id name workloadType').lean(),
       Batch.findById(batchId).select('onsiteAllocated wfhAllocated festivalDates').lean()
@@ -1755,6 +2001,8 @@ module.exports = {
   generateDailySession,
   getLiveSessionDashboard,
   updateSessionSettings,
+  updateBatchMobileEnforcement,
+  appSubmitMobile,
   scanDailyQrCode,
   submitNotBroughtRequest,
   cancelNotBroughtRequest,

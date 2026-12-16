@@ -388,15 +388,16 @@ const getStudentAnalytics = async (req, res) => {
 
       latestGrades.forEach(g => {
         const sub = gradeSubMap[g.submissionId.toString()];
+        if (!sub?.taskId) return;
         notifications.push({
           id: 'ng_' + g._id,
           type: 'grade',
-          title: `Task Graded: ${g.marksObtained}/${sub?.taskId?.maxMarks || 100}`,
+          title: `Task Graded: ${g.marksObtained}/${sub.taskId.maxMarks || 100}`,
           message: g.feedback || 'Review completed',
           time: g.reviewedAt || g.createdAt,
           submissionId: g.submissionId,
-          taskId: sub?.taskId?._id || sub?.taskId,
-          taskTitle: sub?.taskId?.title || ''
+          taskId: sub.taskId._id || sub.taskId,
+          taskTitle: sub.taskId.title || ''
         });
       });
 

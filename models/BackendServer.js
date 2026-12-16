@@ -86,6 +86,16 @@ const backendServerSchema = new mongoose.Schema({
     default: ''
   },
   // Per-server Render free-tier tracking (each server can live in its own Render account/workspace)
+  renderAccountLabel: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  renderWorkspaceServiceCount: {
+    type: Number,
+    default: 1,
+    min: 1
+  },
   renderMonthlyLimitHours: {
     type: Number,
     default: 750,
@@ -101,6 +111,19 @@ const backendServerSchema = new mongoose.Schema({
     default: null
   },
   renderUsageSyncedAt: {
+    type: Date,
+    default: null
+  },
+  probeAccumulatedHours: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
+  probeUsageMonth: {
+    type: String,
+    default: null
+  },
+  lastProbeAccruedAt: {
     type: Date,
     default: null
   }

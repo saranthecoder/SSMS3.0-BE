@@ -207,4 +207,35 @@ test('Per-Server Render Usage: tracks individual 750h quota, accrues live hours,
   const rolledStats = calculateServerFreeUsage(prevMonthServer, now);
   assert.equal(rolledStats.consumedHours, 6); // 6h in Nov since createdAt
   assert.equal(rolledStats.isManualSync, false);
+  assert.equal(rolledStats.isUncalibratedEstimate, true);
+});
+
+test('Per-Server Render Usage: scales workspace burn by pooled service count, detects early exhaustion, and stops burn when offline', () => {
+  const now = new Date('2026-12-15T12:00:00.000Z');
+  const pooledServer = {
+    isActive: true,
+    status: 'online',
+    renderAccountLabel: 'Workspace-A',
+    renderWorkspaceServiceCount: 1,
+    renderMonthlyLimitHours: 750,
+    renderConsumedHours: 500,
+    renderUsageMonth: '2026-12',
+    renderUsageSyncedAt: new Date('2026-12-15T00:00:00.000Z') // 12h elapsed * 2 services = +24h
+  };
+
+  const stats = calculateServerFreeUsage(pooledServer, now, { sharedWorkspaceActiveCount: 2 });
+  assert.equal(stats.effectiveWorkspaceServices, 2);
+  assert.equal(stats.consumedHours, 524); // 500 + (12 * 2)
+  assert.equal(stats.remainingHours, 226);
+  assert.equal(stats.dailyBurnHours, 48); // 24h * 2 services
+  assert.equal(stats.daysLeftAtCurrentBurn, 4.7); // 226 / 48 = 4.7d (< ~16.5d to Jan 1)
+  assert.equal(stats.survivesUntilReset, false);
+  assert.equal(stats.alertLevel, 'warning');
+  assert.equal(stats.isUncalibratedEstimate, false);
+
+  const offlineServer = { ...pooledServer, status: 'offline' };
+  const offlineStats = calculateServerFreeUsage(offlineServer, now, { sharedWorkspaceActiveCount: 2 });
+  assert.equal(offlineStats.consumedHours, 500); // No accrual while offline
+  assert.equal(offlineStats.dailyBurnHours, 0);
+  assert.equal(offlineStats.daysLeftAtCurrentBurn, null);
 });

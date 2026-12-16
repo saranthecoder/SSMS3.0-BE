@@ -8,10 +8,13 @@ const GamificationEvent = require('../models/GamificationEvent');
 const socketHandlers = require('../sockets/socketHandlers');
 const {
   BANK_IFSC,
+  SRST_TAX_LABEL,
+  computeStudentTransferSrstBreakdown,
   buildVirtualCardDetails,
   resolveRecipientByBankAccount,
   verifySenderCardCvv,
   recordBankTransaction,
+  depositCoinsToMentorAccount,
   buildBankFrozenMessage,
   assertStudentBankSpendAllowed
 } = require('../utils/bankHelper');
@@ -306,6 +309,15 @@ const transferBankCoins = async (req, res) => {
       return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
     }
 
+    const applySrst = senderDoc.role === 'student' && recipient.role === 'student';
+    if (applySrst && numAmount < 2) {
+      return res.status(400).json({ message: 'Minimum transfer amount is 2 Coins (after 50% SRST Service Tax, at least 1 Coin must reach the recipient).' });
+    }
+
+    const { netRecipientAmount, srstTaxAmount, taxRatePercent } = applySrst
+      ? computeStudentTransferSrstBreakdown(numAmount)
+      : { netRecipientAmount: numAmount, srstTaxAmount: 0, taxRatePercent: 0 };
+
     const cvvCheck = verifySenderCardCvv(senderDoc, cvv);
     if (!cvvCheck.valid) {
       return res.status(400).json({ message: cvvCheck.message });
@@ -328,7 +340,7 @@ const transferBankCoins = async (req, res) => {
 
     const recipientUpdated = await User.findByIdAndUpdate(
       recipient._id,
-      { $inc: { coins: numAmount } },
+      { $inc: { coins: netRecipientAmount } },
       { returnDocument: 'after' }
     ).select('name rollNumber role league coins');
 
@@ -336,16 +348,20 @@ const transferBankCoins = async (req, res) => {
     const recCard = resolved.card;
     const cleanNote = String(note || '').trim();
     const refId = `neft-${Date.now().toString(36).toUpperCase()}`;
-    const senderDesc = `NEFT Transfer to ${recipient.name} (A/C ${recCard.accountNumber} • ${BANK_IFSC})${cleanNote ? ` — ${cleanNote}` : ''}`;
-    const recDesc = `NEFT Credit from ${senderUpdated.name} (A/C ${senderCard.accountNumber} • ${BANK_IFSC})${cleanNote ? ` — ${cleanNote}` : ''}`;
+    const senderDesc = applySrst
+      ? `NEFT Transfer to ${recipient.name} (A/C ${recCard.accountNumber} • ${BANK_IFSC}) — ${netRecipientAmount.toLocaleString()} net of ${numAmount.toLocaleString()} after 50% SRST${cleanNote ? ` — ${cleanNote}` : ''}`
+      : `NEFT Transfer to ${recipient.name} (A/C ${recCard.accountNumber} • ${BANK_IFSC})${cleanNote ? ` — ${cleanNote}` : ''}`;
+    const recDesc = applySrst
+      ? `NEFT Credit from ${senderUpdated.name} (A/C ${senderCard.accountNumber} • ${BANK_IFSC}) — Net after 50% SRST on ${numAmount.toLocaleString()} Coins${cleanNote ? ` — ${cleanNote}` : ''}`
+      : `NEFT Credit from ${senderUpdated.name} (A/C ${senderCard.accountNumber} • ${BANK_IFSC})${cleanNote ? ` — ${cleanNote}` : ''}`;
 
-    await Promise.all([
+    const ledgerPromises = [
       recordBankTransaction({
         userId: senderUpdated._id,
         accountType: (senderUpdated.role === 'mentor' || senderUpdated.role === 'admin') ? 'mentor' : 'student',
         direction: 'debit',
         category: 'peer_transfer',
-        amount: numAmount,
+        amount: netRecipientAmount,
         balanceAfter: senderUpdated.coins || 0,
         counterpartyUserId: recipient._id,
         counterpartyName: `${recipient.name} (${recCard.accountNumber})`,
@@ -357,7 +373,7 @@ const transferBankCoins = async (req, res) => {
         accountType: (recipient.role === 'mentor' || recipient.role === 'admin') ? 'mentor' : 'student',
         direction: 'credit',
         category: 'peer_transfer',
-        amount: numAmount,
+        amount: netRecipientAmount,
         balanceAfter: recipientUpdated?.coins || 0,
         counterpartyUserId: senderUpdated._id,
         counterpartyName: `${senderUpdated.name} (${senderCard.accountNumber})`,
@@ -369,18 +385,51 @@ const transferBankCoins = async (req, res) => {
           userId: senderUpdated._id,
           eventType: 'coins_spent',
           coinsChange: -numAmount,
-          reason: senderDesc,
-          metadata: { recipientId: recipient._id, accountNumber: recCard.accountNumber, ifscCode: BANK_IFSC }
+          reason: applySrst
+            ? `${senderDesc} | ${SRST_TAX_LABEL}: -${srstTaxAmount.toLocaleString()} Coins to Mentor Bank`
+            : senderDesc,
+          metadata: {
+            recipientId: recipient._id,
+            accountNumber: recCard.accountNumber,
+            ifscCode: BANK_IFSC,
+            grossAmount: numAmount,
+            netRecipientAmount,
+            srstTaxAmount,
+            srstRatePercent: taxRatePercent
+          }
         },
         {
           userId: recipient._id,
           eventType: 'coins_gained',
-          coinsChange: numAmount,
+          coinsChange: netRecipientAmount,
           reason: recDesc,
-          metadata: { senderId: senderUpdated._id, accountNumber: senderCard.accountNumber, ifscCode: BANK_IFSC }
+          metadata: {
+            senderId: senderUpdated._id,
+            accountNumber: senderCard.accountNumber,
+            ifscCode: BANK_IFSC,
+            grossAmount: numAmount,
+            srstTaxAmount
+          }
         }
       ])
-    ]);
+    ];
+
+    if (srstTaxAmount > 0) {
+      ledgerPromises.push(
+        depositCoinsToMentorAccount({
+          studentUser: senderUpdated,
+          amount: srstTaxAmount,
+          studentCategory: 'service_tax',
+          mentorCategory: 'service_tax',
+          studentDescription: `${SRST_TAX_LABEL} on transfer of ${numAmount.toLocaleString()} Coins to ${recipient.name} (A/C ${recCard.accountNumber})`,
+          mentorDescription: `${SRST_TAX_LABEL} from ${senderUpdated.name} (${senderUpdated.rollNumber || senderCard.accountNumber}) → ${recipient.name} (${numAmount.toLocaleString()} Coins transfer)`,
+          referenceId: refId,
+          recordStudentDebit: true
+        })
+      );
+    }
+
+    await Promise.all(ledgerPromises);
 
     try {
       socketHandlers.emitToUser(String(recipient._id), 'coins-received', {
@@ -390,15 +439,25 @@ const transferBankCoins = async (req, res) => {
           rollNumber: senderUpdated.rollNumber || '',
           accountNumber: senderCard.accountNumber
         },
-        amount: numAmount,
+        amount: netRecipientAmount,
+        grossAmount: numAmount,
+        srstTaxAmount,
         newCoins: recipientUpdated?.coins || 0
       });
     } catch {}
 
     res.json({
       success: true,
-      message: `Transferred ${numAmount.toLocaleString()} Coins to ${recipient.name} (A/C ${recCard.accountNumber}).`,
+      message: applySrst
+        ? `Transferred ${netRecipientAmount.toLocaleString()} Coins to ${recipient.name} (A/C ${recCard.accountNumber}). ${srstTaxAmount.toLocaleString()} Coins deducted as 50% SRST (SR Service Tax) and deposited to Mentor Bank.`
+        : `Transferred ${numAmount.toLocaleString()} Coins to ${recipient.name} (A/C ${recCard.accountNumber}).`,
       referenceId: refId,
+      transferSummary: {
+        grossAmount: numAmount,
+        netRecipientAmount,
+        srstTaxAmount,
+        srstRatePercent: taxRatePercent
+      },
       balances: {
         wallet: senderUpdated.coins || 0,
         vault: senderUpdated.bankVaultBalance || 0,
@@ -476,6 +535,8 @@ const getMentorTreasury = async (req, res) => {
     let gamificationCount = 0;
     let penaltyCollected = 0;
     let penaltyCount = 0;
+    let serviceTaxCollected = 0;
+    let serviceTaxCount = 0;
     let rewardsDistributed = 0;
     let distributionCount = 0;
     let otherCredits = 0;
@@ -493,6 +554,9 @@ const getMentorTreasury = async (req, res) => {
         } else if (cat === 'warning_penalty') {
           penaltyCollected += val;
           penaltyCount += cnt;
+        } else if (cat === 'service_tax') {
+          serviceTaxCollected += val;
+          serviceTaxCount += cnt;
         } else {
           otherCredits += val;
         }
@@ -528,10 +592,12 @@ const getMentorTreasury = async (req, res) => {
         adminGamificationCount,
         penaltyCollected,
         penaltyCount,
+        serviceTaxCollected,
+        serviceTaxCount,
         rewardsDistributed,
         distributionCount,
         otherCredits,
-        totalCollected: gamificationCollected + penaltyCollected + otherCredits,
+        totalCollected: gamificationCollected + penaltyCollected + serviceTaxCollected + otherCredits,
         totalDebited
       },
       managedBatches,

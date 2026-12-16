@@ -21,11 +21,17 @@ connectDB().then(async () => {
     const QuizAttempt = require('./models/QuizAttempt');
     const MobileCollectionSession = require('./models/MobileCollectionSession');
     const MobileCollectionRecord = require('./models/MobileCollectionRecord');
+    const MobileDeposit = require('./models/MobileDeposit');
+    const MobileDepositCommand = require('./models/MobileDepositCommand');
+    const MobileDepositLogs = require('./models/MobileDepositLogs');
     await Promise.all([
       DailyWorkload.ensureClusterIndexes(),
       QuizAttempt.ensureAttemptIndexes(),
       MobileCollectionSession.createIndexes(),
-      MobileCollectionRecord.createIndexes()
+      MobileCollectionRecord.createIndexes(),
+      MobileDeposit.createIndexes(),
+      MobileDepositCommand.createIndexes(),
+      MobileDepositLogs.createIndexes()
     ]);
   } catch (err) {
     console.warn('Database index init warning:', err.message);
@@ -170,6 +176,7 @@ const quizRoutes = require('./routes/quizRoutes');
 const workloadPublicationRoutes = require('./routes/workloadPublicationRoutes');
 const codeRoutes = require('./routes/codeRoutes');
 const mobileCollectionRoutes = require('./routes/mobileCollectionRoutes');
+const mobileDepositRoutes = require('./routes/mobileDepositRoutes');
 const path = require('path');
 const fs = require('fs');
 const cloudinary = require('cloudinary').v2;
@@ -256,6 +263,7 @@ app.use('/api/quizzes', quizRoutes);
 app.use('/api/workload-publications', workloadPublicationRoutes);
 app.use('/api/code', codeRoutes);
 app.use('/api/mobile-collection', mobileCollectionRoutes);
+app.use('/api/mobile-deposit', mobileDepositRoutes);
 
 // Custom Domain Proxy Route: Serves Cloudinary / MongoDB / Disk files under your domain name
 const Upload = require('./models/Upload');
@@ -444,12 +452,13 @@ cron.schedule('0 0 * * *', async () => {
 
 
 // Leetcode Deadline Cron Job - runs every hour (single instance lease, bulk query to avoid N+1)
+const { selectLeetcodeStreakResetStudentIds } = require('./utils/leetcodeDeadlines');
 cron.schedule('0 * * * *', async () => {
   await runDistributedJob('leetcode_hourly_streaks', 300000, 1800000, async () => {
     const expiredProblems = await Leetcode.find({
       deadline: { $lt: new Date() },
       processed: false
-    }).select('_id batchId clusterId').lean();
+    }).select('_id batchId clusterId optionalForClusterB').lean();
 
     if (expiredProblems.length === 0) return;
 
@@ -460,14 +469,18 @@ cron.schedule('0 * * * *', async () => {
         enrollQuery.clusterId = problem.clusterId;
       }
       const [enrollments, submittedIds] = await Promise.all([
-        Enrollment.find(enrollQuery).select('studentId').lean(),
+        Enrollment.find(enrollQuery)
+          .populate('clusterId', 'name workloadType')
+          .select('studentId clusterId clusterNameSnapshot')
+          .lean(),
         LeetcodeSubmission.distinct('studentId', { problemId: problem._id })
       ]);
 
-      const submittedSet = new Set(submittedIds.map(id => id.toString()));
-      const missingStudentIds = enrollments
-        .map(e => e.studentId)
-        .filter(id => id && !submittedSet.has(id.toString()));
+      const missingStudentIds = selectLeetcodeStreakResetStudentIds({
+        problem,
+        enrollments,
+        submittedStudentIds: submittedIds
+      });
 
       if (missingStudentIds.length > 0) {
         await User.updateMany(
@@ -594,6 +607,7 @@ if (typeof trafficRoutes.probeRegisteredServers === 'function') {
 // Auto-Checkout & Batch Lifecycle Routine: Runs every 60 seconds with distributed lock coordination across instances
 const { processBatchAutoCheckouts, autoCloseAllOldSessions } = require('./controllers/attendanceController');
 const { autoCloseExpiredBatches } = require('./controllers/batchController');
+const { evaluatePendingSubmissionsWithSaruAI } = require('./controllers/gradeController');
 setInterval(async () => {
   await runDistributedJob('batch_auto_checkout', 55000, 45000, async () => {
     await processBatchAutoCheckouts();
@@ -601,6 +615,18 @@ setInterval(async () => {
     await autoCloseExpiredBatches();
   });
 }, 60000);
+
+// Automatic SaRu AI Grading Sweep: catches any 'submitted' tasks within seconds (even across older worker nodes)
+setTimeout(() => {
+  runDistributedJob('saru_auto_grade_pending', 14000, 10000, async () => {
+    await evaluatePendingSubmissionsWithSaruAI({ batchLimit: 200 });
+  });
+}, 4000);
+setInterval(async () => {
+  await runDistributedJob('saru_auto_grade_pending', 14000, 10000, async () => {
+    await evaluatePendingSubmissionsWithSaruAI({ batchLimit: 200 });
+  });
+}, 15000);
 
 // Auto Cloudinary Migration Routine (single execution across instances)
 const migrateFilesToCloudinary = require('./scripts/migrateToCloudinary');

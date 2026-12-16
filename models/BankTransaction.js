@@ -34,6 +34,7 @@ const bankTransactionSchema = new mongoose.Schema({
       'spin_reward',
       'mission_reward',
       'peer_transfer',
+      'service_tax',
       'vault_deposit',
       'vault_withdraw',
       'admin_adjustment',

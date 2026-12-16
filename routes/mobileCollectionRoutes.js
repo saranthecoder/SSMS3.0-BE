@@ -4,6 +4,8 @@ const {
   generateDailySession,
   getLiveSessionDashboard,
   updateSessionSettings,
+  updateBatchMobileEnforcement,
+  appSubmitMobile,
   scanDailyQrCode,
   submitNotBroughtRequest,
   cancelNotBroughtRequest,
@@ -25,6 +27,7 @@ router.post('/scan-by-roll', scanQrByRollNumber);
 router.post('/session/generate', protect, mentorOrAdmin, generateDailySession);
 router.get('/session/live', protect, mentorOrAdmin, getLiveSessionDashboard);
 router.patch('/session/:id/toggle', protect, mentorOrAdmin, updateSessionSettings);
+router.patch('/batch/:batchId/enforce', protect, mentorOrAdmin, updateBatchMobileEnforcement);
 router.post('/confirm-deposit', protect, mentorOrAdmin, confirmPhysicalDeposit);
 router.post('/mark-returned', protect, mentorOrAdmin, markMobilesReturned);
 router.post('/release', protect, mentorOrAdmin, markMobilesReturned);
@@ -35,6 +38,7 @@ router.put('/not-brought/:id/review', protect, admin, reviewNotBroughtRequest);
 
 // Student endpoints (strictly authenticated; scan never confirms deposit)
 router.get('/my-status', protect, getMyMobileCollectionStatus);
+router.post('/app-submit', protect, appSubmitMobile);
 router.post('/scan', protect, scanDailyQrCode);
 router.post('/not-brought', protect, submitNotBroughtRequest);
 router.delete('/not-brought/cancel', protect, cancelNotBroughtRequest);

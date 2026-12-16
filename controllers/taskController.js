@@ -1,11 +1,12 @@
 const Task = require('../models/Task');
 const User = require('../models/User');
 const Submission = require('../models/Submission');
+const Grade = require('../models/Grade');
 const Enrollment = require('../models/Enrollment');
 const Cluster = require('../models/Cluster');
 const ClusterMembership = require('../models/ClusterMembership');
 const socketHandlers = require('../sockets/socketHandlers');
-const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
 const { inferTaskWorkloadCategory, WORKLOAD_CATEGORIES } = require('../utils/weeklyWorkloadPublication');
 const { buildFestivalDateSet } = require('../utils/workloadPayload');
 const { filterTasksForStudentClusters, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
@@ -747,6 +748,35 @@ const cloneTask = async (req, res) => {
   }
 };
 
+/**
+ * Clean up StudentTaskAllocations, Submissions, and Grades for deleted tasks so students never see orphaned Unknown Task grades.
+ */
+const cleanupRecordsForDeletedTasks = async (taskIds, removedBy = null, reason = 'Source task deleted') => {
+  if (!Array.isArray(taskIds) || taskIds.length === 0) return;
+  const StudentTaskAllocation = require('../models/StudentTaskAllocation');
+  const matchingSubs = await Submission.find({ taskId: { $in: taskIds } }).select('_id').lean();
+  const subIds = matchingSubs.map((s) => s._id);
+
+  await Promise.all([
+    StudentTaskAllocation.updateMany(
+      { taskId: { $in: taskIds }, status: 'active' },
+      {
+        $set: {
+          status: 'removed',
+          removedAt: new Date(),
+          removedBy,
+          overrideReason: reason
+        }
+      }
+    ),
+    subIds.length > 0 ? Grade.deleteMany({ submissionId: { $in: subIds } }) : Promise.resolve(),
+    subIds.length > 0 ? Submission.deleteMany({ _id: { $in: subIds } }) : Promise.resolve()
+  ]);
+
+  invalidateStudentAnalyticsCache();
+  invalidateLeaderboardCache();
+};
+
 // @desc    Delete a task
 // @route   DELETE /api/tasks/:id
 // @access  Private/Admin
@@ -755,22 +785,8 @@ const deleteTask = async (req, res) => {
     const task = await Task.findById(req.params.id);
 
     if (task) {
-      const StudentTaskAllocation = require('../models/StudentTaskAllocation');
-      await Promise.all([
-        task.deleteOne(),
-        StudentTaskAllocation.updateMany(
-          { taskId: task._id, status: 'active' },
-          {
-            $set: {
-              status: 'removed',
-              removedAt: new Date(),
-              removedBy: req.user?._id || null,
-              overrideReason: 'Source task deleted'
-            }
-          }
-        )
-      ]);
-      invalidateStudentAnalyticsCache();
+      await task.deleteOne();
+      await cleanupRecordsForDeletedTasks([task._id], req.user?._id || null, 'Source task deleted');
       res.json({ message: 'Task removed' });
     } else {
       res.status(404).json({ message: 'Task not found' });
@@ -833,17 +849,7 @@ const bulkDeleteTasks = async (req, res) => {
       if (targetIds.length > 0) {
         const delRes = await Task.deleteMany({ _id: { $in: targetIds } });
         deletedTasksCount = delRes.deletedCount || 0;
-        await StudentTaskAllocation.updateMany(
-          { taskId: { $in: targetIds }, status: 'active' },
-          {
-            $set: {
-              status: 'removed',
-              removedAt: new Date(),
-              removedBy: req.user._id,
-              overrideReason: 'Bulk task deletion'
-            }
-          }
-        );
+        await cleanupRecordsForDeletedTasks(targetIds, req.user._id, 'Bulk task deletion');
       }
     }
 

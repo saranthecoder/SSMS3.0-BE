@@ -1,6 +1,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildVirtualCardDetails, BANK_NAME, BANK_IFSC, assertStudentBankSpendAllowed, verifySenderCardCvv, normalizeAccountNumber, normalizeIfscCode } = require('./bankHelper');
+const {
+  buildVirtualCardDetails,
+  BANK_NAME,
+  BANK_IFSC,
+  assertStudentBankSpendAllowed,
+  verifySenderCardCvv,
+  normalizeAccountNumber,
+  normalizeIfscCode,
+  computeStudentTransferSrstBreakdown
+} = require('./bankHelper');
 const { SHOP_ITEMS, MYSTERY_BOX_PRICES, SPIN_TICKET_PRICE } = require('./gamificationCatalog');
 const { CHEST_TYPES, SPIN_WHEEL_SEGMENTS, openChest } = require('./gamification');
 
@@ -114,4 +123,18 @@ test('SR Bank CVV verification and Account/IFSC normalization enforce valid cred
 
   const malformedCvv = verifySenderCardCvv(sender, '12');
   assert.equal(malformedCvv.valid, false);
+});
+
+test('computeStudentTransferSrstBreakdown deducts 50% SRST tax for Mentor Bank and sends 50% net to recipient', () => {
+  const even = computeStudentTransferSrstBreakdown(100);
+  assert.equal(even.totalAmount, 100);
+  assert.equal(even.netRecipientAmount, 50);
+  assert.equal(even.srstTaxAmount, 50);
+  assert.equal(even.taxRatePercent, 50);
+
+  const odd = computeStudentTransferSrstBreakdown(101);
+  assert.equal(odd.totalAmount, 101);
+  assert.equal(odd.netRecipientAmount, 50);
+  assert.equal(odd.srstTaxAmount, 51);
+  assert.equal(odd.netRecipientAmount + odd.srstTaxAmount, 101);
 });

@@ -923,6 +923,7 @@ const computeBatchPerformanceReports = async ({
   const {
     buildClusterKey,
     resolveClusterIdForDate,
+    resolveClusterTier,
     filterTasksForStudentClusters,
     normalizeIdStr
   } = require('../utils/clusterHelper');
@@ -977,7 +978,7 @@ const computeBatchPerformanceReports = async ({
       .select('_id title batchId clusterId clusterNameSnapshot category workloadCategory isOptional scheduledAt createdAt dueDate maxMarks')
       .lean(),
     Leetcode.find({ batchId, createdAt: { $lte: endDt } })
-      .select('_id title problemLink batchId clusterId clusterNameSnapshot scheduledAt createdAt deadline')
+      .select('_id title problemLink batchId clusterId clusterNameSnapshot scheduledAt createdAt deadline optionalForClusterB')
       .lean(),
     LeetcodeSubmission.find({ studentId: { $in: studentIds }, createdAt: { $lte: endDt } })
       .select('studentId problemId solutionLink createdAt')
@@ -1185,11 +1186,17 @@ const computeBatchPerformanceReports = async ({
       effectiveEnd: endDate
     });
 
+    const submittedLcIdSet = new Set(studentLcSubs.map(s => normalizeIdStr(s.problemId)).filter(Boolean));
+    const studentTier = resolveClusterTier(enr.clusterId || enr.clusterNameSnapshot || '');
     const studentScopedLeetcodes = filterTasksForStudentClusters({
       tasks: leetcodes,
       enrollments: [enr],
       memberships: studentMemberships,
-      submittedTaskIds: studentLcSubs.map(s => s.problemId)
+      submittedTaskIds: Array.from(submittedLcIdSet)
+    }).filter(p => {
+      if (submittedLcIdSet.has(normalizeIdStr(p._id))) return true;
+      if (p.optionalForClusterB && studentTier === 'B') return false;
+      return true;
     });
 
     const leetcode = calculateLeetcodeMetrics({

@@ -8,6 +8,27 @@ const socketHandlers = require('../sockets/socketHandlers');
 const BANK_NAME = 'SR Bank of India';
 const BANK_IFSC = 'SRBI0000108';
 const BANK_BRANCH = 'SRSMS Digital Treasury Campus';
+const SRST_TAX_RATE = 0.5;
+const SRST_TAX_LABEL = 'SRST — SR Service Tax (50%)';
+
+/**
+ * Split a student-to-student coin transfer with 50% SRST (SR Service Tax).
+ * Recipient receives 50% (floored for integers); remaining 50% (ceiled on odd amounts) goes to SRST in Mentor Bank.
+ */
+const computeStudentTransferSrstBreakdown = (amount) => {
+  const totalAmount = Math.floor(Number(amount) || 0);
+  if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+    return { totalAmount: 0, netRecipientAmount: 0, srstTaxAmount: 0, taxRatePercent: 50 };
+  }
+  const netRecipientAmount = Math.floor(totalAmount * (1 - SRST_TAX_RATE));
+  const srstTaxAmount = totalAmount - netRecipientAmount;
+  return {
+    totalAmount,
+    netRecipientAmount,
+    srstTaxAmount,
+    taxRatePercent: Math.round(SRST_TAX_RATE * 100)
+  };
+};
 
 /**
  * Derive deterministic, unique SR Bank of India virtual debit card & account details
@@ -331,7 +352,11 @@ const depositCoinsToMentorAccount = async ({
         $push: {
           rewardHistory: {
             $each: [{
-              type: mentorCategory === 'warning_penalty' ? 'penalty_deposit' : 'gamification_deposit',
+              type: mentorCategory === 'warning_penalty'
+                ? 'penalty_deposit'
+                : mentorCategory === 'service_tax'
+                  ? 'service_tax_deposit'
+                  : 'gamification_deposit',
               amount: numAmount,
               reason: mentorDescription || `Deposit from ${studentUser.name}`,
               date: new Date()
@@ -421,6 +446,9 @@ module.exports = {
   BANK_NAME,
   BANK_IFSC,
   BANK_BRANCH,
+  SRST_TAX_RATE,
+  SRST_TAX_LABEL,
+  computeStudentTransferSrstBreakdown,
   buildVirtualCardDetails,
   normalizeAccountNumber,
   normalizeIfscCode,

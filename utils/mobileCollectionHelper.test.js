@@ -15,7 +15,8 @@ const {
 const {
   confirmPhysicalDeposit,
   reviewNotBroughtRequest,
-  scanQrByRollNumber
+  scanQrByRollNumber,
+  appSubmitMobile
 } = require('../controllers/mobileCollectionController');
 
 describe('Daily Mobile Collection Helper & Security Suite', () => {
@@ -360,5 +361,41 @@ describe('Daily Mobile Collection Helper & Security Suite', () => {
     assert.equal(counts.releasedForBreak, 1);
     assert.equal(counts.awaitingDeposit, 1);
     assert.equal(counts.notScanned, 2);
+
+    // Batch-level morning enforcement locks check-in BEFORE QR session is created
+    const preQrLocked = evaluateMobileCheckInRestriction({
+      batch: { requireMobileCollection: true },
+      session: null,
+      record: null,
+      accessType: 'on-site'
+    });
+    assert.equal(preQrLocked.enforced, true);
+    assert.equal(preQrLocked.allowed, false);
+    assert.equal(preQrLocked.code, 'MOBILE_DEPOSIT_REQUIRED');
+  });
+
+  it('rejects non-student callers in appSubmitMobile and enforces physical confirmation gate', async () => {
+    const makeRes = () => {
+      const state = { statusCode: 200, body: null };
+      return {
+        status(code) {
+          state.statusCode = code;
+          return this;
+        },
+        json(payload) {
+          state.body = payload;
+          return this;
+        },
+        state
+      };
+    };
+
+    const resMentor = makeRes();
+    await appSubmitMobile({ user: { role: 'mentor' }, body: {} }, resMentor);
+    assert.equal(resMentor.state.statusCode, 403);
+
+    const resAdmin = makeRes();
+    await appSubmitMobile({ user: { role: 'admin' }, body: {} }, resAdmin);
+    assert.equal(resAdmin.state.statusCode, 403);
   });
 });

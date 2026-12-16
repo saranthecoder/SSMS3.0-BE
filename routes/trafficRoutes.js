@@ -150,6 +150,19 @@ router.get('/public-config', async (req, res) => {
   }
 });
 
+const buildWorkspaceActiveCountMap = (servers = []) => {
+  const counts = new Map();
+  for (const s of servers) {
+    const label = String(s?.renderAccountLabel || '').trim().toLowerCase();
+    if (!label) continue;
+    const isRunning = s.isActive !== false && s.status !== 'offline';
+    if (isRunning) {
+      counts.set(label, (counts.get(label) || 0) + 1);
+    }
+  }
+  return counts;
+};
+
 // @route   GET /api/traffic/servers
 // @desc    Get all servers with operational metrics
 // @access  Private/Admin
@@ -160,6 +173,7 @@ router.get('/servers', protect, admin, async (req, res) => {
     const STALE_HEALTH_MS = 15 * 60 * 1000;
     const now = Date.now();
     const reqHost = (req.get('host') || '').toLowerCase();
+    const workspaceCountMap = buildWorkspaceActiveCountMap(servers);
 
     const mappedServers = servers.map(s => {
       const isStale = s.lastHealthCheck ? (now - new Date(s.lastHealthCheck).getTime() > STALE_HEALTH_MS) : true;
@@ -188,7 +202,10 @@ router.get('/servers', protect, admin, async (req, res) => {
         totalRequests: totalReqs,                    // Total including probes
         probeCount: isOnline && isCurrentInstance ? liveMetrics.probeRequests : 0
       };
-      serverObj.renderUsage = calculateServerFreeUsage(serverObj, new Date(now));
+      const acctKey = String(serverObj.renderAccountLabel || '').trim().toLowerCase();
+      serverObj.renderUsage = calculateServerFreeUsage(serverObj, new Date(now), {
+        sharedWorkspaceActiveCount: acctKey ? (workspaceCountMap.get(acctKey) || 0) : 0
+      });
       return serverObj;
     });
 
@@ -291,7 +308,12 @@ router.put('/servers/:id/render-usage', protect, admin, async (req, res) => {
     if (!server) {
       return res.status(404).json({ message: 'Server not found' });
     }
-    const { consumedHours, monthlyLimitHours } = req.body;
+    const {
+      consumedHours,
+      monthlyLimitHours,
+      renderAccountLabel,
+      renderWorkspaceServiceCount
+    } = req.body;
     const now = new Date();
     const monthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
 
@@ -309,12 +331,24 @@ router.put('/servers/:id/render-usage', protect, admin, async (req, res) => {
       }
       server.renderConsumedHours = consumedVal;
     }
+    if (renderAccountLabel !== undefined) {
+      server.renderAccountLabel = String(renderAccountLabel || '').trim();
+    }
+    if (renderWorkspaceServiceCount !== undefined) {
+      const svcCount = Math.max(1, Math.floor(Number(renderWorkspaceServiceCount) || 1));
+      server.renderWorkspaceServiceCount = svcCount;
+    }
     server.renderUsageMonth = monthKey;
     server.renderUsageSyncedAt = now;
     await server.save();
 
+    const allServers = await BackendServer.find().select('renderAccountLabel isActive status').lean();
+    const workspaceCountMap = buildWorkspaceActiveCountMap(allServers);
     const obj = server.toObject();
-    obj.renderUsage = calculateServerFreeUsage(obj, now);
+    const acctKey = String(obj.renderAccountLabel || '').trim().toLowerCase();
+    obj.renderUsage = calculateServerFreeUsage(obj, now, {
+      sharedWorkspaceActiveCount: acctKey ? (workspaceCountMap.get(acctKey) || 0) : 0
+    });
     res.json(obj);
   } catch (error) {
     res.status(500).json({ message: 'Error updating server usage', error: error.message });
@@ -567,7 +601,12 @@ async function probeRegisteredServers(reqHost = '') {
             }
             responseStatus = 'Invalid health payload';
           } else if (response) {
-            responseStatus = `HTTP ${response.status}`;
+            const renderRoutingHdr = String(response.headers?.get?.('x-render-routing') || '').toLowerCase();
+            if (response.status === 503 && renderRoutingHdr.includes('suspend')) {
+              responseStatus = 'Suspended on Render (Free hours exhausted or paused in Render)';
+            } else {
+              responseStatus = `HTTP ${response.status}`;
+            }
             if (response.status === 404 && endpoint.endsWith('/api/health')) {
               incompatibleVersionReason = `Outdated backend build (/api/health 404; expected ${BACKEND_API_VERSION}). Redeploy service from latest SSMS-BE.`;
             }
@@ -609,6 +648,21 @@ async function probeRegisteredServers(reqHost = '') {
         server.cpuUsage = null;
         server.memoryUsage = null;
         server.avgProcessingLatencyMs = null;
+      }
+
+      const probeNow = new Date();
+      const probeMonthKey = `${probeNow.getUTCFullYear()}-${String(probeNow.getUTCMonth() + 1).padStart(2, '0')}`;
+      const wasOnline = server.status === 'online';
+      if (server.probeUsageMonth !== probeMonthKey) {
+        server.probeUsageMonth = probeMonthKey;
+        server.probeAccumulatedHours = 0;
+        server.lastProbeAccruedAt = probeNow;
+      } else if (wasOnline && server.lastProbeAccruedAt) {
+        const deltaHours = Math.max(0, Math.min(1, (probeNow.getTime() - new Date(server.lastProbeAccruedAt).getTime()) / (1000 * 60 * 60)));
+        server.probeAccumulatedHours = Number(((server.probeAccumulatedHours || 0) + deltaHours).toFixed(3));
+        server.lastProbeAccruedAt = probeNow;
+      } else {
+        server.lastProbeAccruedAt = probeNow;
       }
 
       server.status = 'online';

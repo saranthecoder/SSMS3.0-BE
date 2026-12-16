@@ -2,6 +2,12 @@ const Grade = require('../models/Grade');
 const Submission = require('../models/Submission');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+const {
+  evaluateTaskSubmissionWithSaruAI,
+  computeTaskRewardTargets,
+  sortGradesLatestFirst,
+  filterGradesWithExistingTasks
+} = require('../utils/saruAutoReviewer');
 
 // @desc    Add grade to a submission
 // @route   POST /api/grades
@@ -53,7 +59,9 @@ const addGrade = async (req, res) => {
         latePenalty,
         delayHours,
         feedback: finalFeedback,
-        reviewedBy: req.user._id
+        reviewedBy: req.user._id,
+        evaluationSource: 'manual',
+        evaluatedByName: req.user?.name || 'Mentor'
       }),
       submission.studentId ? User.findById(submission.studentId) : Promise.resolve(null)
     ]);
@@ -63,42 +71,11 @@ const addGrade = async (req, res) => {
 
     // Gamification rewards for student (respecting 10x marks coins rule and avoiding duplicate awards)
     if (studentUser) {
-      const maxMarks = submission.taskId?.maxMarks || 100;
-      const percentage = maxMarks > 0 ? (marksObtained / maxMarks) * 100 : 0;
-      
-      const isProject = submission.taskId?.category === 'Project';
-      let baseXP = Math.round(maxMarks * 15);
-      let baseCoins = maxMarks * 10;
-
-      if (isProject) {
-        const titleLower = (submission.taskId?.title || '').toLowerCase();
-        if (titleLower.includes('final') || titleLower.includes('capstone')) {
-          baseXP = Math.max(5000, maxMarks * 15);
-          baseCoins = Math.max(2500, maxMarks * 10);
-        } else if (titleLower.includes('large') || maxMarks >= 100) {
-          baseXP = Math.max(1500, maxMarks * 15);
-          baseCoins = Math.max(700, maxMarks * 10);
-        } else {
-          baseXP = Math.max(500, maxMarks * 15);
-          baseCoins = Math.max(250, maxMarks * 10);
-        }
-      }
-
-      let multiplier = 0.10; // Below 50%
-      if (percentage >= 90) {
-        multiplier = 1.0;
-      } else if (percentage >= 70) {
-        multiplier = 0.70;
-      } else if (percentage >= 50) {
-        multiplier = 0.50;
-      }
-
-      const targetCoins = isProject
-        ? Math.round(baseCoins * multiplier)
-        : Math.round(finalMarks * 10);
-      const targetXP = isProject
-        ? Math.round(baseXP * multiplier)
-        : Math.round(finalMarks * 15);
+      const { percentage, targetCoins, targetXP } = computeTaskRewardTargets({
+        task: submission.taskId || {},
+        rawMarks: Number(marksObtained),
+        finalMarks
+      });
       const alreadyAwarded = submission.coinsAwarded || 0;
       const alreadyAwardedXP = submission.xpAwarded || 0;
       const coinsReward = Math.max(0, targetCoins - alreadyAwarded);
@@ -178,6 +155,8 @@ const updateGrade = async (req, res) => {
       }
       grade.feedback = req.body.feedback !== undefined ? req.body.feedback : grade.feedback;
       grade.reviewedBy = req.user._id;
+      grade.evaluationSource = 'manual';
+      grade.evaluatedByName = req.user?.name || 'Mentor';
       grade.reviewedAt = Date.now();
 
       const updatedGrade = await grade.save();
@@ -222,22 +201,28 @@ const getStudentGrades = async (req, res) => {
       return res.status(403).json({ message: 'Not authorized to view these grades' });
     }
 
-    // Find all submissions for the student
+    // Find all submissions for the student (auto-evaluate any pending ones immediately)
+    const pendingStudentSubs = await Submission.find({ studentId, status: 'submitted' }).select('_id').lean();
+    if (pendingStudentSubs.length > 0) {
+      await evaluatePendingSubmissionsWithSaruAI({ submissionIds: pendingStudentSubs.map(s => s._id) });
+    }
     const submissions = await Submission.find({ studentId });
     const submissionIds = submissions.map(sub => sub._id);
 
-    // Find all grades corresponding to these submissions
+    // Find all grades corresponding to these submissions, ordered newest submission/grade first
     const grades = await Grade.find({ submissionId: { $in: submissionIds } })
       .populate({
         path: 'submissionId',
+        select: 'taskId submittedAt updatedAt createdAt',
         populate: {
           path: 'taskId',
           select: 'title maxMarks'
         }
       })
-      .populate('reviewedBy', 'name');
+      .populate('reviewedBy', 'name')
+      .sort({ reviewedAt: -1, updatedAt: -1, createdAt: -1, _id: -1 });
 
-    res.json(grades);
+    res.json(sortGradesLatestFirst(filterGradesWithExistingTasks(grades)));
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -259,238 +244,264 @@ const getGradeBySubmission = async (req, res) => {
   }
 };
 
+let activePendingSweepPromise = null;
+
+/**
+ * Evaluate pending ('submitted') submissions using SaRu AI auto-review, upsert Grades, award delta Coins/XP, and emit notifications.
+ */
+const runPendingSaruAutoEvaluation = async ({
+  submissionIds = null,
+  submissionId = null,
+  reviewerUserId = null,
+  batchLimit = 200
+} = {}) => {
+  const query = { status: 'submitted' };
+  if (Array.isArray(submissionIds) && submissionIds.length > 0) {
+    query._id = { $in: submissionIds.slice(0, 100) };
+  } else if (submissionId) {
+    query._id = submissionId;
+  }
+
+  let cursor = Submission.find(query).populate('taskId');
+  if (!query._id && batchLimit > 0) {
+    cursor = cursor.limit(batchLimit);
+  }
+  const pendingSubmissions = await cursor;
+
+  if (pendingSubmissions.length === 0) {
+    return { message: 'No pending submissions to evaluate', count: 0, sectorSize: 0 };
+  }
+
+  // Batch-check existing grades to avoid N+1 queries
+  const subIds = pendingSubmissions.map(s => s._id);
+  const existingGrades = await Grade.find({ submissionId: { $in: subIds } }).select('submissionId').lean();
+  const gradedIdSet = new Set(existingGrades.map(g => g.submissionId.toString()));
+
+  // Batch-load all involved student users once
+  const User = require('../models/User');
+  const GamificationEvent = require('../models/GamificationEvent');
+  const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../utils/gamification');
+
+  const studentIds = [...new Set(pendingSubmissions.map(s => s.studentId?.toString()).filter(Boolean))];
+  const studentDocs = await User.find({ _id: { $in: studentIds } });
+  const studentMap = new Map(studentDocs.map(u => [u._id.toString(), u]));
+  const touchedStudents = new Set();
+
+  const gradesToCreate = [];
+  const submissionOps = [];
+  const gamificationEvents = [];
+  const notificationsToEmit = [];
+  let evaluatedCount = 0;
+
+  // 2. Compute grades & rewards for this sector
+  for (const submission of pendingSubmissions) {
+    const task = submission.taskId;
+    if (!task) continue;
+    if (gradedIdSet.has(submission._id.toString())) {
+      // Ensure submission status catches up if grade already exists
+      submissionOps.push({
+        updateOne: {
+          filter: { _id: submission._id, status: 'submitted' },
+          update: { $set: { status: 'graded' } }
+        }
+      });
+      continue;
+    }
+
+    const submissionDate = new Date(submission.submittedAt || submission.createdAt);
+    const dueDate = new Date(task.dueDate);
+    if (!isNaN(dueDate.getTime()) && dueDate.getHours() === 0 && dueDate.getMinutes() === 0 && dueDate.getSeconds() === 0) {
+      dueDate.setHours(23, 59, 59, 999);
+    }
+
+    const effectivePenalty = submission.latePenalty > 0
+      ? submission.latePenalty
+      : (!isNaN(dueDate.getTime()) && submissionDate > dueDate ? Math.ceil((submissionDate - dueDate) / (1000 * 60 * 60)) : 0);
+
+    const saruEval = evaluateTaskSubmissionWithSaruAI({
+      task,
+      submission,
+      latePenalty: effectivePenalty,
+      delayHours: submission.delayHours || effectivePenalty
+    });
+    const rawMarks = saruEval.rawMarks;
+    const marksObtained = saruEval.finalMarks;
+    const feedback = saruEval.feedback;
+
+    gradesToCreate.push({
+      submissionId: submission._id,
+      marksObtained,
+      rawMarks,
+      latePenalty: effectivePenalty,
+      delayHours: saruEval.delayHours,
+      feedback,
+      reviewedBy: reviewerUserId || task.createdBy || submission.studentId,
+      evaluationSource: 'saru_ai',
+      evaluatedByName: 'SaRu AI',
+      reviewedAt: new Date()
+    });
+
+    let newCoinsAwarded = submission.coinsAwarded || 0;
+    let newXpAwarded = submission.xpAwarded || 0;
+    let deltaCoins = 0;
+    let deltaXp = 0;
+
+    // 3. Award Gamification Rewards in memory (saved once per student)
+    try {
+      const studentUser = submission.studentId ? studentMap.get(submission.studentId.toString()) : null;
+      if (studentUser) {
+        const { percentage, targetCoins, targetXP } = computeTaskRewardTargets({
+          task,
+          rawMarks,
+          finalMarks: marksObtained
+        });
+        const alreadyAwarded = submission.coinsAwarded || 0;
+        const alreadyAwardedXP = submission.xpAwarded || 0;
+        const coinsReward = Math.max(0, targetCoins - alreadyAwarded);
+        const pointsReward = Math.max(0, targetXP - alreadyAwardedXP);
+
+        const actualCoins = coinsReward > 0
+          ? awardCoinsWithCap(studentUser, coinsReward, `SaRu AI Grading: ${percentage.toFixed(0)}%`, true)
+          : 0;
+        const actualXP = pointsReward > 0
+          ? awardXPWithCap(studentUser, pointsReward, `SaRu AI Grading: ${percentage.toFixed(0)}%`, true)
+          : { actual: 0 };
+        checkAndAwardBadges(studentUser);
+        touchedStudents.add(studentUser._id.toString());
+
+        if (actualCoins > 0) {
+          deltaCoins = actualCoins;
+          newCoinsAwarded = alreadyAwarded + actualCoins;
+        }
+        if ((actualXP.actual || 0) > 0) {
+          deltaXp = actualXP.actual || 0;
+          newXpAwarded = alreadyAwardedXP + deltaXp;
+        }
+
+        if (deltaCoins > 0 || deltaXp > 0) {
+          gamificationEvents.push({
+            userId: studentUser._id,
+            eventType: 'coins_earned',
+            coinsChange: deltaCoins,
+            xpChange: deltaXp,
+            reason: `SaRu AI Grading: ${percentage.toFixed(0)}% for "${task.title || 'Task'}"`
+          });
+        }
+      }
+    } catch (rewErr) {
+      console.error('Error awarding SaRu AI grading coins:', rewErr);
+    }
+
+    if (submission.studentId) {
+      notificationsToEmit.push({
+        studentId: submission.studentId.toString(),
+        submissionId: submission._id.toString(),
+        taskId: task._id?.toString?.() || task.toString(),
+        batchId: task.batchId,
+        title: task.title || 'Task',
+        marksObtained,
+        maxMarks: task.maxMarks || 100,
+        coinsAwarded: deltaCoins,
+        xpAwarded: deltaXp
+      });
+    }
+
+    submissionOps.push({
+      updateOne: {
+        filter: { _id: submission._id },
+        update: { $set: { status: 'graded', coinsAwarded: newCoinsAwarded, xpAwarded: newXpAwarded } }
+      }
+    });
+
+    evaluatedCount++;
+  }
+
+  // 4. Persist sector in bulk (tolerate concurrent duplicate inserts gracefully)
+  let insertedGrades = [];
+  if (gradesToCreate.length > 0) {
+    try {
+      insertedGrades = await Grade.insertMany(gradesToCreate, { ordered: false });
+    } catch (insertErr) {
+      if (insertErr?.insertedDocs) {
+        insertedGrades = insertErr.insertedDocs;
+      } else if (insertErr?.code !== 11000) {
+        throw insertErr;
+      }
+    }
+  }
+  if (submissionOps.length > 0) {
+    await Submission.bulkWrite(submissionOps);
+  }
+  if (touchedStudents.size > 0) {
+    await Promise.all(
+      [...touchedStudents].map(id => studentMap.get(id)?.save().catch(err => console.error('Error saving student rewards:', err)))
+    );
+  }
+  if (gamificationEvents.length > 0) {
+    await GamificationEvent.insertMany(gamificationEvents, { ordered: false }).catch(() => {});
+  }
+
+  // 5. Invalidate analytics/leaderboards & send real-time student notifications (parity with manual grading)
+  if (notificationsToEmit.length > 0) {
+    const gradeIdBySubId = new Map(
+      (insertedGrades || []).map(g => [g.submissionId?.toString(), g._id])
+    );
+    const uniqueBatches = new Set();
+    notificationsToEmit.forEach((n) => {
+      invalidateStudentAnalyticsCache(n.studentId);
+      if (n.batchId) uniqueBatches.add(n.batchId.toString());
+      try {
+        socketHandlers.emitToUser(n.studentId, 'task-graded', {
+          gradeId: gradeIdBySubId.get(n.submissionId) || null,
+          submissionId: n.submissionId,
+          taskId: n.taskId,
+          title: n.title,
+          marksObtained: n.marksObtained,
+          maxMarks: n.maxMarks,
+          coinsAwarded: n.coinsAwarded,
+          xpAwarded: n.xpAwarded,
+          gradedBy: 'SaRu AI',
+          reviewedAt: new Date()
+        });
+      } catch (sockErr) {
+        console.warn('Real-time SaRu AI grading notification warning:', sockErr.message);
+      }
+    });
+    uniqueBatches.forEach(bId => invalidateLeaderboardCache(bId));
+  }
+
+  return {
+    message: `Successfully graded ${evaluatedCount} submissions with SaRu AI Grading`,
+    count: evaluatedCount,
+    sectorSize: pendingSubmissions.length
+  };
+};
+
+const evaluatePendingSubmissionsWithSaruAI = (options = {}) => {
+  const hasSpecificTarget = Boolean(options?.submissionId || (Array.isArray(options?.submissionIds) && options.submissionIds.length > 0));
+  if (hasSpecificTarget) {
+    return runPendingSaruAutoEvaluation(options);
+  }
+  if (activePendingSweepPromise) {
+    return activePendingSweepPromise;
+  }
+  activePendingSweepPromise = runPendingSaruAutoEvaluation(options).finally(() => {
+    activePendingSweepPromise = null;
+  });
+  return activePendingSweepPromise;
+};
+
 // @desc    SaRu AI Grading: evaluate pending submissions (supports single submissionId or sector batch submissionIds)
 // @route   POST /api/grades/auto-evaluate
 // @access  Private/Admin
 const autoEvaluateSubmissions = async (req, res) => {
   try {
-    // 1. Find pending submissions (single, sector array, or all)
-    const query = { status: 'submitted' };
-    if (Array.isArray(req.body.submissionIds) && req.body.submissionIds.length > 0) {
-      query._id = { $in: req.body.submissionIds.slice(0, 100) };
-    } else if (req.body.submissionId) {
-      query._id = req.body.submissionId;
-    }
-    const pendingSubmissions = await Submission.find(query).populate('taskId');
-    
-    if (pendingSubmissions.length === 0) {
-      return res.status(200).json({ message: 'No pending submissions to evaluate', count: 0, sectorSize: 0 });
-    }
-
-    // Batch-check existing grades to avoid N+1 queries
-    const subIds = pendingSubmissions.map(s => s._id);
-    const existingGrades = await Grade.find({ submissionId: { $in: subIds } }).select('submissionId').lean();
-    const gradedIdSet = new Set(existingGrades.map(g => g.submissionId.toString()));
-
-    // Batch-load all involved student users once
-    const User = require('../models/User');
-    const GamificationEvent = require('../models/GamificationEvent');
-    const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../utils/gamification');
-
-    const studentIds = [...new Set(pendingSubmissions.map(s => s.studentId?.toString()).filter(Boolean))];
-    const studentDocs = await User.find({ _id: { $in: studentIds } });
-    const studentMap = new Map(studentDocs.map(u => [u._id.toString(), u]));
-    const touchedStudents = new Set();
-
-    const gradesToCreate = [];
-    const submissionOps = [];
-    const gamificationEvents = [];
-    const notificationsToEmit = [];
-    let evaluatedCount = 0;
-
-    // 2. Compute grades & rewards for this sector
-    for (const submission of pendingSubmissions) {
-      const task = submission.taskId;
-      if (!task) continue;
-      if (gradedIdSet.has(submission._id.toString())) continue;
-
-      const submissionDate = new Date(submission.submittedAt || submission.createdAt);
-      const dueDate = new Date(task.dueDate);
-      if (dueDate.getHours() === 0 && dueDate.getMinutes() === 0 && dueDate.getSeconds() === 0) {
-        dueDate.setHours(23, 59, 59, 999);
-      }
-
-      const rawMarks = Number(task.maxMarks) || 100;
-      let marksObtained = rawMarks;
-      let feedback = 'Full marks. Evaluated by SaRu AI Grading (submitted on time).';
-
-      const effectivePenalty = submission.latePenalty > 0
-        ? submission.latePenalty
-        : (submissionDate > dueDate ? Math.ceil((submissionDate - dueDate) / (1000 * 60 * 60)) : 0);
-
-      if (effectivePenalty > 0) {
-        marksObtained = Math.max(0, rawMarks - effectivePenalty);
-        feedback = `Submitted late (${effectivePenalty} mark(s) penalty applied by SaRu AI Grading). Marks & coins reduced accordingly.`;
-      }
-
-      gradesToCreate.push({
-        submissionId: submission._id,
-        marksObtained,
-        rawMarks,
-        latePenalty: effectivePenalty,
-        delayHours: effectivePenalty,
-        feedback,
-        reviewedBy: req.user._id
-      });
-
-      let newCoinsAwarded = submission.coinsAwarded || 0;
-      let newXpAwarded = submission.xpAwarded || 0;
-      let deltaCoins = 0;
-      let deltaXp = 0;
-
-      // 3. Award Gamification Rewards in memory (saved once per student)
-      try {
-        const studentUser = submission.studentId ? studentMap.get(submission.studentId.toString()) : null;
-        if (studentUser) {
-          const maxMarks = task.maxMarks || 100;
-          const percentage = maxMarks > 0 ? (marksObtained / maxMarks) * 100 : 0;
-
-          const isProject = task.category === 'Project';
-          let baseXP = Math.round(maxMarks * 15);
-          let baseCoins = maxMarks * 10;
-
-          if (isProject) {
-            const titleLower = (task.title || '').toLowerCase();
-            if (titleLower.includes('final') || titleLower.includes('capstone')) {
-              baseXP = Math.max(5000, maxMarks * 15);
-              baseCoins = Math.max(2500, maxMarks * 10);
-            } else if (titleLower.includes('large') || maxMarks >= 100) {
-              baseXP = Math.max(1500, maxMarks * 15);
-              baseCoins = Math.max(700, maxMarks * 10);
-            } else {
-              baseXP = Math.max(500, maxMarks * 15);
-              baseCoins = Math.max(250, maxMarks * 10);
-            }
-          }
-
-          let multiplier = 0.10;
-          if (percentage >= 90) {
-            multiplier = 1.0;
-          } else if (percentage >= 70) {
-            multiplier = 0.70;
-          } else if (percentage >= 50) {
-            multiplier = 0.50;
-          }
-
-          const targetCoins = isProject
-            ? Math.round(baseCoins * multiplier)
-            : Math.round(marksObtained * 10);
-          const targetXP = isProject
-            ? Math.round(baseXP * multiplier)
-            : Math.round(marksObtained * 15);
-          const alreadyAwarded = submission.coinsAwarded || 0;
-          const alreadyAwardedXP = submission.xpAwarded || 0;
-          const coinsReward = Math.max(0, targetCoins - alreadyAwarded);
-          const pointsReward = Math.max(0, targetXP - alreadyAwardedXP);
-
-          const actualCoins = coinsReward > 0
-            ? awardCoinsWithCap(studentUser, coinsReward, `SaRu AI Grading: ${percentage.toFixed(0)}%`, true)
-            : 0;
-          const actualXP = pointsReward > 0
-            ? awardXPWithCap(studentUser, pointsReward, `SaRu AI Grading: ${percentage.toFixed(0)}%`, true)
-            : { actual: 0 };
-          checkAndAwardBadges(studentUser);
-          touchedStudents.add(studentUser._id.toString());
-
-          if (actualCoins > 0) {
-            deltaCoins = actualCoins;
-            newCoinsAwarded = alreadyAwarded + actualCoins;
-          }
-          if ((actualXP.actual || 0) > 0) {
-            deltaXp = actualXP.actual || 0;
-            newXpAwarded = alreadyAwardedXP + deltaXp;
-          }
-
-          if (deltaCoins > 0 || deltaXp > 0) {
-            gamificationEvents.push({
-              userId: studentUser._id,
-              eventType: 'coins_earned',
-              coinsChange: deltaCoins,
-              xpChange: deltaXp,
-              reason: `SaRu AI Grading: ${percentage.toFixed(0)}% for "${task.title || 'Task'}"`
-            });
-          }
-        }
-      } catch (rewErr) {
-        console.error('Error awarding SaRu AI grading coins:', rewErr);
-      }
-
-      if (submission.studentId) {
-        notificationsToEmit.push({
-          studentId: submission.studentId.toString(),
-          submissionId: submission._id.toString(),
-          taskId: task._id?.toString?.() || task.toString(),
-          batchId: task.batchId,
-          title: task.title || 'Task',
-          marksObtained,
-          maxMarks: task.maxMarks || 100,
-          coinsAwarded: deltaCoins,
-          xpAwarded: deltaXp
-        });
-      }
-
-      submissionOps.push({
-        updateOne: {
-          filter: { _id: submission._id },
-          update: { $set: { status: 'graded', coinsAwarded: newCoinsAwarded, xpAwarded: newXpAwarded } }
-        }
-      });
-
-      evaluatedCount++;
-    }
-
-    // 4. Persist sector in bulk
-    let insertedGrades = [];
-    if (gradesToCreate.length > 0) {
-      insertedGrades = await Grade.insertMany(gradesToCreate, { ordered: false });
-    }
-    if (submissionOps.length > 0) {
-      await Submission.bulkWrite(submissionOps);
-    }
-    if (touchedStudents.size > 0) {
-      await Promise.all(
-        [...touchedStudents].map(id => studentMap.get(id)?.save().catch(err => console.error('Error saving student rewards:', err)))
-      );
-    }
-    if (gamificationEvents.length > 0) {
-      await GamificationEvent.insertMany(gamificationEvents, { ordered: false }).catch(() => {});
-    }
-
-    // 5. Invalidate analytics/leaderboards & send real-time student notifications (parity with manual grading)
-    if (notificationsToEmit.length > 0) {
-      const gradeIdBySubId = new Map(
-        (insertedGrades || []).map(g => [g.submissionId?.toString(), g._id])
-      );
-      const uniqueBatches = new Set();
-      notificationsToEmit.forEach((n) => {
-        invalidateStudentAnalyticsCache(n.studentId);
-        if (n.batchId) uniqueBatches.add(n.batchId.toString());
-        try {
-          socketHandlers.emitToUser(n.studentId, 'task-graded', {
-            gradeId: gradeIdBySubId.get(n.submissionId) || null,
-            submissionId: n.submissionId,
-            taskId: n.taskId,
-            title: n.title,
-            marksObtained: n.marksObtained,
-            maxMarks: n.maxMarks,
-            coinsAwarded: n.coinsAwarded,
-            xpAwarded: n.xpAwarded,
-            gradedBy: 'SaRu AI',
-            reviewedAt: new Date()
-          });
-        } catch (sockErr) {
-          console.warn('Real-time SaRu AI grading notification warning:', sockErr.message);
-        }
-      });
-      uniqueBatches.forEach(bId => invalidateLeaderboardCache(bId));
-    }
-
-    res.status(200).json({
-      message: `Successfully graded ${evaluatedCount} submissions with SaRu AI Grading`,
-      count: evaluatedCount,
-      sectorSize: pendingSubmissions.length
+    const result = await evaluatePendingSubmissionsWithSaruAI({
+      submissionIds: req.body?.submissionIds,
+      submissionId: req.body?.submissionId,
+      reviewerUserId: req.user?._id
     });
-
+    res.status(200).json(result);
   } catch (error) {
     console.error('Error in autoEvaluateSubmissions (SaRu AI Grading):', error);
     res.status(500).json({ message: error.message });
@@ -502,5 +513,6 @@ module.exports = {
   updateGrade,
   getStudentGrades,
   getGradeBySubmission,
-  autoEvaluateSubmissions
+  autoEvaluateSubmissions,
+  evaluatePendingSubmissionsWithSaruAI
 };

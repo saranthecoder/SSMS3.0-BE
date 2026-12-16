@@ -390,13 +390,25 @@ const shareCoins = async (req, res) => {
       return res.status(404).json({ message: 'User not found.' });
     }
 
-    const { assertStudentBankSpendAllowed } = require('../utils/bankHelper');
+    const {
+      assertStudentBankSpendAllowed,
+      computeStudentTransferSrstBreakdown,
+      depositCoinsToMentorAccount,
+      recordBankTransaction,
+      SRST_TAX_LABEL
+    } = require('../utils/bankHelper');
     const freezeCheck = assertStudentBankSpendAllowed(sender);
     if (!freezeCheck.allowed) {
       return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
     }
 
-    if (sender.coins < coinsToShare) {
+    const coinsInt = Math.floor(coinsToShare);
+    const applySrst = sender.role === 'student' && recipient.role === 'student';
+    if (applySrst && coinsInt < 2) {
+      return res.status(400).json({ message: 'Minimum transfer amount is 2 Coins (after 50% SRST Service Tax, at least 1 Coin must reach the recipient).' });
+    }
+
+    if (sender.coins < coinsInt) {
       return res.status(400).json({ message: `Insufficient coins. You only have ${sender.coins} coins.` });
     }
 
@@ -411,34 +423,54 @@ const shareCoins = async (req, res) => {
       });
     }
 
-    // Execute coin transfer
-    sender.coins -= coinsToShare;
-    sender.lastSharedCoinsDate = now;
-    addRewardHistory(sender, 'gift_sent', -coinsToShare, `Shared coins with ${recipient.name}`);
+    const { netRecipientAmount, srstTaxAmount } = applySrst
+      ? computeStudentTransferSrstBreakdown(coinsInt)
+      : { netRecipientAmount: coinsInt, srstTaxAmount: 0 };
 
-    recipient.coins += coinsToShare;
-    addRewardHistory(recipient, 'gift_received', coinsToShare, `Received coins from ${sender.name}`);
+    // Execute coin transfer
+    sender.coins -= coinsInt;
+    sender.lastSharedCoinsDate = now;
+    addRewardHistory(
+      sender,
+      'gift_sent',
+      -coinsInt,
+      applySrst
+        ? `Shared ${netRecipientAmount} Coins with ${recipient.name} (50% SRST: -${srstTaxAmount} Coins to Mentor Bank)`
+        : `Shared coins with ${recipient.name}`
+    );
+
+    recipient.coins += netRecipientAmount;
+    addRewardHistory(
+      recipient,
+      'gift_received',
+      netRecipientAmount,
+      applySrst
+        ? `Received ${netRecipientAmount} Coins from ${sender.name} (after 50% SRST on ${coinsInt})`
+        : `Received coins from ${sender.name}`
+    );
 
     await sender.save();
     await recipient.save();
 
-    // Log gamification events + SR Bank ledger entries
-    const { recordBankTransaction } = require('../utils/bankHelper');
-    await Promise.all([
+    // Log gamification events + SR Bank ledger entries (and deposit 50% SRST to Mentor Bank)
+    const refId = `share-${Date.now().toString(36).toUpperCase()}`;
+    const ledgerOps = [
       GamificationEvent.create([
         {
           userId: sender._id,
           eventType: 'coins_spent',
-          coinsChange: -coinsToShare,
-          reason: `Shared coins with ${recipient.name} (${recipient.rollNumber})`,
-          metadata: { recipientId: recipient._id }
+          coinsChange: -coinsInt,
+          reason: applySrst
+            ? `Shared ${netRecipientAmount} Coins with ${recipient.name} (${recipient.rollNumber}) | ${SRST_TAX_LABEL}: -${srstTaxAmount} Coins`
+            : `Shared coins with ${recipient.name} (${recipient.rollNumber})`,
+          metadata: { recipientId: recipient._id, grossAmount: coinsInt, netRecipientAmount, srstTaxAmount }
         },
         {
           userId: recipient._id,
           eventType: 'coins_gained',
-          coinsChange: coinsToShare,
+          coinsChange: netRecipientAmount,
           reason: `Received shared coins from ${sender.name} (${sender.rollNumber})`,
-          metadata: { senderId: sender._id }
+          metadata: { senderId: sender._id, grossAmount: coinsInt, srstTaxAmount }
         }
       ]),
       recordBankTransaction({
@@ -446,24 +478,47 @@ const shareCoins = async (req, res) => {
         accountType: 'student',
         direction: 'debit',
         category: 'peer_transfer',
-        amount: coinsToShare,
+        amount: netRecipientAmount,
         balanceAfter: sender.coins || 0,
         counterpartyUserId: recipient._id,
         counterpartyName: `${recipient.name}${recipient.rollNumber ? ` (${recipient.rollNumber})` : ''}`,
-        description: `Friend transfer to ${recipient.name}`
+        referenceId: refId,
+        description: applySrst
+          ? `Friend transfer to ${recipient.name} (Net after 50% SRST on ${coinsInt} Coins)`
+          : `Friend transfer to ${recipient.name}`
       }),
       recordBankTransaction({
         userId: recipient._id,
         accountType: 'student',
         direction: 'credit',
         category: 'peer_transfer',
-        amount: coinsToShare,
+        amount: netRecipientAmount,
         balanceAfter: recipient.coins || 0,
         counterpartyUserId: sender._id,
         counterpartyName: `${sender.name}${sender.rollNumber ? ` (${sender.rollNumber})` : ''}`,
-        description: `Friend gift from ${sender.name}`
+        referenceId: refId,
+        description: applySrst
+          ? `Friend transfer from ${sender.name} (50% net of ${coinsInt} Coins)`
+          : `Friend gift from ${sender.name}`
       })
-    ]);
+    ];
+
+    if (srstTaxAmount > 0) {
+      ledgerOps.push(
+        depositCoinsToMentorAccount({
+          studentUser: sender,
+          amount: srstTaxAmount,
+          studentCategory: 'service_tax',
+          mentorCategory: 'service_tax',
+          studentDescription: `${SRST_TAX_LABEL} on friend transfer of ${coinsInt} Coins to ${recipient.name}`,
+          mentorDescription: `${SRST_TAX_LABEL} from ${sender.name} (${sender.rollNumber || ''}) friend transfer to ${recipient.name}`,
+          referenceId: refId,
+          recordStudentDebit: true
+        })
+      );
+    }
+
+    await Promise.all(ledgerOps);
 
     // Real-time notification to recipient about coins received
     socketHandlers.emitToUser(recipient._id.toString(), 'coins-received', {
@@ -473,13 +528,17 @@ const shareCoins = async (req, res) => {
         rollNumber: sender.rollNumber,
         avatar: sender.equippedAvatar || sender.profileImage
       },
-      amount: coinsToShare,
+      amount: netRecipientAmount,
+      grossAmount: coinsInt,
+      srstTaxAmount,
       newCoins: recipient.coins
     });
 
     res.json({
       success: true,
-      message: `Successfully shared ${coinsToShare} coins with ${recipient.name}!`,
+      message: applySrst
+        ? `Sent ${netRecipientAmount} Coins to ${recipient.name}! ${srstTaxAmount} Coins deposited as 50% SRST to Mentor Bank.`
+        : `Successfully shared ${coinsInt} coins with ${recipient.name}!`,
       senderCoins: sender.coins,
       lastSharedCoinsDate: sender.lastSharedCoinsDate
     });

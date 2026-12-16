@@ -5,9 +5,11 @@ const User = require('../models/User');
 const GamificationEvent = require('../models/GamificationEvent');
 const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../utils/gamification');
 const socketHandlers = require('../sockets/socketHandlers');
-const { invalidateStudentAnalyticsCache } = require('./analyticsController');
+const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+const { evaluatePendingSubmissionsWithSaruAI } = require('./gradeController');
 const { validateTaskSubmissionPayload } = require('../utils/submissionValidation');
 const { formatClusterBTaskTitle } = require('../utils/saruWorkloadEngine');
+const { evaluateTaskSubmissionWithSaruAI, computeTaskRewardTargets } = require('../utils/saruAutoReviewer');
 
 // @desc    Submit a task
 // @route   POST /api/submissions
@@ -100,64 +102,121 @@ const submitTask = async (req, res) => {
       }
     }
 
-    // Calculate 10x coins & 15x XP per effective mark after deducting late penalty (1 mark per hour delay)
     const effectiveTaskTitle = studentAllocRecord
       ? (studentAllocRecord.taskTitleSnapshot || formatClusterBTaskTitle(task.title, studentAllocRecord.approvedWorkloadPercent))
       : task.title;
     const taskMarks = (task.maxMarks !== undefined && Number(task.maxMarks) > 0) ? Number(task.maxMarks) : 10;
-    const effectiveMarks = Math.max(0, taskMarks - latePenalty);
-    const coinsToAward = Math.round(effectiveMarks * 10);
-    const xpToAward = Math.round(effectiveMarks * 15);
-    const coinReason = latePenalty > 0
-      ? `Task Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks after -${latePenalty} late penalty)`
-      : `Task Submission: "${effectiveTaskTitle}" (${taskMarks} marks)`;
+
+    // SaRu AI automatic review & grading immediately upon submission
+    const saruReview = evaluateTaskSubmissionWithSaruAI({
+      task,
+      submission: {
+        submissionType,
+        textContent,
+        linkUrl,
+        githubLink,
+        liveLink,
+        fileUrl,
+        remarks,
+        submittedLinks: submittedLinks || []
+      },
+      effectiveTaskTitle,
+      latePenalty,
+      delayHours
+    });
+    const effectiveMarks = saruReview.finalMarks;
+    const { targetCoins, targetXP } = computeTaskRewardTargets({
+      task,
+      rawMarks: saruReview.rawMarks,
+      finalMarks: saruReview.finalMarks
+    });
+
+    const awardDeltaRewardsForUser = async ({ priorCoins = 0, priorXP = 0 }) => {
+      const deltaCoins = Math.max(0, targetCoins - priorCoins);
+      const deltaXP = Math.max(0, targetXP - priorXP);
+      if (deltaCoins <= 0 && deltaXP <= 0) {
+        return { deltaCoins: 0, deltaXP: 0 };
+      }
+
+      const coinReason = latePenalty > 0
+        ? `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks after -${latePenalty} late penalty)`
+        : `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks)`;
+
+      let givenCoins = 0;
+      let givenXP = 0;
+      const studentUser = await User.findById(req.user._id);
+      if (!studentUser) return { deltaCoins: 0, deltaXP: 0 };
+
+      if (deltaCoins > 0) {
+        givenCoins = awardCoinsWithCap(studentUser, deltaCoins, coinReason, true);
+      }
+      if (deltaXP > 0) {
+        const xpRes = awardXPWithCap(studentUser, deltaXP, coinReason, true);
+        givenXP = xpRes.actual || 0;
+      }
+      checkAndAwardBadges(studentUser);
+      await studentUser.save();
+
+      await GamificationEvent.create({
+        userId: studentUser._id,
+        eventType: 'coins_earned',
+        coinsChange: givenCoins,
+        xpChange: givenXP,
+        reason: coinReason,
+        metadata: {
+          taskId: task._id,
+          taskTitle: effectiveTaskTitle,
+          maxMarks: taskMarks,
+          rawMarks: saruReview.rawMarks,
+          effectiveMarks,
+          latePenalty,
+          coinsAwarded: givenCoins,
+          xpAwarded: givenXP
+        }
+      });
+
+      try {
+        socketHandlers.emitToUser(studentUser._id.toString(), 'coins-received', {
+          sender: { name: 'SaRu AI Review' },
+          amount: givenCoins,
+          xpAmount: givenXP,
+          newCoins: studentUser.coins,
+          reason: latePenalty > 0
+            ? `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins & +${givenXP} XP.`
+            : `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins & +${givenXP} XP!`
+        });
+      } catch (sockErr) {
+        console.warn('Real-time coins-received socket warning:', sockErr.message);
+      }
+
+      return { deltaCoins: givenCoins, deltaXP: givenXP };
+    };
+
+    const emitSaruGradedNotification = (gradeDoc, subId, coinsGiven, xpGiven) => {
+      try {
+        socketHandlers.emitToUser(String(req.user._id), 'task-graded', {
+          gradeId: gradeDoc?._id || null,
+          submissionId: subId,
+          taskId: task._id,
+          title: effectiveTaskTitle,
+          marksObtained: gradeDoc.marksObtained,
+          maxMarks: taskMarks,
+          coinsAwarded: coinsGiven,
+          xpAwarded: xpGiven,
+          gradedBy: 'SaRu AI',
+          reviewedAt: gradeDoc.reviewedAt || submitTime
+        });
+      } catch (sockErr) {
+        console.warn('Real-time SaRu AI task-graded notification warning:', sockErr.message);
+      }
+    };
 
     if (submissionExists) {
       if (submissionExists.status === 'resubmit') {
-        let coinsGivenOnResubmit = 0;
-        let xpGivenOnResubmit = 0;
-        // If not previously awarded rewards for this task, award now
-        if (!submissionExists.coinsAwarded && !submissionExists.xpAwarded && (coinsToAward > 0 || xpToAward > 0)) {
-          const studentUser = await User.findById(req.user._id);
-          if (studentUser) {
-            if (coinsToAward > 0) {
-              coinsGivenOnResubmit = awardCoinsWithCap(studentUser, coinsToAward, coinReason, true);
-            }
-            if (xpToAward > 0) {
-              const xpRes = awardXPWithCap(studentUser, xpToAward, coinReason, true);
-              xpGivenOnResubmit = xpRes.actual || 0;
-            }
-            checkAndAwardBadges(studentUser);
-            await studentUser.save();
+        const priorCoins = submissionExists.coinsAwarded || 0;
+        const priorXP = submissionExists.xpAwarded || 0;
+        const { deltaCoins, deltaXP } = await awardDeltaRewardsForUser({ priorCoins, priorXP });
 
-            await GamificationEvent.create({
-              userId: studentUser._id,
-              eventType: 'coins_earned',
-              coinsChange: coinsGivenOnResubmit,
-              xpChange: xpGivenOnResubmit,
-              reason: coinReason,
-              metadata: { taskId: task._id, taskTitle: effectiveTaskTitle, maxMarks: taskMarks, effectiveMarks, latePenalty, coinsAwarded: coinsGivenOnResubmit, xpAwarded: xpGivenOnResubmit }
-            });
-
-            try {
-              socketHandlers.emitToUser(studentUser._id.toString(), 'coins-received', {
-                sender: { name: 'SRSMS Tasks' },
-                amount: coinsGivenOnResubmit,
-                xpAmount: xpGivenOnResubmit,
-                newCoins: studentUser.coins,
-                reason: latePenalty > 0
-                  ? `Earned +${coinsGivenOnResubmit} coins & +${xpGivenOnResubmit} XP for submitting "${effectiveTaskTitle}" late (-${latePenalty} mark penalty).`
-                  : `Earned +${coinsGivenOnResubmit} coins & +${xpGivenOnResubmit} XP for submitting "${effectiveTaskTitle}"!`
-              });
-            } catch (sockErr) {
-              console.warn('Real-time coins-received socket warning:', sockErr.message);
-            }
-          }
-          submissionExists.coinsAwarded = coinsGivenOnResubmit;
-          submissionExists.xpAwarded = xpGivenOnResubmit;
-        }
-
-        // Update existing submission
         submissionExists.submissionType = submissionType;
         submissionExists.textContent = textContent;
         if (fileUrl) submissionExists.fileUrl = fileUrl;
@@ -166,19 +225,47 @@ const submitTask = async (req, res) => {
         submissionExists.liveLink = liveLink;
         submissionExists.remarks = remarks;
         submissionExists.submittedLinks = submittedLinks || [];
-        submissionExists.status = 'submitted'; // Reset status back to submitted
+        submissionExists.status = 'graded';
         submissionExists.submittedAt = submitTime;
         submissionExists.isLate = isLate;
         submissionExists.delayHours = delayHours;
         submissionExists.latePenalty = latePenalty;
-        
+        submissionExists.coinsAwarded = priorCoins + deltaCoins;
+        submissionExists.xpAwarded = priorXP + deltaXP;
+
         await submissionExists.save();
+
+        const gradeDoc = await Grade.findOneAndUpdate(
+          { submissionId: submissionExists._id },
+          {
+            submissionId: submissionExists._id,
+            marksObtained: saruReview.finalMarks,
+            rawMarks: saruReview.rawMarks,
+            latePenalty,
+            delayHours,
+            feedback: saruReview.feedback,
+            reviewedBy: task.createdBy || req.user._id,
+            evaluationSource: 'saru_ai',
+            evaluatedByName: 'SaRu AI',
+            reviewedAt: submitTime
+          },
+          { upsert: true, returnDocument: 'after' }
+        );
+
         invalidateStudentAnalyticsCache(req.user._id);
+        invalidateLeaderboardCache(task.batchId);
+        emitSaruGradedNotification(gradeDoc, submissionExists._id, deltaCoins, deltaXP);
+
         return res.status(200).json({
           ...submissionExists.toObject(),
-          coinsAwarded: coinsGivenOnResubmit || submissionExists.coinsAwarded || 0,
-          xpAwarded: xpGivenOnResubmit || submissionExists.xpAwarded || 0,
+          grade: gradeDoc,
+          saruReview,
+          coinsAwarded: deltaCoins,
+          xpAwarded: deltaXP,
+          totalCoinsAwarded: submissionExists.coinsAwarded,
+          totalXpAwarded: submissionExists.xpAwarded,
           effectiveMarks,
+          rawMarks: saruReview.rawMarks,
           latePenalty,
           taskMarks
         });
@@ -187,55 +274,7 @@ const submitTask = async (req, res) => {
       }
     }
 
-    // Award 10x coins & 15x XP per effective mark into student's gamification balance
-    let actualCoinsAwarded = 0;
-    let actualXpAwarded = 0;
-    if (coinsToAward > 0 || xpToAward > 0) {
-      const studentUser = await User.findById(req.user._id);
-      if (studentUser) {
-        if (coinsToAward > 0) {
-          actualCoinsAwarded = awardCoinsWithCap(studentUser, coinsToAward, coinReason, true);
-        }
-        if (xpToAward > 0) {
-          const xpRes = awardXPWithCap(studentUser, xpToAward, coinReason, true);
-          actualXpAwarded = xpRes.actual || 0;
-        }
-        checkAndAwardBadges(studentUser);
-        await studentUser.save();
-
-        await GamificationEvent.create({
-          userId: studentUser._id,
-          eventType: 'coins_earned',
-          coinsChange: actualCoinsAwarded,
-          xpChange: actualXpAwarded,
-          reason: coinReason,
-          metadata: {
-            taskId: task._id,
-            taskTitle: effectiveTaskTitle,
-            maxMarks: taskMarks,
-            effectiveMarks,
-            latePenalty,
-            coinsAwarded: actualCoinsAwarded,
-            xpAwarded: actualXpAwarded
-          }
-        });
-
-        // Real-time socket notification to the student
-        try {
-          socketHandlers.emitToUser(studentUser._id.toString(), 'coins-received', {
-            sender: { name: 'SRSMS Tasks' },
-            amount: actualCoinsAwarded,
-            xpAmount: actualXpAwarded,
-            newCoins: studentUser.coins,
-            reason: latePenalty > 0
-              ? `Earned +${actualCoinsAwarded} coins & +${actualXpAwarded} XP for submitting "${effectiveTaskTitle}" late (-${latePenalty} mark penalty).`
-              : `Earned +${actualCoinsAwarded} coins & +${actualXpAwarded} XP for submitting "${effectiveTaskTitle}"!`
-          });
-        } catch (sockErr) {
-          console.warn('Real-time coins-received socket warning:', sockErr.message);
-        }
-      }
-    }
+    const { deltaCoins: actualCoinsAwarded, deltaXP: actualXpAwarded } = await awardDeltaRewardsForUser({ priorCoins: 0, priorXP: 0 });
 
     const submission = await Submission.create({
       taskId,
@@ -247,6 +286,7 @@ const submitTask = async (req, res) => {
       githubLink,
       liveLink,
       remarks,
+      status: 'graded',
       submittedAt: submitTime,
       isLate,
       delayHours,
@@ -256,13 +296,35 @@ const submitTask = async (req, res) => {
       xpAwarded: actualXpAwarded
     });
 
+    const gradeDoc = await Grade.findOneAndUpdate(
+      { submissionId: submission._id },
+      {
+        submissionId: submission._id,
+        marksObtained: saruReview.finalMarks,
+        rawMarks: saruReview.rawMarks,
+        latePenalty,
+        delayHours,
+        feedback: saruReview.feedback,
+        reviewedBy: task.createdBy || req.user._id,
+        evaluationSource: 'saru_ai',
+        evaluatedByName: 'SaRu AI',
+        reviewedAt: submitTime
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+
     invalidateStudentAnalyticsCache(req.user._id);
+    invalidateLeaderboardCache(task.batchId);
+    emitSaruGradedNotification(gradeDoc, submission._id, actualCoinsAwarded, actualXpAwarded);
 
     res.status(201).json({
       ...submission.toObject(),
+      grade: gradeDoc,
+      saruReview,
       coinsAwarded: actualCoinsAwarded,
       xpAwarded: actualXpAwarded,
       effectiveMarks,
+      rawMarks: saruReview.rawMarks,
       latePenalty,
       taskMarks
     });
@@ -299,7 +361,7 @@ const getSubmissions = async (req, res) => {
         .populate('taskId', 'title maxMarks dueDate')
         .populate('studentId', 'name email profileImage')
         .lean();
-      return res.json(ownSubs);
+      return res.json(ownSubs.filter((s) => Boolean(s.taskId)));
     }
 
     let scopedTaskIds = null;
@@ -366,6 +428,16 @@ const getSubmissions = async (req, res) => {
         ...(mTaskIds.length > 0 ? [{ taskId: { $in: mTaskIds } }] : []),
         ...(mStudentIds.length > 0 ? [{ studentId: { $in: mStudentIds } }] : [])
       ];
+    }
+
+    // Ensure any ungraded 'submitted' rows (e.g. from older deployed nodes) are automatically SaRu AI-graded before returning
+    try {
+      const hasPending = await Submission.exists({ status: 'submitted' });
+      if (hasPending) {
+        await evaluatePendingSubmissionsWithSaruAI({ reviewerUserId: req.user?._id, batchLimit: 100 });
+      }
+    } catch (autoErr) {
+      console.warn('Pending submission auto-grade warning:', autoErr.message);
     }
 
     const fetchWithPopulate = (q, sortSpec, maxRows = 0) => {
@@ -693,6 +765,8 @@ const submitCodingTask = async (req, res) => {
         delayHours,
         feedback: autoGrade.feedback,
         reviewedBy: task.createdBy || req.user._id,
+        evaluationSource: 'saru_ai',
+        evaluatedByName: 'SaRu AI',
         reviewedAt: new Date()
       },
       { upsert: true, returnDocument: 'after' }

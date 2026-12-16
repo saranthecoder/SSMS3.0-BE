@@ -5,8 +5,12 @@ const User = require('../models/User');
 const Cluster = require('../models/Cluster');
 const Enrollment = require('../models/Enrollment');
 const ClusterMembership = require('../models/ClusterMembership');
-const { filterTasksForStudentClusters, normalizeIdStr } = require('../utils/clusterHelper');
-const { computeLeetcodeDeadlines, evaluateLeetcodeSubmissionWindow } = require('../utils/leetcodeDeadlines');
+const { filterTasksForStudentClusters, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
+const {
+  computeLeetcodeDeadlines,
+  evaluateLeetcodeSubmissionWindow,
+  shouldPreserveCodingStreakAcrossGap
+} = require('../utils/leetcodeDeadlines');
 
 const resolveClusterAssignment = async (batchId, rawClusterId) => {
   if (!rawClusterId || rawClusterId === 'all' || rawClusterId === 'batch') {
@@ -45,8 +49,18 @@ const normalizeUrl = (url) => {
 // @access  Private/Admin
 const allocateProblem = async (req, res) => {
   try {
-    const { title, problemLink, batchId, scheduledAt, rewardDeadline: rawRewardDeadline, clusterId: rawClusterId } = req.body;
+    const {
+      title,
+      problemLink,
+      batchId,
+      scheduledAt,
+      rewardDeadline: rawRewardDeadline,
+      clusterId: rawClusterId,
+      optionalForClusterB: rawOptionalForClusterB
+    } = req.body;
     const { clusterId: resolvedClusterId, clusterNameSnapshot } = await resolveClusterAssignment(batchId, rawClusterId);
+    const allowOptionalB = !resolvedClusterId || resolveClusterTier(clusterNameSnapshot) === 'B';
+    const optionalForClusterB = allowOptionalB ? Boolean(rawOptionalForClusterB) : false;
 
     // Check duplicates within the same target scope (entire batch or this specific cluster)
     const dupQuery = resolvedClusterId
@@ -83,7 +97,8 @@ const allocateProblem = async (req, res) => {
       rewardDeadline
     } = computeLeetcodeDeadlines({
       scheduledAt,
-      rewardDeadline: rawRewardDeadline
+      rewardDeadline: rawRewardDeadline,
+      requireFutureSchedule: true
     });
 
     const problem = await Leetcode.create({
@@ -94,7 +109,8 @@ const allocateProblem = async (req, res) => {
       clusterNameSnapshot,
       deadline,
       rewardDeadline,
-      scheduledAt: resolvedScheduledAt
+      scheduledAt: resolvedScheduledAt,
+      optionalForClusterB
     });
 
     await problem.populate('clusterId', 'name color isDeleted');
@@ -142,9 +158,16 @@ const getActiveProblems = async (req, res) => {
         studentId: req.user._id,
         problemId: { $in: problemIds }
       }).lean(),
-      Enrollment.find({ studentId: req.user._id, status: 'approved' }).select('batchId clusterId').lean(),
+      Enrollment.find({ studentId: req.user._id, status: 'approved' })
+        .populate('clusterId', 'name workloadType')
+        .select('batchId clusterId clusterNameSnapshot')
+        .lean(),
       ClusterMembership.find({ studentId: req.user._id }).select('batchId clusterId joinedAt leftAt shiftReason').lean()
     ]);
+
+    const tierByBatch = new Map(
+      enrollments.map(e => [normalizeIdStr(e.batchId), resolveClusterTier(e.clusterId || e.clusterNameSnapshot || '')])
+    );
 
     const submittedProblemIds = submissions.map(s => s.problemId.toString());
     const visibleActiveProblems = filterTasksForStudentClusters({
@@ -159,11 +182,13 @@ const getActiveProblems = async (req, res) => {
     const result = visibleActiveProblems.map(p => {
       const isLocked = p.scheduledAt && new Date(p.scheduledAt) > nowDate;
       const effectiveRewardDeadline = p.rewardDeadline || p.deadline;
+      const studentTier = tierByBatch.get(normalizeIdStr(p.batchId)) || 'other';
       return {
         ...p,
         rewardDeadline: effectiveRewardDeadline,
         isRewardOpen: !isLocked && nowDate <= new Date(effectiveRewardDeadline),
         isSubmitted: submittedProblemIds.includes(p._id.toString()),
+        isOptionalForStudent: Boolean(p.optionalForClusterB && studentTier === 'B'),
         isLocked,
         problemLink: isLocked ? '#' : p.problemLink
       };
@@ -239,7 +264,35 @@ const submitSolution = async (req, res) => {
 
     const prevSolvedDate = user.lastSolvedDate || user.lastLeetcodeSubmissionDate;
     if (!isSameDay(prevSolvedDate, now)) {
-      if (prevSolvedDate && isYesterday(prevSolvedDate)) {
+      let preserveOptionalGap = false;
+      if (prevSolvedDate && !isYesterday(prevSolvedDate)) {
+        const stuEnrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
+          .populate('clusterId', 'name workloadType')
+          .select('batchId clusterId clusterNameSnapshot')
+          .lean();
+        const batchIds = stuEnrollments.map(e => e.batchId).filter(Boolean);
+        const tierByBatchMap = new Map(
+          stuEnrollments.map(e => [normalizeIdStr(e.batchId), resolveClusterTier(e.clusterId || e.clusterNameSnapshot || '')])
+        );
+        const [gapProblems, stuSubIds] = await Promise.all([
+          batchIds.length > 0
+            ? Leetcode.find({
+                batchId: { $in: batchIds },
+                deadline: { $gt: new Date(prevSolvedDate), $lt: now }
+              }).populate('clusterId', 'name workloadType').select('_id batchId clusterId clusterNameSnapshot deadline optionalForClusterB').lean()
+            : Promise.resolve([]),
+          LeetcodeSubmission.distinct('problemId', { studentId: req.user._id })
+        ]);
+        preserveOptionalGap = shouldPreserveCodingStreakAcrossGap({
+          prevSolvedDate,
+          now,
+          expiredProblems: gapProblems,
+          submittedProblemIds: stuSubIds,
+          tierByBatchMap
+        });
+      }
+
+      if (prevSolvedDate && (isYesterday(prevSolvedDate) || preserveOptionalGap)) {
         user.codingStreak = (user.codingStreak || 0) + 1;
       } else {
         user.codingStreak = 1;
@@ -360,12 +413,18 @@ const getBatchProblems = async (req, res) => {
 const getStudentLeetcodeHistory = async (req, res) => {
   try {
     const [enrollments, memberships] = await Promise.all([
-      Enrollment.find({ studentId: req.user._id, status: 'approved' }).select('batchId clusterId').lean(),
+      Enrollment.find({ studentId: req.user._id, status: 'approved' })
+        .populate('clusterId', 'name workloadType')
+        .select('batchId clusterId clusterNameSnapshot')
+        .lean(),
       ClusterMembership.find({ studentId: req.user._id }).select('batchId clusterId joinedAt leftAt shiftReason').lean()
     ]);
     const batchIds = enrollments.map(e => e.batchId);
     const activeClusterByBatch = new Map(
       enrollments.map(e => [normalizeIdStr(e.batchId), normalizeIdStr(e.clusterId)])
+    );
+    const activeTierByBatch = new Map(
+      enrollments.map(e => [normalizeIdStr(e.batchId), resolveClusterTier(e.clusterId || e.clusterNameSnapshot || '')])
     );
 
     // Find all problems for the student's batches (including scheduled ones)
@@ -414,6 +473,7 @@ const getStudentLeetcodeHistory = async (req, res) => {
         rewardDeadline: effectiveRewardDeadline,
         isRewardOpen: !isLocked && now <= new Date(effectiveRewardDeadline),
         isSubmitted: Boolean(sub),
+        isOptionalForStudent: Boolean(p.optionalForClusterB && (activeTierByBatch.get(pBatchStr) || 'other') === 'B'),
         solutionLink: sub ? sub.solutionLink : null,
         coinsAwarded: sub ? (sub.coinsAwarded || 0) : 0,
         xpAwarded: sub ? (sub.xpAwarded || 0) : 0,
@@ -435,7 +495,14 @@ const getStudentLeetcodeHistory = async (req, res) => {
 // @access  Private/Admin
 const updateProblem = async (req, res) => {
   try {
-    const { title, problemLink, scheduledAt, rewardDeadline: rawRewardDeadline, clusterId: rawClusterId } = req.body;
+    const {
+      title,
+      problemLink,
+      scheduledAt,
+      rewardDeadline: rawRewardDeadline,
+      clusterId: rawClusterId,
+      optionalForClusterB: rawOptionalForClusterB
+    } = req.body;
     
     const problem = await Leetcode.findById(req.params.id);
     if (!problem) {
@@ -481,8 +548,20 @@ const updateProblem = async (req, res) => {
       problem.clusterId = nextClusterId;
       problem.clusterNameSnapshot = nextClusterSnapshot;
     }
+    if (rawOptionalForClusterB !== undefined || rawClusterId !== undefined) {
+      const targetClusterId = rawClusterId !== undefined ? nextClusterId : problem.clusterId;
+      const targetSnapshot = rawClusterId !== undefined ? nextClusterSnapshot : (problem.clusterNameSnapshot || '');
+      const allowOptionalB = !targetClusterId || resolveClusterTier(targetSnapshot) === 'B';
+      const nextOpt = rawOptionalForClusterB !== undefined ? Boolean(rawOptionalForClusterB) : Boolean(problem.optionalForClusterB);
+      problem.optionalForClusterB = allowOptionalB ? nextOpt : false;
+    }
     
     if (scheduledAt !== undefined || rawRewardDeadline !== undefined) {
+      const prevSchedMs = problem.scheduledAt ? new Date(problem.scheduledAt).getTime() : null;
+      const nextSchedMs = scheduledAt !== undefined
+        ? (scheduledAt ? new Date(scheduledAt).getTime() : null)
+        : prevSchedMs;
+      const scheduleChangedToValue = Boolean(scheduledAt && nextSchedMs !== prevSchedMs);
       const baseNow = scheduledAt !== undefined
         ? new Date()
         : (problem.createdAt || new Date(new Date(problem.deadline).getTime() - 24 * 60 * 60 * 1000));
@@ -495,7 +574,8 @@ const updateProblem = async (req, res) => {
         rewardDeadline: rawRewardDeadline !== undefined
           ? rawRewardDeadline
           : (scheduledAt !== undefined ? null : problem.rewardDeadline),
-        now: baseNow
+        now: baseNow,
+        requireFutureSchedule: scheduleChangedToValue
       });
       problem.scheduledAt = resolvedScheduledAt;
       problem.deadline = deadline;

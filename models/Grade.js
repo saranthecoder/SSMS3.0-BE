@@ -31,6 +31,16 @@ const gradeSchema = new mongoose.Schema({
     ref: 'User',
     required: true
   },
+  evaluationSource: {
+    type: String,
+    enum: ['manual', 'saru_ai'],
+    default: 'manual'
+  },
+  evaluatedByName: {
+    type: String,
+    trim: true,
+    default: ''
+  },
   reviewedAt: {
     type: Date,
     default: Date.now

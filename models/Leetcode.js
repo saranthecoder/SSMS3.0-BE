@@ -38,6 +38,10 @@ const leetcodeSchema = new mongoose.Schema({
   },
   scheduledAt: {
     type: Date
+  },
+  optionalForClusterB: {
+    type: Boolean,
+    default: false
   }
 }, {
   timestamps: true

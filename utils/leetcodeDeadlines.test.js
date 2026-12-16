@@ -3,7 +3,9 @@ const assert = require('node:assert/strict');
 const {
   TWENTY_FOUR_HOURS_MS,
   computeLeetcodeDeadlines,
-  evaluateLeetcodeSubmissionWindow
+  evaluateLeetcodeSubmissionWindow,
+  selectLeetcodeStreakResetStudentIds,
+  shouldPreserveCodingStreakAcrossGap
 } = require('./leetcodeDeadlines');
 
 describe('computeLeetcodeDeadlines', () => {
@@ -51,6 +53,25 @@ describe('computeLeetcodeDeadlines', () => {
       () => computeLeetcodeDeadlines({ now, rewardDeadline: tooLate }),
       (err) => Boolean(err && err.message)
     );
+  });
+
+  it('rejects past scheduledAt when requireFutureSchedule is enabled', () => {
+    const now = new Date('2026-12-15T17:33:00.000Z');
+    assert.throws(
+      () => computeLeetcodeDeadlines({
+        now,
+        scheduledAt: '2026-12-14T23:30:00.000Z',
+        requireFutureSchedule: true
+      }),
+      (err) => err && err.statusCode === 400 && /future/i.test(err.message)
+    );
+
+    const validFuture = computeLeetcodeDeadlines({
+      now,
+      scheduledAt: '2026-12-15T23:30:00.000Z',
+      requireFutureSchedule: true
+    });
+    assert.equal(validFuture.scheduledAt.toISOString(), '2026-12-15T23:30:00.000Z');
   });
 });
 
@@ -116,5 +137,57 @@ describe('evaluateLeetcodeSubmissionWindow', () => {
     assert.equal(status.canSubmit, true);
     assert.equal(status.rewardEligible, true);
     assert.equal(status.streakEligible, true);
+  });
+});
+
+describe('Cluster B Optional LeetCode Streak Protection', () => {
+  it('exempts missing Cluster B students from streak reset when optionalForClusterB is true while still resetting Cluster A', () => {
+    const enrollments = [
+      { studentId: 'a1', clusterId: { name: 'Cluster A' } },
+      { studentId: 'a2', clusterId: { name: 'Cluster A' } },
+      { studentId: 'b1', clusterId: { name: 'Cluster B', workloadType: 'flexible' } },
+      { studentId: 'b2', clusterNameSnapshot: 'Cluster B' }
+    ];
+
+    const resetOptionalB = selectLeetcodeStreakResetStudentIds({
+      problem: { _id: 'p1', clusterId: null, optionalForClusterB: true },
+      enrollments,
+      submittedStudentIds: ['a1', 'b2']
+    });
+    assert.deepEqual(resetOptionalB, ['a2']);
+
+    const resetMandatoryAll = selectLeetcodeStreakResetStudentIds({
+      problem: { _id: 'p2', clusterId: null, optionalForClusterB: false },
+      enrollments,
+      submittedStudentIds: ['a1']
+    });
+    assert.deepEqual(resetMandatoryAll, ['a2', 'b1', 'b2']);
+  });
+
+  it('continues codingStreak across skipped days only when missed expired problems were optional for Cluster B', () => {
+    const day1 = new Date('2026-12-13T10:00:00.000Z');
+    const day2Deadline = new Date('2026-12-14T18:00:00.000Z');
+    const day3 = new Date('2026-12-15T10:00:00.000Z');
+    const tierByBatchMap = new Map([['batch1', 'B']]);
+
+    assert.equal(shouldPreserveCodingStreakAcrossGap({
+      prevSolvedDate: day1,
+      now: day3,
+      expiredProblems: [
+        { _id: 'optP', batchId: 'batch1', clusterId: null, optionalForClusterB: true, deadline: day2Deadline }
+      ],
+      submittedProblemIds: [],
+      tierByBatchMap
+    }), true);
+
+    assert.equal(shouldPreserveCodingStreakAcrossGap({
+      prevSolvedDate: day1,
+      now: day3,
+      expiredProblems: [
+        { _id: 'mandP', batchId: 'batch1', clusterId: null, optionalForClusterB: false, deadline: day2Deadline }
+      ],
+      submittedProblemIds: [],
+      tierByBatchMap
+    }), false);
   });
 });
