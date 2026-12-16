@@ -442,6 +442,17 @@ const assertStudentBankSpendAllowed = (user) => {
   return { allowed: true, message: '' };
 };
 
+const AUTO_DISCIPLINARY_FREEZE_REASON = 'Auto-frozen on Disciplinary Panel entry';
+const DISCIPLINARY_LEASE_TTL_MS = 45000;
+
+const isAutoDisciplinaryFreeze = (user) =>
+  Boolean(
+    user &&
+    user.role === 'student' &&
+    user.isBankFrozen &&
+    String(user.bankFrozenReason || '').trim() === AUTO_DISCIPLINARY_FREEZE_REASON
+  );
+
 const buildBankFreezeUpdate = ({ action = 'freeze', reason = '', actorId = null, now = new Date() } = {}) => {
   const isFreeze = action === 'freeze';
   const cleanReason = String(reason || '').trim();
@@ -467,6 +478,8 @@ module.exports = {
   BANK_BRANCH,
   SRST_TAX_RATE,
   SRST_TAX_LABEL,
+  AUTO_DISCIPLINARY_FREEZE_REASON,
+  DISCIPLINARY_LEASE_TTL_MS,
   computeStudentTransferSrstBreakdown,
   buildVirtualCardDetails,
   normalizeAccountNumber,
@@ -481,5 +494,6 @@ module.exports = {
   depositCoinsToMentorAccount,
   buildBankFrozenMessage,
   assertStudentBankSpendAllowed,
+  isAutoDisciplinaryFreeze,
   buildBankFreezeUpdate
 };

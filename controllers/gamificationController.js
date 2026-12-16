@@ -13,6 +13,7 @@ const {
 } = require('../utils/gamification');
 const { MYSTERY_BOX_PRICES, SPIN_TICKET_PRICE } = require('../utils/gamificationCatalog');
 const { recordBankTransaction, depositCoinsToAdminBank, buildBankFrozenMessage, assertStudentBankSpendAllowed } = require('../utils/bankHelper');
+const { reconcileStaleDisciplinaryFreezes } = require('./bankController');
 
 const getISTDateStr = (date = new Date()) => {
   const options = { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' };
@@ -31,6 +32,7 @@ const getGamificationStatus = async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     // Fail-safe: Award streak milestones retroactively or if skipped
     const { checkAndAwardStreakMilestones } = require('../utils/gamification');
@@ -118,6 +120,7 @@ const claimDailyLogin = async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const now = new Date();
 
@@ -244,6 +247,7 @@ const dailySpin = async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const now = new Date();
     const isFreeDailySpin = !isSameDay(user.lastDailySpinDate, now) || user.role === 'admin' || user.role === 'mentor';
@@ -363,6 +367,7 @@ const buySpinTicket = async (req, res) => {
     const qty = Math.min(10, Math.max(1, parseInt(req.body?.quantity, 10) || 1));
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const freezeCheck = assertStudentBankSpendAllowed(user);
     if (!freezeCheck.allowed) {
@@ -436,6 +441,7 @@ const openChestEndpoint = async (req, res) => {
     const { chestIndex } = req.body;
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const unopened = (user.treasureChests || []).filter(c => !c.opened);
     const idx = typeof chestIndex === 'number' ? chestIndex : 0;
@@ -555,6 +561,7 @@ const buyChestEndpoint = async (req, res) => {
     const { chestType } = req.body;
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const freezeCheck = assertStudentBankSpendAllowed(user);
     if (!freezeCheck.allowed) {
@@ -636,6 +643,7 @@ const getStreaks = async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     res.json({
       dailyLoginStreak: user.dailyLoginStreak || 0,
@@ -754,6 +762,7 @@ const unlockShopItem = async (req, res) => {
 
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const freezeCheck = assertStudentBankSpendAllowed(user);
     if (!freezeCheck.allowed) {
@@ -869,6 +878,7 @@ const equipItem = async (req, res) => {
     const { category, value } = req.body;
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const equipMap = {
       avatar: { field: 'equippedAvatar', unlockArray: 'unlockedAvatars' },
@@ -1174,6 +1184,7 @@ const claimMissionReward = async (req, res) => {
 
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const reward = mission.reward || {};
     const coinsAwarded = awardCoinsWithCap(user, reward.coins || 0, `Quest Reward: ${mission.title}`, true);
@@ -1311,6 +1322,7 @@ const getAchievements = async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const { badgesList, SECRET_ACHIEVEMENTS } = require('../utils/gamification');
 
@@ -1371,6 +1383,7 @@ const setCustomAvatar = async (req, res) => {
 
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     user.equippedAvatar = avatarUrl;
     await user.save();

@@ -494,14 +494,16 @@ const getSubmissionById = async (req, res) => {
 
     if (submission) {
       // Check if student is trying to view someone else's submission
-      if (req.user.role === 'student' && submission.studentId._id.toString() !== req.user._id.toString()) {
+      const ownerId = String(submission.studentId?._id || submission.studentId || '');
+      if (req.user.role === 'student' && ownerId !== String(req.user._id)) {
         return res.status(403).json({ message: 'Not authorized to view this submission' });
       }
       const grade = await Grade.findOne({ submissionId: submission._id })
         .populate('reviewedBy', 'name')
         .lean();
+      const plainSub = typeof submission.toObject === 'function' ? submission.toObject() : submission;
       res.json({
-        ...submission.toObject(),
+        ...plainSub,
         grade: grade || null
       });
     } else {

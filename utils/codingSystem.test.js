@@ -768,3 +768,75 @@ test('sealExecutionProofToken & verifyExecutionProofToken allow fast cross-serve
   const expiredToken = sealExecutionProofToken({ userId: 'stu_1', taskId: 'task_99', execDigest: digest, execRes, ttlMs: -100 });
   assert.equal(verifyExecutionProofToken(expiredToken, { userId: 'stu_1', taskId: 'task_99', execDigest: digest }), null);
 });
+
+test('getSubmissionById returns full coding submission files, test stats, SaRu AI review, and grade from lean query', async () => {
+  const Submission = require('../models/Submission');
+  const Grade = require('../models/Grade');
+  const { getSubmissionById } = require('../controllers/submissionController');
+
+  const origSubFindById = Submission.findById;
+  const origGradeFindOne = Grade.findOne;
+
+  try {
+    const leanSubmissionDoc = {
+      _id: 'sub_coding_1',
+      submissionType: 'coding',
+      status: 'graded',
+      textContent: 'public class Main { public static void main(String[] args) { System.out.println(5); } }',
+      taskId: { _id: 'task_1', title: 'Minimum of Two', maxMarks: 10 },
+      studentId: { _id: 'stu_1', name: 'Gaddam Chaithanya', email: 'g@example.com' },
+      codingResult: {
+        language: 'java',
+        entryFile: 'Main.java',
+        files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] args) { System.out.println(5); } }' }],
+        passedTestCases: 30,
+        totalTestCases: 30,
+        runtimeMs: 85,
+        saruComplexity: { timeComplexity: 'O(1)', spaceComplexity: 'O(1)', recommendation: 'Optimal' },
+        antiCheat: { keystrokeCount: 92, pasteBlockedCount: 0, runCount: 2 }
+      }
+    };
+
+    Submission.findById = () => ({
+      populate: () => ({
+        populate: () => ({
+          lean: async () => leanSubmissionDoc
+        })
+      })
+    });
+    Grade.findOne = () => ({
+      populate: () => ({
+        lean: async () => ({
+          _id: 'grade_1',
+          marksObtained: 10,
+          feedback: 'Optimal O(1) solution',
+          evaluationSource: 'saru_ai',
+          evaluatedByName: 'SaRu AI'
+        })
+      })
+    });
+
+    const res = {
+      statusCode: 200,
+      body: null,
+      status(c) {
+        this.statusCode = c;
+        return this;
+      },
+      json(b) {
+        this.body = b;
+        return this;
+      }
+    };
+
+    await getSubmissionById({ params: { id: 'sub_coding_1' }, user: { _id: 'mentor_1', role: 'mentor' } }, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.codingResult.passedTestCases, 30);
+    assert.equal(res.body.codingResult.totalTestCases, 30);
+    assert.equal(res.body.codingResult.files[0].filename, 'Main.java');
+    assert.equal(res.body.grade.marksObtained, 10);
+  } finally {
+    Submission.findById = origSubFindById;
+    Grade.findOne = origGradeFindOne;
+  }
+});

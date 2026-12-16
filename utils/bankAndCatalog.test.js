@@ -9,12 +9,18 @@ const {
   normalizeAccountNumber,
   normalizeIfscCode,
   computeStudentTransferSrstBreakdown,
-  buildBankFreezeUpdate
+  buildBankFreezeUpdate,
+  AUTO_DISCIPLINARY_FREEZE_REASON
 } = require('./bankHelper');
 const User = require('../models/User');
 const Batch = require('../models/Batch');
 const Enrollment = require('../models/Enrollment');
-const { freezeStudentBankAccounts } = require('../controllers/bankController');
+const DisciplinaryPanelSession = require('../models/DisciplinaryPanelSession');
+const {
+  freezeStudentBankAccounts,
+  handleDisciplinaryPanelPresence,
+  reconcileStaleDisciplinaryFreezes
+} = require('../controllers/bankController');
 const { SHOP_ITEMS, MYSTERY_BOX_PRICES, SPIN_TICKET_PRICE } = require('./gamificationCatalog');
 const { CHEST_TYPES, SPIN_WHEEL_SEGMENTS, openChest } = require('./gamification');
 
@@ -232,4 +238,130 @@ test('freezeStudentBankAccounts supports scope="all" for admin and mentor', asyn
   assert.equal(mentorRes.statusCode, 200);
   assert.equal(capturedFilters[1].role, 'student');
   assert.deepEqual(capturedFilters[1]._id, { $in: ['65f0a1b2c3d4e5f60718293a'] });
+});
+
+test('disciplinary panel presence auto-freezes on enter and auto-unfreezes on leave or expired lease without touching manual freezes', async () => {
+  const origUserFind = User.find;
+  const origUserUpdateMany = User.updateMany;
+  const origSessionDeleteMany = DisciplinaryPanelSession.deleteMany;
+  const origSessionFindOneAndUpdate = DisciplinaryPanelSession.findOneAndUpdate;
+  const origSessionDeleteOne = DisciplinaryPanelSession.deleteOne;
+  const origSessionCountDocuments = DisciplinaryPanelSession.countDocuments;
+  const origSessionExists = DisciplinaryPanelSession.exists;
+
+  try {
+    const activeSessions = new Set();
+    let lastUnfreezeFilter = null;
+    let freezeUpdatesCount = 0;
+
+    DisciplinaryPanelSession.deleteMany = async () => ({ deletedCount: 0 });
+    DisciplinaryPanelSession.findOneAndUpdate = async (filter) => {
+      activeSessions.add(filter.sessionKey);
+      return { sessionKey: filter.sessionKey };
+    };
+    DisciplinaryPanelSession.deleteOne = async (filter) => {
+      activeSessions.delete(filter.sessionKey);
+      return { deletedCount: 1 };
+    };
+    DisciplinaryPanelSession.countDocuments = async () => activeSessions.size;
+    DisciplinaryPanelSession.exists = async () => (activeSessions.size > 0 ? { _id: 's1' } : null);
+
+    let mockStudents = [
+      { _id: 'stu1', role: 'student', isBankFrozen: false, bankFrozenReason: '' },
+      { _id: 'stu2', role: 'student', isBankFrozen: true, bankFrozenReason: 'Manual hold' }
+    ];
+
+    User.find = (filter) => ({
+      select: () => ({
+        lean: async () => {
+          if (filter.bankFrozenReason === AUTO_DISCIPLINARY_FREEZE_REASON) {
+            return mockStudents.filter((s) => s.isBankFrozen && s.bankFrozenReason === AUTO_DISCIPLINARY_FREEZE_REASON);
+          }
+          return mockStudents.filter((s) => !s.isBankFrozen);
+        }
+      })
+    });
+    User.updateMany = async (filter, update) => {
+      if (filter.bankFrozenReason === AUTO_DISCIPLINARY_FREEZE_REASON) {
+        lastUnfreezeFilter = filter;
+        let mod = 0;
+        mockStudents = mockStudents.map((s) => {
+          if (s.isBankFrozen && s.bankFrozenReason === AUTO_DISCIPLINARY_FREEZE_REASON) {
+            mod += 1;
+            return { ...s, ...update.$set };
+          }
+          return s;
+        });
+        return { modifiedCount: mod };
+      }
+      freezeUpdatesCount += 1;
+      mockStudents = mockStudents.map((s) => (filter._id.$in.includes(s._id) ? { ...s, ...update.$set } : s));
+      return { modifiedCount: filter._id.$in.length };
+    };
+
+    const makeRes = () => {
+      const out = { statusCode: 200, body: null };
+      out.status = (c) => {
+        out.statusCode = c;
+        return out;
+      };
+      out.json = (b) => {
+        out.body = b;
+        return out;
+      };
+      return out;
+    };
+
+    // 1. Admin enters Disciplinary -> auto-freezes stu1, keeps manual stu2 intact
+    const enterRes = makeRes();
+    await handleDisciplinaryPanelPresence(
+      { user: { _id: 'adm1', role: 'admin' }, body: { action: 'enter', sessionId: 'sess_1' } },
+      enterRes
+    );
+    assert.equal(enterRes.statusCode, 200);
+    assert.equal(enterRes.body.updatedCount, 1);
+    assert.equal(mockStudents[0].isBankFrozen, true);
+    assert.equal(mockStudents[0].bankFrozenReason, AUTO_DISCIPLINARY_FREEZE_REASON);
+
+    // 2. While session is active, reconcile keeps stu1 frozen
+    await reconcileStaleDisciplinaryFreezes({ userDoc: mockStudents[0] });
+    assert.equal(mockStudents[0].isBankFrozen, true);
+
+    // 3. Heartbeat refreshes lease without redundant freeze update
+    const hbRes = makeRes();
+    await handleDisciplinaryPanelPresence(
+      { user: { _id: 'adm1', role: 'admin' }, body: { action: 'heartbeat', sessionId: 'sess_1' } },
+      hbRes
+    );
+    assert.equal(hbRes.statusCode, 200);
+    assert.equal(freezeUpdatesCount, 1);
+
+    // 4. Admin leaves Disciplinary -> auto-unfreezes stu1, preserves manual hold on stu2
+    const leaveRes = makeRes();
+    await handleDisciplinaryPanelPresence(
+      { user: { _id: 'adm1', role: 'admin' }, body: { action: 'leave', sessionId: 'sess_1' } },
+      leaveRes
+    );
+    assert.equal(leaveRes.statusCode, 200);
+    assert.equal(leaveRes.body.unfrozenCount, 1);
+    assert.equal(lastUnfreezeFilter.bankFrozenReason, AUTO_DISCIPLINARY_FREEZE_REASON);
+    assert.equal(mockStudents[0].isBankFrozen, false);
+    assert.equal(mockStudents[1].isBankFrozen, true);
+    assert.equal(mockStudents[1].bankFrozenReason, 'Manual hold');
+
+    // 5. Simulate abrupt crash (stale auto-frozen student while 0 active leases) -> reconcile clears it automatically
+    const staleStudent = { _id: 'stu1', role: 'student', isBankFrozen: true, bankFrozenReason: AUTO_DISCIPLINARY_FREEZE_REASON };
+    mockStudents[0] = staleStudent;
+    await reconcileStaleDisciplinaryFreezes({ userDoc: staleStudent });
+    assert.equal(staleStudent.isBankFrozen, false);
+    assert.equal(staleStudent.bankFrozenReason, '');
+  } finally {
+    User.find = origUserFind;
+    User.updateMany = origUserUpdateMany;
+    DisciplinaryPanelSession.deleteMany = origSessionDeleteMany;
+    DisciplinaryPanelSession.findOneAndUpdate = origSessionFindOneAndUpdate;
+    DisciplinaryPanelSession.deleteOne = origSessionDeleteOne;
+    DisciplinaryPanelSession.countDocuments = origSessionCountDocuments;
+    DisciplinaryPanelSession.exists = origSessionExists;
+  }
 });

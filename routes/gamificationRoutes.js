@@ -34,7 +34,8 @@ const {
   getMentorTreasury,
   getTreasuryStudents,
   sendTreasuryRewards,
-  freezeStudentBankAccounts
+  freezeStudentBankAccounts,
+  handleDisciplinaryPanelPresence
 } = require('../controllers/bankController');
 
 // Status & Profile
@@ -54,6 +55,7 @@ router.get('/bank/mentor-treasury', protect, mentorOrAdmin, getMentorTreasury);
 router.get('/bank/treasury-students', protect, mentorOrAdmin, getTreasuryStudents);
 router.post('/bank/send-rewards', protect, mentorOrAdmin, sendTreasuryRewards);
 router.post('/bank/freeze', protect, mentorOrAdmin, freezeStudentBankAccounts);
+router.post('/bank/disciplinary-presence', protect, mentorOrAdmin, handleDisciplinaryPanelPresence);
 
 // Daily Systems
 router.post('/daily-login', protect, claimDailyLogin);

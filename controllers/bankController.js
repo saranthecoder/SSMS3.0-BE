@@ -5,11 +5,14 @@ const Cluster = require('../models/Cluster');
 const Enrollment = require('../models/Enrollment');
 const BankTransaction = require('../models/BankTransaction');
 const GamificationEvent = require('../models/GamificationEvent');
+const DisciplinaryPanelSession = require('../models/DisciplinaryPanelSession');
 const { invalidateUserCache } = require('../middleware/authMiddleware');
 const socketHandlers = require('../sockets/socketHandlers');
 const {
   BANK_IFSC,
   SRST_TAX_LABEL,
+  AUTO_DISCIPLINARY_FREEZE_REASON,
+  DISCIPLINARY_LEASE_TTL_MS,
   computeStudentTransferSrstBreakdown,
   buildVirtualCardDetails,
   resolveRecipientByBankAccount,
@@ -18,6 +21,7 @@ const {
   depositCoinsToMentorAccount,
   buildBankFrozenMessage,
   assertStudentBankSpendAllowed,
+  isAutoDisciplinaryFreeze,
   buildBankFreezeUpdate
 } = require('../utils/bankHelper');
 
@@ -45,6 +49,69 @@ const mapLegacyEventToBankRow = (ev) => {
   };
 };
 
+const emitBankFreezeUpdates = (targetIds, { isFreeze, reason = '', frozenAt = null }) => {
+  if (!Array.isArray(targetIds) || targetIds.length === 0) return;
+  try {
+    const payload = {
+      isBankFrozen: Boolean(isFreeze),
+      bankFrozenReason: reason,
+      bankFrozenAt: frozenAt
+    };
+    if (typeof socketHandlers.emitToUsers === 'function') {
+      socketHandlers.emitToUsers(targetIds, 'bank-freeze-updated', payload);
+    } else {
+      for (const sid of targetIds) {
+        socketHandlers.emitToUser(sid, 'bank-freeze-updated', payload);
+      }
+    }
+  } catch {}
+};
+
+const clearAllAutoDisciplinaryFreezes = async () => {
+  const autoFilter = {
+    role: 'student',
+    isBankFrozen: true,
+    bankFrozenReason: AUTO_DISCIPLINARY_FREEZE_REASON
+  };
+  const staleDocs = await User.find(autoFilter).select('_id').lean();
+  const staleIds = staleDocs.map((d) => String(d._id));
+  if (staleIds.length === 0) return 0;
+
+  const updateDoc = buildBankFreezeUpdate({ action: 'unfreeze' });
+  const result = await User.updateMany(autoFilter, { $set: updateDoc });
+  for (const sid of staleIds) {
+    invalidateUserCache(sid);
+  }
+  emitBankFreezeUpdates(staleIds, { isFreeze: false, reason: '', frozenAt: null });
+  return result.modifiedCount ?? staleIds.length;
+};
+
+/**
+ * Self-healing guard: if a student (or list query) sees an "Auto-frozen on Disciplinary Panel entry"
+ * lock while no Mentor/Admin currently holds an active Disciplinary Panel session, unfreeze immediately.
+ * Never alters manual freezes set individually by a Mentor or Admin.
+ */
+const reconcileStaleDisciplinaryFreezes = async ({ userDoc = null, force = false } = {}) => {
+  if (!force && userDoc && !isAutoDisciplinaryFreeze(userDoc)) {
+    return userDoc;
+  }
+
+  const now = new Date();
+  await DisciplinaryPanelSession.deleteMany({ expiresAt: { $lte: now } }).catch(() => {});
+  const hasActiveSession = await DisciplinaryPanelSession.exists({ expiresAt: { $gt: now } });
+  if (hasActiveSession) {
+    return userDoc;
+  }
+
+  await clearAllAutoDisciplinaryFreezes();
+  if (userDoc && isAutoDisciplinaryFreeze(userDoc)) {
+    userDoc.isBankFrozen = false;
+    userDoc.bankFrozenReason = '';
+    userDoc.bankFrozenAt = null;
+  }
+  return userDoc;
+};
+
 // @desc    Get SR Bank of India Virtual Card, Vault, and Transactions for logged-in user
 // @route   GET /api/gamification/bank
 // @access  Private
@@ -54,6 +121,7 @@ const getBankAccount = async (req, res) => {
       .select('name rollNumber email role coins bankVaultBalance points level league isBankFrozen bankFrozenReason bankFrozenAt')
       .lean();
     if (!user) return res.status(404).json({ message: 'Account not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
     const limit = Math.min(100, Math.max(10, parseInt(req.query.limit, 10) || 60));
 
@@ -152,6 +220,7 @@ const manageVaultBalance = async (req, res) => {
 
     const actor = await User.findById(req.user._id).select('role isBankFrozen bankFrozenReason').lean();
     if (!actor) return res.status(404).json({ message: 'Account not found.' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: actor });
     const freezeCheck = assertStudentBankSpendAllowed(actor);
     if (!freezeCheck.allowed) {
       return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
@@ -306,6 +375,7 @@ const transferBankCoins = async (req, res) => {
     if (!senderDoc) {
       return res.status(404).json({ message: 'Sender account not found.' });
     }
+    await reconcileStaleDisciplinaryFreezes({ userDoc: senderDoc });
     const freezeCheck = assertStudentBankSpendAllowed(senderDoc);
     if (!freezeCheck.allowed) {
       return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
@@ -617,6 +687,8 @@ const getTreasuryStudents = async (req, res) => {
   try {
     const isAdmin = req.user.role === 'admin';
     const { batchId } = req.query;
+
+    await reconcileStaleDisciplinaryFreezes({ force: true });
 
     const batchQuery = isAdmin
       ? {}
@@ -944,20 +1016,11 @@ const freezeStudentBankAccounts = async (req, res) => {
     for (const sid of targetIds) {
       invalidateUserCache(sid);
     }
-    try {
-      const payload = {
-        isBankFrozen: isFreeze,
-        bankFrozenReason: updateDoc.bankFrozenReason,
-        bankFrozenAt: updateDoc.bankFrozenAt
-      };
-      if (typeof socketHandlers.emitToUsers === 'function') {
-        socketHandlers.emitToUsers(targetIds, 'bank-freeze-updated', payload);
-      } else {
-        for (const sid of targetIds) {
-          socketHandlers.emitToUser(sid, 'bank-freeze-updated', payload);
-        }
-      }
-    } catch {}
+    emitBankFreezeUpdates(targetIds, {
+      isFreeze,
+      reason: updateDoc.bankFrozenReason,
+      frozenAt: updateDoc.bankFrozenAt
+    });
 
     const updatedCount = result.modifiedCount ?? result.matchedCount ?? targetIds.length;
     res.json({
@@ -974,6 +1037,100 @@ const freezeStudentBankAccounts = async (req, res) => {
   }
 };
 
+// @desc    Track Admin/Mentor presence in Disciplinary Panel so auto-freeze ONLY applies while panel is open
+// @route   POST /api/gamification/bank/disciplinary-presence
+// @access  Private (Mentor/Admin)
+const handleDisciplinaryPanelPresence = async (req, res) => {
+  try {
+    const { action = 'enter', sessionId = '', batchId = '' } = req.body || {};
+    if (!['enter', 'heartbeat', 'leave'].includes(action)) {
+      return res.status(400).json({ message: 'Action must be "enter", "heartbeat", or "leave".' });
+    }
+    const sessionKey = String(sessionId || '').trim().slice(0, 120);
+    if (!sessionKey) {
+      return res.status(400).json({ message: 'sessionId is required.' });
+    }
+
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + DISCIPLINARY_LEASE_TTL_MS);
+    await DisciplinaryPanelSession.deleteMany({ expiresAt: { $lte: now } }).catch(() => {});
+
+    if (action === 'leave') {
+      await DisciplinaryPanelSession.deleteOne({ sessionKey });
+      const remainingActive = await DisciplinaryPanelSession.countDocuments({ expiresAt: { $gt: now } });
+      let unfrozenCount = 0;
+      if (remainingActive === 0) {
+        unfrozenCount = await clearAllAutoDisciplinaryFreezes();
+      }
+      return res.json({
+        success: true,
+        action: 'leave',
+        remainingActive,
+        unfrozenCount
+      });
+    }
+
+    await DisciplinaryPanelSession.findOneAndUpdate(
+      { sessionKey },
+      { $set: { sessionKey, staffId: req.user._id, expiresAt } },
+      { upsert: true }
+    );
+
+    if (action === 'heartbeat') {
+      return res.json({ success: true, action: 'heartbeat', expiresAt });
+    }
+
+    // action === 'enter': auto-freeze eligible unfrozen student accounts while Disciplinary Panel is open
+    const { status, message, targetIds } = await resolveAuthorizedFreezeTargets({
+      reqUser: req.user,
+      studentIds: [],
+      isAllScope: true,
+      batchId,
+      isFreeze: true
+    });
+    if (status) {
+      return res.status(status).json({ message });
+    }
+
+    if (targetIds.length === 0) {
+      return res.json({
+        success: true,
+        action: 'enter',
+        updatedCount: 0,
+        expiresAt
+      });
+    }
+
+    const updateDoc = buildBankFreezeUpdate({
+      action: 'freeze',
+      reason: AUTO_DISCIPLINARY_FREEZE_REASON,
+      actorId: req.user._id,
+      now
+    });
+    const result = await User.updateMany(
+      { _id: { $in: targetIds }, role: 'student' },
+      { $set: updateDoc }
+    );
+    for (const sid of targetIds) {
+      invalidateUserCache(sid);
+    }
+    emitBankFreezeUpdates(targetIds, {
+      isFreeze: true,
+      reason: updateDoc.bankFrozenReason,
+      frozenAt: updateDoc.bankFrozenAt
+    });
+
+    return res.json({
+      success: true,
+      action: 'enter',
+      updatedCount: result.modifiedCount ?? result.matchedCount ?? targetIds.length,
+      expiresAt
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getBankAccount,
   manageVaultBalance,
@@ -983,5 +1140,7 @@ module.exports = {
   getMentorTreasury,
   getTreasuryStudents,
   sendTreasuryRewards,
-  freezeStudentBankAccounts
+  freezeStudentBankAccounts,
+  handleDisciplinaryPanelPresence,
+  reconcileStaleDisciplinaryFreezes
 };
