@@ -10,8 +10,35 @@ const SocketBroadcast = require('../models/SocketBroadcast');
 const { INSTANCE_ID } = require('../utils/distributedJobRunner');
 
 const activeConnections = {}; // Map of userId -> Set of socket.ids
+const recentPresenceEmitAt = new Map(); // Coalesces rapid reconnect presence broadcasts
+const PRESENCE_COOLDOWN_MS = 5000;
 let ioInstance = null;
 let changeStreamActive = false;
+
+const emitLocalToUser = (userId, event, data) => {
+  const uIdStr = userId?.toString();
+  if (!ioInstance || !uIdStr || !activeConnections[uIdStr]) return false;
+  for (const socketId of activeConnections[uIdStr]) {
+    ioInstance.to(socketId).emit(event, data);
+  }
+  return true;
+};
+
+const shouldBroadcastPresence = (userId, isOnline) => {
+  const uIdStr = String(userId || '');
+  if (!uIdStr) return false;
+  const now = Date.now();
+  const prev = recentPresenceEmitAt.get(uIdStr);
+  if (prev && prev.isOnline === isOnline && (now - prev.at) < PRESENCE_COOLDOWN_MS) {
+    return false;
+  }
+  if (recentPresenceEmitAt.size >= 2500) {
+    const oldest = recentPresenceEmitAt.keys().next().value;
+    recentPresenceEmitAt.delete(oldest);
+  }
+  recentPresenceEmitAt.set(uIdStr, { isOnline, at: now });
+  return true;
+};
 
 /**
  * Initializes cross-instance event propagation bridge using MongoDB Change Streams.
@@ -30,10 +57,10 @@ const initCrossInstanceBridge = (io) => {
         if (sourceInstance === INSTANCE_ID) return; // Ignore events originated on this instance
 
         if (type === 'to_user') {
-          if (activeConnections[target]) {
-            for (const socketId of activeConnections[target]) {
-              io.to(socketId).emit(event, data);
-            }
+          emitLocalToUser(target, event, data);
+        } else if (type === 'to_users' && data && Array.isArray(data.targetUserIds)) {
+          for (const uid of data.targetUserIds) {
+            emitLocalToUser(uid, event, data.payload);
           }
         } else if (type === 'to_room') {
           io.to(target).emit(event, data);
@@ -123,9 +150,11 @@ module.exports = (io) => {
       }
       activeConnections[userId].add(socket.id);
 
-      // Notify contacts that user is online
-      io.emit('user-online-status', { userId, isOnline: true });
-      module.exports.publishCrossInstance('broadcast', '', 'user-online-status', { userId, isOnline: true });
+      // Notify contacts that user is online (coalesced to prevent reconnect presence storms)
+      if (shouldBroadcastPresence(userId, true)) {
+        io.emit('user-online-status', { userId, isOnline: true });
+        module.exports.publishCrossInstance('broadcast', '', 'user-online-status', { userId, isOnline: true });
+      }
 
       // Deliver pending direct messages to this newly connected user
       Message.updateMany(
@@ -150,8 +179,10 @@ module.exports = (io) => {
         if (activeConnections[uId].size === 0) {
           delete activeConnections[uId];
           const lastSeenTime = new Date();
-          io.emit('user-online-status', { userId: uId, isOnline: false, lastSeen: lastSeenTime });
-          module.exports.publishCrossInstance('broadcast', '', 'user-online-status', { userId: uId, isOnline: false, lastSeen: lastSeenTime });
+          if (shouldBroadcastPresence(uId, false)) {
+            io.emit('user-online-status', { userId: uId, isOnline: false, lastSeen: lastSeenTime });
+            module.exports.publishCrossInstance('broadcast', '', 'user-online-status', { userId: uId, isOnline: false, lastSeen: lastSeenTime });
+          }
 
           // Persist lastSeen to User document
           try {
@@ -512,17 +543,38 @@ module.exports.emitToUser = (userId, event, data) => {
   const uIdStr = userId?.toString();
   if (!uIdStr) return false;
 
-  let deliveredLocally = false;
-  if (ioInstance && activeConnections[uIdStr]) {
-    for (const socketId of activeConnections[uIdStr]) {
-      ioInstance.to(socketId).emit(event, data);
-    }
-    deliveredLocally = true;
-  }
+  const deliveredLocally = emitLocalToUser(uIdStr, event, data);
 
   // Cross-instance propagation
   module.exports.publishCrossInstance('to_user', uIdStr, event, data);
   return deliveredLocally;
+};
+
+/**
+ * Emits the same event to many users across instances using one batched cross-instance broadcast record
+ * instead of N separate MongoDB inserts during bulk actions (e.g., Freeze All, Releases, Grade sweeps).
+ */
+module.exports.emitToUsers = (userIds = [], event, data) => {
+  const uniqueIds = [...new Set((Array.isArray(userIds) ? userIds : []).map((id) => id?.toString()).filter(Boolean))];
+  if (uniqueIds.length === 0) return 0;
+
+  let localHits = 0;
+  for (const uid of uniqueIds) {
+    if (emitLocalToUser(uid, event, data)) {
+      localHits += 1;
+    }
+  }
+
+  // Publish in bounded chunks so large batches stay well below MongoDB 16MB doc size
+  const CHUNK_SIZE = 500;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+    module.exports.publishCrossInstance('to_users', 'batch', event, {
+      targetUserIds: chunk,
+      payload: data
+    });
+  }
+  return localHits;
 };
 
 /**

@@ -18,6 +18,7 @@ const { awardCoinsWithCap, checkAndAwardBadges } = require('../utils/gamificatio
 const { getLeaderboardData, invalidateLeaderboardCache } = require('./analyticsController');
 const { isBatchMentorOrAdmin, normalizeIdStr } = require('../utils/clusterHelper');
 const { getPreviousDayISTDateStr } = require('../utils/checkinEligibility');
+const { coalesceCached, invalidateCachePrefix } = require('../utils/responseCache');
 const {
   buildDefaultPolicyTemplate,
   calculateWarningCoinPenalty,
@@ -67,17 +68,20 @@ const upgradeLegacyPolicyIfNeeded = async (policyDoc) => {
  * (seeding the global policy document cleanly on first access).
  */
 const resolveDisciplinaryPolicy = async (batchId = null) => {
-  if (batchId && batchId !== 'all') {
-    const batchPolicy = await DisciplinaryPolicy.findOne({ scopeKey: `batch_${batchId}` }).lean();
-    if (batchPolicy) return upgradeLegacyPolicyIfNeeded(batchPolicy);
-  }
+  const cacheKey = `disc_policy:${batchId && batchId !== 'all' ? String(batchId) : 'global'}`;
+  return coalesceCached(cacheKey, 20000, async () => {
+    if (batchId && batchId !== 'all') {
+      const batchPolicy = await DisciplinaryPolicy.findOne({ scopeKey: `batch_${batchId}` }).lean();
+      if (batchPolicy) return upgradeLegacyPolicyIfNeeded(batchPolicy);
+    }
 
-  let globalPolicy = await DisciplinaryPolicy.findOne({ scopeKey: 'global' }).lean();
-  if (!globalPolicy) {
-    const created = await DisciplinaryPolicy.create(buildDefaultPolicyTemplate());
-    globalPolicy = created.toObject();
-  }
-  return upgradeLegacyPolicyIfNeeded(globalPolicy);
+    let globalPolicy = await DisciplinaryPolicy.findOne({ scopeKey: 'global' }).lean();
+    if (!globalPolicy) {
+      const created = await DisciplinaryPolicy.create(buildDefaultPolicyTemplate());
+      globalPolicy = created.toObject();
+    }
+    return upgradeLegacyPolicyIfNeeded(globalPolicy);
+  });
 };
 
 /**
@@ -215,6 +219,8 @@ const updateDisciplinaryRules = async (req, res) => {
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     ).lean();
+
+    invalidateCachePrefix('disc_policy:');
 
     try {
       const socketHandlers = require('../sockets/socketHandlers');

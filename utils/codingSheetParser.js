@@ -1,4 +1,7 @@
-const { fetchGoogleSheetRows } = require('./quizSheetParser');
+const {
+  fetchGoogleSheetRows,
+  readDelimitedTextToRows
+} = require('./quizSheetParser');
 
 const ALLOWED_LANGUAGES = ['python', 'cpp', 'java', 'c', 'javascript'];
 const VALID_CATEGORIES = ['CW', 'HW', 'General', 'Project'];
@@ -336,27 +339,35 @@ function preprocessInputOutputBlocks(raw) {
   return pairs.length > 0 ? pairs.join(' ;; ') : raw;
 }
 
+const CODING_REQUIRED_HEADER_ALIASES = [
+  'title',
+  'problemtitle',
+  'questiontitle',
+  'name',
+  'tasktitle',
+  'description',
+  'problem',
+  'problemstatement',
+  'question',
+  'prompt',
+  'statement'
+];
+
 const parseCodingFromText = (rawText) => {
   if (!rawText || typeof rawText !== 'string' || !rawText.trim()) {
     throw new Error('Pasted sheet or CSV/TSV content is empty.');
   }
-  const xlsx = require('xlsx');
-  const normalized = rawText.replace(/\r\n/g, '\n').trim();
-  const firstNonEmptyLine = normalized.split('\n').find(l => l.trim()) || '';
-  const isTsv = firstNonEmptyLine.includes('\t');
-  const workbook = isTsv
-    ? xlsx.read(normalized, { type: 'string', FS: '\t', raw: true })
-    : xlsx.read(normalized, { type: 'string', raw: true });
-  const sheetName = workbook.SheetNames?.[0];
-  if (!sheetName) {
+  const rows = readDelimitedTextToRows(rawText, CODING_REQUIRED_HEADER_ALIASES);
+  if (!rows || rows.length === 0) {
     throw new Error('Could not read any rows from the pasted coding table.');
   }
-  const rows = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
   return parseCodingQuestionsFromRows(rows);
 };
 
 const parseCodingGoogleSheet = async (sheetUrl) => {
-  const rawRows = await fetchGoogleSheetRows(sheetUrl);
+  const rawRows = await fetchGoogleSheetRows(sheetUrl, {
+    requiredAliases: CODING_REQUIRED_HEADER_ALIASES
+  });
   return parseCodingQuestionsFromRows(rawRows);
 };
 

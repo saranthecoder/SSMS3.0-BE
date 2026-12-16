@@ -12,9 +12,10 @@ const connectDB = async () => {
     }
     const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017/lms';
     const conn = await mongoose.connect(uri, {
-      maxPoolSize: process.env.MONGO_MAX_POOL_SIZE ? parseInt(process.env.MONGO_MAX_POOL_SIZE) : 35,
-      minPoolSize: 2, // Keep warm IPv4 connections so bursts don't pay repeated handshake latency
-      maxIdleTimeMS: 60000, // Reclaim idle pool sockets after 60 seconds
+      maxPoolSize: process.env.MONGO_MAX_POOL_SIZE ? parseInt(process.env.MONGO_MAX_POOL_SIZE, 10) : 12,
+      minPoolSize: 1, // Keep a warm IPv4 connection without over-allocating Atlas sockets across 9 instances
+      maxIdleTimeMS: 30000, // Reclaim idle pool sockets after 30 seconds
+      waitQueueTimeoutMS: 8000, // Fail fast under pool saturation instead of hanging handlers
       family: 4, // Force IPv4 to prevent Node/macOS IPv6 handshake stalls against Atlas
       socketTimeoutMS: 45000,
       connectTimeoutMS: 10000,

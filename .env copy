@@ -1,0 +1,10 @@
+MONGODB_URI = mongodb+srv://saranthecodder:saransaran@cluster0.hz2ibvp.mongodb.net/lms
+NODE_ENV = development
+JWT_SECRET = supersecret_lms_jwt_key_12345
+BACKEND_URL = https://ssms3-0-be.onrender.com
+
+# Cloudinary Integration Credentials
+CLOUDINARY_CLOUD_NAME = in4u1rzu
+CLOUDINARY_API_KEY = 993955663698539
+CLOUDINARY_API_SECRET = x8G97JkoEi7wY6-iLMFSct30Zc0
+CLOUDINARY_URL = cloudinary://993955663698539:x8G97JkoEi7wY6-iLMFSct30Zc0@in4u1rzu

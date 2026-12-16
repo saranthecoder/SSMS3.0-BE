@@ -44,6 +44,10 @@ const { Server } = require('socket.io');
 const app = express();
 app.set('trust proxy', 1);
 const server = http.createServer(app);
+// Bound HTTP socket lifetimes & headers behind Render load balancer so stalled connections do not leak RAM/FDs
+server.keepAliveTimeout = 61000;
+server.headersTimeout = 65000;
+server.requestTimeout = 35000;
 
 // Socket.io setup
 const io = new Server(server, {
@@ -87,6 +91,8 @@ app.use(compression({ threshold: 1024, level: 5 }));
 
 const crypto = require('crypto');
 const metricsService = require('./utils/metricsService');
+const { createLoadShedder } = require('./middleware/loadShedder');
+const loadShedder = createLoadShedder();
 
 // Request ID, Response Time & Structured Telemetry Logging Middleware
 app.use((req, res, next) => {
@@ -119,6 +125,9 @@ app.use((req, res, next) => {
 
   next();
 });
+
+// Admission control & memory-pressure shedding (keeps container alive with clean CORS 503 failover instead of OOM crashes)
+app.use(loadShedder);
 
 // Route files
 const authRoutes = require('./routes/authRoutes');
@@ -376,9 +385,24 @@ app.get(['/health', '/api/health'], (req, res) => {
     timestamp: Date.now(),
     cpuPercent: metrics.cpuPercent,
     memoryPercent: metrics.memoryPercent,
+    processRssMb: metrics.processRssMb,
+    heapUsedMb: metrics.heapUsedMb,
+    loadShedder: loadShedder.getStats(),
     appRequests: metrics.appRequests,
     appRpm: metrics.appRpm,
     avgProcessingLatencyMs: metrics.avgProcessingLatencyMs
+  });
+});
+
+// Global Express JSON Error Handler (prevents HTML stack traces or unhandled async throws from crashing Node)
+app.use((err, req, res, next) => {
+  console.error(`[EXPRESS ERROR] ${req?.method || ''} ${req?.originalUrl || ''}:`, err?.message || err);
+  if (res.headersSent) {
+    return next(err);
+  }
+  const statusCode = Number(err?.status || err?.statusCode) || (err?.type === 'entity.parse.failed' ? 400 : 500);
+  res.status(statusCode).json({
+    message: statusCode >= 500 ? 'Internal server error' : (err?.message || 'Request failed')
   });
 });
 
@@ -651,3 +675,15 @@ const gracefulShutdown = (signal) => {
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process] Unhandled Promise Rejection prevented crash:', reason?.stack || reason?.message || reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Process] Uncaught Exception:', err?.stack || err?.message || err);
+  // Fatal port/bind errors cannot recover in place
+  if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+    process.exit(1);
+  }
+});

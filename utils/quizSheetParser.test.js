@@ -2,6 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   buildGoogleSheetCsvUrls,
+  readDelimitedTextToRows,
+  fetchGoogleSheetRows,
   resolveAnswerIndex,
   parseQuizQuestionsFromRows
 } = require('./quizSheetParser');
@@ -64,4 +66,48 @@ test('parseQuizQuestionsFromRows applies admin default mark (1) and flags invali
   assert.equal(result.questions[1].options.length, 2);
   assert.equal(result.skippedRows.length, 1);
   assert.equal(result.skippedRows[0].rowNumber, 4);
+});
+
+test('readDelimitedTextToRows detects banner offset headers and fetchGoogleSheetRows finds Sheet3 via pubhtml gid scan', async () => {
+  const csvWithBanner = 'Banner Note\nTitle,Description,SampleTestCases\nMax Two,Print max,5 8 => 8\n';
+  const extracted = readDelimitedTextToRows(csvWithBanner, ['title', 'description']);
+  assert.equal(extracted.length, 1);
+  assert.equal(extracted[0].Title, 'Max Two');
+
+  const origFetch = global.fetch;
+  try {
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('gid=0')) {
+        return {
+          ok: true,
+          headers: new Map([['content-type', 'text/csv']]),
+          arrayBuffer: async () => Buffer.from('BlankSheet\nNothingHere\n', 'utf8')
+        };
+      }
+      if (u.endsWith('/pubhtml')) {
+        return {
+          ok: true,
+          headers: new Map([['content-type', 'text/html']]),
+          text: async () => '<script>items.push({name:"Sheet3",gid:"989250081"})</script>'
+        };
+      }
+      if (u.includes('gid=989250081')) {
+        return {
+          ok: true,
+          headers: new Map([['content-type', 'text/csv']]),
+          arrayBuffer: async () => Buffer.from('Title,Description,HiddenTestCases\nEven Check,Check even,2 => Yes ;; 3 => No\n', 'utf8')
+        };
+      }
+      return { ok: false, status: 404, headers: new Map() };
+    };
+
+    const rows = await fetchGoogleSheetRows('https://docs.google.com/spreadsheets/d/e/2PACX-TEST/pubhtml', {
+      requiredAliases: ['title', 'description']
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].Title, 'Even Check');
+  } finally {
+    global.fetch = origFetch;
+  }
 });

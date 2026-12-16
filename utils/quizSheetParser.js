@@ -49,25 +49,124 @@ const buildGoogleSheetCsvUrls = (inputUrl) => {
   return [...new Set(candidateUrls)];
 };
 
+const buildGoogleSheetWorkbookUrls = (inputUrl) => {
+  if (!inputUrl || typeof inputUrl !== 'string') return [];
+  const trimmed = inputUrl.trim();
+  const urls = [];
+  const pubMatch = trimmed.match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9-_]+)/);
+  if (pubMatch?.[1]) {
+    urls.push(`https://docs.google.com/spreadsheets/d/e/${pubMatch[1]}/pub?output=xlsx`);
+  } else {
+    const stdMatch = trimmed.match(/\/spreadsheets\/d\/(?!e\/)([a-zA-Z0-9-_]+)/);
+    if (stdMatch?.[1]) {
+      urls.push(`https://docs.google.com/spreadsheets/d/${stdMatch[1]}/export?format=xlsx`);
+    }
+  }
+  return [...new Set(urls)];
+};
+
+const normalizeHeaderKey = (key = '') =>
+  String(key)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+
 /**
- * Fetch CSV buffer from candidate Google Sheet export URLs and parse worksheet rows.
+ * Inspect only the header line (first non-empty row) so many `;;` in body cells
+ * (such as 30+ test cases) never trick SheetJS into picking `;` over `,` as the CSV separator.
  */
-const fetchGoogleSheetRows = async (sheetUrl) => {
+const detectHeaderSeparator = (text = '') => {
+  const firstLine = String(text || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .find((l) => l.trim().length > 0) || '';
+  if (firstLine.includes('\t')) return '\t';
+  if (firstLine.includes(',')) return ',';
+  if (firstLine.includes(';')) return ';';
+  return ',';
+};
+
+const rowsMatchAnyHeader = (rows = [], normalizedAliases = []) => {
+  if (!Array.isArray(rows) || rows.length === 0) return false;
+  if (!Array.isArray(normalizedAliases) || normalizedAliases.length === 0) return true;
+  const aliasSet = new Set(normalizedAliases.map(normalizeHeaderKey));
+  return rows.some((row) =>
+    Object.keys(row || {}).some((k) => aliasSet.has(normalizeHeaderKey(k)))
+  );
+};
+
+const extractRowsFromWorksheet = (ws, requiredAliases = []) => {
+  if (!ws) return [];
+  const directRows = xlsx.utils.sheet_to_json(ws, { defval: '' });
+  if (rowsMatchAnyHeader(directRows, requiredAliases)) {
+    return directRows;
+  }
+
+  // Fallback: if row 1 is a blank/banner row, scan up to 15 rows to locate the real header row
+  if (Array.isArray(requiredAliases) && requiredAliases.length > 0) {
+    const aliasSet = new Set(requiredAliases.map(normalizeHeaderKey));
+    const matrix = xlsx.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    const maxScan = Math.min(15, matrix.length);
+    for (let r = 1; r < maxScan; r += 1) {
+      const candidateHeaders = (matrix[r] || []).map((cell) => String(cell ?? '').trim());
+      if (candidateHeaders.some((h) => aliasSet.has(normalizeHeaderKey(h)))) {
+        const mapped = [];
+        for (let i = r + 1; i < matrix.length; i += 1) {
+          const vals = matrix[i] || [];
+          const obj = {};
+          let hasContent = false;
+          candidateHeaders.forEach((hdr, colIdx) => {
+            if (!hdr) return;
+            const v = vals[colIdx] ?? '';
+            if (String(v).trim() !== '') hasContent = true;
+            obj[hdr] = v;
+          });
+          if (hasContent) mapped.push(obj);
+        }
+        if (mapped.length > 0) return mapped;
+      }
+    }
+  }
+
+  return directRows;
+};
+
+const readDelimitedTextToRows = (rawText, requiredAliases = []) => {
+  const normalized = String(rawText || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .trim();
+  if (!normalized) return [];
+
+  const FS = detectHeaderSeparator(normalized);
+  const workbook = xlsx.read(normalized, { type: 'string', FS, raw: true });
+  const sheetName = workbook.SheetNames?.[0];
+  if (!sheetName) return [];
+  return extractRowsFromWorksheet(workbook.Sheets[sheetName], requiredAliases);
+};
+
+/**
+ * Fetch CSV or multi-tab XLSX from Google Sheet export URLs and parse worksheet rows.
+ */
+const fetchGoogleSheetRows = async (sheetUrl, { requiredAliases = [] } = {}) => {
   const candidates = buildGoogleSheetCsvUrls(sheetUrl);
   if (candidates.length === 0) {
     throw new Error('Please provide a valid Google Sheet URL.');
   }
 
-  let csvBuffer = null;
+  const fetchHeaders = {
+    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+    Accept: 'text/csv,text/plain,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,*/*'
+  };
+
   let lastErrorStatus = null;
+  let fallbackRows = null;
 
   for (const targetUrl of candidates) {
     try {
       const response = await fetch(targetUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
-          Accept: 'text/csv,text/plain,application/json,*/*'
-        },
+        headers: fetchHeaders,
         redirect: 'follow'
       });
       if (!response.ok) {
@@ -80,34 +179,94 @@ const fetchGoogleSheetRows = async (sheetUrl) => {
       if (preview.startsWith('<!doctype') || preview.startsWith('<html') || contentType.includes('text/html')) {
         continue;
       }
-      csvBuffer = buffer;
-      break;
+
+      const rows = readDelimitedTextToRows(buffer.toString('utf8'), requiredAliases);
+      if (rowsMatchAnyHeader(rows, requiredAliases)) {
+        return rows;
+      }
+      if (!fallbackRows && rows.length > 0) {
+        fallbackRows = rows;
+      }
     } catch {
       // Try next export candidate URL
     }
   }
 
-  if (!csvBuffer) {
-    const statusHint = lastErrorStatus ? ` (HTTP ${lastErrorStatus})` : '';
-    throw new Error(
-      `Could not read Google Sheet${statusHint}. Set sharing to "Anyone with the link can view" or use File -> Share -> Publish to web (CSV).`
-    );
+  // If the first/default tab lacked expected headers (e.g. Sheet3 holds the coding tasks), inspect full multi-tab XLSX export
+  if (requiredAliases.length > 0) {
+    const workbookUrls = buildGoogleSheetWorkbookUrls(sheetUrl);
+    for (const wbUrl of workbookUrls) {
+      try {
+        const response = await fetch(wbUrl, { headers: fetchHeaders, redirect: 'follow' });
+        if (!response.ok) {
+          lastErrorStatus = response.status;
+          continue;
+        }
+        const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+        const buffer = Buffer.from(await response.arrayBuffer());
+        const preview = buffer.toString('utf8', 0, 300).trim().toLowerCase();
+        if (preview.startsWith('<!doctype') || preview.startsWith('<html') || contentType.includes('text/html')) {
+          continue;
+        }
+        const wb = xlsx.read(buffer, { type: 'buffer' });
+        for (const name of wb.SheetNames || []) {
+          const sheetRows = extractRowsFromWorksheet(wb.Sheets[name], requiredAliases);
+          if (rowsMatchAnyHeader(sheetRows, requiredAliases)) {
+            return sheetRows;
+          }
+          if (!fallbackRows && sheetRows.length > 0) {
+            fallbackRows = sheetRows;
+          }
+        }
+      } catch {
+        // Ignore and fall back cleanly
+      }
+    }
+
+    // Fallback for /d/e/2PACX-... published pages: scrape all sheet tab gids from /pubhtml and probe CSV per tab
+    const pubIdMatch = String(sheetUrl || '').match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9-_]+)/);
+    if (pubIdMatch?.[1]) {
+      try {
+        const htmlRes = await fetch(`https://docs.google.com/spreadsheets/d/e/${pubIdMatch[1]}/pubhtml`, {
+          headers: fetchHeaders,
+          redirect: 'follow'
+        });
+        if (htmlRes.ok) {
+          const html = await htmlRes.text();
+          const gidMatches = [...html.matchAll(/(?:gid[=:"'\s]+)([0-9]+)/gi)].map((m) => m[1]);
+          const tabGids = [...new Set(gidMatches)].slice(0, 10);
+          for (const tabGid of tabGids) {
+            const tabCsvUrl = `https://docs.google.com/spreadsheets/d/e/${pubIdMatch[1]}/pub?gid=${tabGid}&single=true&output=csv`;
+            if (candidates.includes(tabCsvUrl)) continue;
+            const tabRes = await fetch(tabCsvUrl, { headers: fetchHeaders, redirect: 'follow' });
+            if (!tabRes.ok) continue;
+            const buf = Buffer.from(await tabRes.arrayBuffer());
+            const prev = buf.toString('utf8', 0, 200).trim().toLowerCase();
+            if (prev.startsWith('<!doctype') || prev.startsWith('<html')) continue;
+            const tabRows = readDelimitedTextToRows(buf.toString('utf8'), requiredAliases);
+            if (rowsMatchAnyHeader(tabRows, requiredAliases)) {
+              return tabRows;
+            }
+            if (!fallbackRows && tabRows.length > 0) {
+              fallbackRows = tabRows;
+            }
+          }
+        }
+      } catch {
+        // Ignore pubhtml tab scan fallback error
+      }
+    }
   }
 
-  const wb = xlsx.read(csvBuffer, { type: 'buffer' });
-  const sheetName = wb.SheetNames[0];
-  if (!sheetName) {
-    throw new Error('The Google Sheet has no readable tabs.');
+  if (fallbackRows) {
+    return fallbackRows;
   }
-  const ws = wb.Sheets[sheetName];
-  return xlsx.utils.sheet_to_json(ws, { defval: '' });
+
+  const statusHint = lastErrorStatus ? ` (HTTP ${lastErrorStatus})` : '';
+  throw new Error(
+    `Could not read Google Sheet${statusHint}. Set sharing to "Anyone with the link can view" or use File -> Share -> Publish to web (CSV).`
+  );
 };
-
-const normalizeHeaderKey = (key = '') =>
-  String(key)
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
 
 const buildRowLookup = (row) => {
   const lookup = new Map();
@@ -229,6 +388,10 @@ const parseQuizQuestionsFromRows = (rawRows = [], defaultMarks = DEFAULT_MARK) =
 
 module.exports = {
   buildGoogleSheetCsvUrls,
+  buildGoogleSheetWorkbookUrls,
+  detectHeaderSeparator,
+  readDelimitedTextToRows,
+  extractRowsFromWorksheet,
   fetchGoogleSheetRows,
   resolveAnswerIndex,
   parseQuizQuestionsFromRows,

@@ -7,6 +7,7 @@ const {
   parseCodingFromText
 } = require('./codingSheetParser');
 const {
+  MAX_TEST_CASES,
   runAgainstTestCases,
   runTerminalCommand,
   sanitizeWorkspaceFiles,
@@ -430,4 +431,119 @@ test('isCompilerInfraError detects cloud/network failures distinctly from Java s
   assert.equal(payload.errorCategory, 'COMPILER_SERVICE_UNAVAILABLE');
   assert.equal(payload.isNetworkOrCompilerInfra, true);
   assert.equal(payload.retryable, true);
+});
+
+test('parseCodingFromText parses unquoted CSV containing 35+ ;; test cases without semicolon delimiter hijacking', () => {
+  const { parseCodingFromText } = require('./codingSheetParser');
+  const manyCases = Array.from({ length: 35 }, (_, i) => `${i} => ${i * 2}`).join(' ;; ');
+  const csv = [
+    'Title,Description,Constraints,Difficulty,Category,MaxMarks,Languages,ExpectedTimeComplexity,ExpectedSpaceComplexity,OptimalApproach,SampleTestCases,HiddenTestCases',
+    `Absolute Value,Print absolute value of n.,-10^9 <= n <= 10^9,Easy,CW,10,java,O(1),O(1),Use Math.abs(n),-5 => 5,${manyCases}`
+  ].join('\n');
+
+  const parsed = parseCodingFromText(csv);
+  assert.equal(parsed.totalParsed, 1);
+  assert.equal(parsed.tasks[0].title, 'Absolute Value');
+  assert.equal(parsed.tasks[0].codingSpec.testCases.length, 36);
+  assert.equal(parsed.tasks[0].codingSpec.testCases[0].isSample, true);
+  assert.equal(parsed.tasks[0].codingSpec.testCases[35].isSample, false);
+  assert.equal(parsed.tasks[0].codingSpec.testCases[35].expectedOutput, '68');
+});
+
+test('Java batch runner executes 35 test cases in 1 JVM with fresh static isolation and supports MAX_TEST_CASES guard', async () => {
+  const cases35 = Array.from({ length: 35 }, (_, i) => ({
+    input: `${i - 10}`,
+    expectedOutput: `${Math.abs(i - 10)} 1`,
+    isSample: i < 2
+  }));
+
+  const batchRes = await runAgainstTestCases({
+    language: 'java',
+    files: [
+      {
+        filename: 'Main.java',
+        // Also includes static counter + static Scanner to verify per-case ClassLoader resets static state cleanly
+        content: `import java.util.*;
+public class Main {
+  static int invocationCount = 0;
+  static Scanner sc = new Scanner(System.in);
+  public static void main(String[] args) {
+    invocationCount++;
+    int n = sc.nextInt();
+    System.out.println(Math.abs(n) + " " + invocationCount);
+  }
+}`
+      }
+    ],
+    entryFile: 'Main.java',
+    testCases: cases35,
+    timeLimitMs: 5000
+  });
+
+  assert.equal(batchRes.compiled, true, batchRes.compileError);
+  assert.equal(batchRes.totalCount, 35);
+  assert.equal(batchRes.passedCount, 35, `Expected 35/35 passed, got ${batchRes.passedCount}: ${JSON.stringify(batchRes.results.find(r => !r.passed))}`);
+
+  // Enforce explicit MAX_TEST_CASES (100) ceiling
+  const tooMany = Array.from({ length: MAX_TEST_CASES + 1 }, () => ({ input: '1', expectedOutput: '1' }));
+  await assert.rejects(
+    () =>
+      runAgainstTestCases({
+        language: 'java',
+        files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] a) {} }' }],
+        testCases: tooMany
+      }),
+    new RegExp(`Maximum ${MAX_TEST_CASES} test cases`, 'i')
+  );
+});
+
+test('Wandbox Java cloud fallback executes 30 test cases in a single HTTP batch request', async () => {
+  const originalFetch = global.fetch;
+  let wandboxHttpCalls = 0;
+  try {
+    global.fetch = async (url) => {
+      const target = String(url);
+      if (target.includes('judge0')) {
+        return { ok: false, status: 401 };
+      }
+      if (target.includes('wandbox.org')) {
+        wandboxHttpCalls += 1;
+        const lines = Array.from({ length: 30 }, (_, i) => {
+          const outB64 = Buffer.from(`${i * 3}\n`, 'utf8').toString('base64');
+          return `__SSMS_CASE__|${i}|0|0|2|${outB64}|`;
+        }).join('\n');
+        return {
+          ok: true,
+          json: async () => ({
+            status: '0',
+            program_output: `${lines}\n`,
+            program_error: ''
+          })
+        };
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    };
+
+    const cases30 = Array.from({ length: 30 }, (_, i) => ({
+      input: `${i}`,
+      expectedOutput: `${i * 3}`,
+      isSample: i === 0
+    }));
+
+    const cloudRes = await executeViaCloudFallback({
+      language: 'java',
+      files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] args) {} }' }],
+      entryFile: 'Main.java',
+      testCases: cases30,
+      timeLimitMs: 5000
+    });
+
+    assert.equal(cloudRes.compiled, true, cloudRes.compileError);
+    assert.equal(cloudRes.engine, 'wandbox');
+    assert.equal(cloudRes.totalCount, 30);
+    assert.equal(cloudRes.passedCount, 30);
+    assert.equal(wandboxHttpCalls, 1, '30 test cases must execute in 1 Wandbox HTTP batch request');
+  } finally {
+    global.fetch = originalFetch;
+  }
 });

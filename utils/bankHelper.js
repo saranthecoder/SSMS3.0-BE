@@ -442,6 +442,25 @@ const assertStudentBankSpendAllowed = (user) => {
   return { allowed: true, message: '' };
 };
 
+const buildBankFreezeUpdate = ({ action = 'freeze', reason = '', actorId = null, now = new Date() } = {}) => {
+  const isFreeze = action === 'freeze';
+  const cleanReason = String(reason || '').trim();
+  if (!isFreeze) {
+    return {
+      isBankFrozen: false,
+      bankFrozenReason: '',
+      bankFrozenAt: null,
+      bankFrozenBy: null
+    };
+  }
+  return {
+    isBankFrozen: true,
+    bankFrozenReason: cleanReason || 'Frozen by Mentor/Admin',
+    bankFrozenAt: now,
+    bankFrozenBy: actorId || null
+  };
+};
+
 module.exports = {
   BANK_NAME,
   BANK_IFSC,
@@ -461,5 +480,6 @@ module.exports = {
   depositCoinsToAdminBank,
   depositCoinsToMentorAccount,
   buildBankFrozenMessage,
-  assertStudentBankSpendAllowed
+  assertStudentBankSpendAllowed,
+  buildBankFreezeUpdate
 };

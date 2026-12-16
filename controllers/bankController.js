@@ -5,6 +5,7 @@ const Cluster = require('../models/Cluster');
 const Enrollment = require('../models/Enrollment');
 const BankTransaction = require('../models/BankTransaction');
 const GamificationEvent = require('../models/GamificationEvent');
+const { invalidateUserCache } = require('../middleware/authMiddleware');
 const socketHandlers = require('../sockets/socketHandlers');
 const {
   BANK_IFSC,
@@ -16,7 +17,8 @@ const {
   recordBankTransaction,
   depositCoinsToMentorAccount,
   buildBankFrozenMessage,
-  assertStudentBankSpendAllowed
+  assertStudentBankSpendAllowed,
+  buildBankFreezeUpdate
 } = require('../utils/bankHelper');
 
 const mapLegacyEventToBankRow = (ev) => {
@@ -812,83 +814,160 @@ const sendTreasuryRewards = async (req, res) => {
   }
 };
 
-// @desc    Freeze or Unfreeze student SR Bank accounts (blocks spending/transfers until unfrozen)
-// @route   POST /api/gamification/bank/freeze
-// @access  Private (Mentor/Admin)
-const freezeStudentBankAccounts = async (req, res) => {
-  try {
-    const { studentIds = [], action = 'freeze', reason = '' } = req.body || {};
+/**
+ * Resolve student IDs authorized for bulk/explicit bank freeze actions.
+ * When `isAllScope` is true, targets only accounts needing the freeze/unfreeze transition
+ * so existing freeze reasons and timestamps on already-frozen students stay intact.
+ */
+const resolveAuthorizedFreezeTargets = async ({ reqUser, studentIds, isAllScope, batchId, isFreeze }) => {
+  const isMentor = reqUser.role === 'mentor';
+  let mentorBatchIds = [];
+
+  if (isMentor) {
+    const mentorBatches = await Batch.find({
+      $or: [{ mentorId: reqUser._id }, { mentors: reqUser._id }]
+    }).select('_id').lean();
+    mentorBatchIds = mentorBatches.map(b => b._id);
+  }
+
+  if (!isAllScope) {
     const validIds = [...new Set(
       (Array.isArray(studentIds) ? studentIds : [])
         .map(String)
         .filter(id => mongoose.Types.ObjectId.isValid(id))
     )];
-
     if (validIds.length === 0) {
-      return res.status(400).json({ message: 'Please select at least one student.' });
+      return { status: 400, message: 'Please select at least one student.' };
     }
+    if (!isMentor) {
+      return { targetIds: validIds };
+    }
+    const enrolled = await Enrollment.find({
+      batchId: { $in: mentorBatchIds },
+      studentId: { $in: validIds },
+      status: { $regex: /^approved$/i }
+    }).select('studentId').lean();
+    const enrolledSet = new Set(enrolled.map(e => String(e.studentId)));
+    const allowedIds = validIds.filter(id => enrolledSet.has(id));
+    if (allowedIds.length === 0) {
+      return { status: 403, message: 'Not authorized to freeze/unfreeze accounts outside your assigned batches.' };
+    }
+    return { targetIds: allowedIds };
+  }
+
+  const hasValidBatchFilter = Boolean(batchId && batchId !== 'all' && mongoose.Types.ObjectId.isValid(String(batchId)));
+  const studentFilter = {
+    role: 'student',
+    ...(isFreeze ? { isBankFrozen: { $ne: true } } : { isBankFrozen: true })
+  };
+
+  if (isMentor) {
+    let targetBatchIds = mentorBatchIds;
+    if (hasValidBatchFilter) {
+      const requestedBatchStr = String(batchId);
+      if (!mentorBatchIds.some(b => String(b) === requestedBatchStr)) {
+        return { status: 403, message: 'Not authorized to freeze/unfreeze accounts outside your assigned batches.' };
+      }
+      targetBatchIds = [requestedBatchStr];
+    }
+    if (targetBatchIds.length === 0) {
+      return { targetIds: [] };
+    }
+    const enrolledIds = await Enrollment.distinct('studentId', {
+      batchId: { $in: targetBatchIds },
+      status: { $regex: /^approved$/i }
+    });
+    if (!enrolledIds.length) return { targetIds: [] };
+    studentFilter._id = { $in: enrolledIds };
+  } else if (hasValidBatchFilter) {
+    const enrolledIds = await Enrollment.distinct('studentId', {
+      batchId: String(batchId),
+      status: { $regex: /^approved$/i }
+    });
+    if (!enrolledIds.length) return { targetIds: [] };
+    studentFilter._id = { $in: enrolledIds };
+  }
+
+  const studentsToUpdate = await User.find(studentFilter).select('_id').lean();
+  return { targetIds: studentsToUpdate.map(s => String(s._id)) };
+};
+
+// @desc    Freeze or Unfreeze student SR Bank accounts (blocks spending/transfers until unfrozen)
+// @route   POST /api/gamification/bank/freeze
+// @access  Private (Mentor/Admin)
+const freezeStudentBankAccounts = async (req, res) => {
+  try {
+    const { studentIds = [], action = 'freeze', reason = '', scope = '', freezeAll = false, batchId = '' } = req.body || {};
     if (!['freeze', 'unfreeze'].includes(action)) {
       return res.status(400).json({ message: 'Action must be "freeze" or "unfreeze".' });
     }
 
-    let allowedIds = validIds;
-    if (req.user.role === 'mentor') {
-      const mentorBatches = await Batch.find({
-        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
-      }).select('_id').lean();
-      const mentorBatchIds = mentorBatches.map(b => b._id);
-      const enrolled = await Enrollment.find({
-        batchId: { $in: mentorBatchIds },
-        studentId: { $in: validIds },
-        status: { $regex: /^approved$/i }
-      }).select('studentId').lean();
-      const enrolledSet = new Set(enrolled.map(e => String(e.studentId)));
-      allowedIds = validIds.filter(id => enrolledSet.has(id));
-      if (allowedIds.length === 0) {
-        return res.status(403).json({ message: 'Not authorized to freeze/unfreeze accounts outside your assigned batches.' });
-      }
+    const isFreeze = action === 'freeze';
+    const isAllScope = scope === 'all' || freezeAll === true;
+
+    const { status, message, targetIds } = await resolveAuthorizedFreezeTargets({
+      reqUser: req.user,
+      studentIds,
+      isAllScope,
+      batchId,
+      isFreeze
+    });
+
+    if (status) {
+      return res.status(status).json({ message });
     }
 
-    const isFreeze = action === 'freeze';
-    const cleanReason = String(reason || '').trim();
-    const now = new Date();
-    const updateDoc = isFreeze
-      ? {
-          isBankFrozen: true,
-          bankFrozenReason: cleanReason || 'Frozen by Mentor/Admin',
-          bankFrozenAt: now,
-          bankFrozenBy: req.user._id
-        }
-      : {
-          isBankFrozen: false,
-          bankFrozenReason: '',
-          bankFrozenAt: null,
-          bankFrozenBy: null
-        };
+    const updateDoc = buildBankFreezeUpdate({
+      action,
+      reason,
+      actorId: req.user._id,
+      now: new Date()
+    });
+
+    if (targetIds.length === 0) {
+      return res.json({
+        success: true,
+        action,
+        scope: isAllScope ? 'all' : 'selected',
+        updatedCount: 0,
+        message: isFreeze
+          ? 'All eligible student SR Bank accounts are already frozen.'
+          : 'No frozen student SR Bank accounts found to unfreeze.'
+      });
+    }
 
     const result = await User.updateMany(
-      { _id: { $in: allowedIds }, role: 'student' },
+      { _id: { $in: targetIds }, role: 'student' },
       { $set: updateDoc }
     );
 
-    for (const sid of allowedIds) {
-      try {
-        socketHandlers.emitToUser(sid, 'bank-freeze-updated', {
-          isBankFrozen: isFreeze,
-          bankFrozenReason: updateDoc.bankFrozenReason,
-          bankFrozenAt: updateDoc.bankFrozenAt
-        });
-      } catch {}
+    for (const sid of targetIds) {
+      invalidateUserCache(sid);
     }
+    try {
+      const payload = {
+        isBankFrozen: isFreeze,
+        bankFrozenReason: updateDoc.bankFrozenReason,
+        bankFrozenAt: updateDoc.bankFrozenAt
+      };
+      if (typeof socketHandlers.emitToUsers === 'function') {
+        socketHandlers.emitToUsers(targetIds, 'bank-freeze-updated', payload);
+      } else {
+        for (const sid of targetIds) {
+          socketHandlers.emitToUser(sid, 'bank-freeze-updated', payload);
+        }
+      }
+    } catch {}
 
-    const updatedCount = result.modifiedCount ?? result.matchedCount ?? allowedIds.length;
+    const updatedCount = result.modifiedCount ?? result.matchedCount ?? targetIds.length;
     res.json({
       success: true,
       action,
+      scope: isAllScope ? 'all' : 'selected',
       updatedCount,
       message: isFreeze
-        ? `Froze ${allowedIds.length} student SR Bank account(s). Spending & transfers are blocked until unfrozen.`
-        : `Unfroze ${allowedIds.length} student SR Bank account(s). Students can now use their balance again.`
+        ? `Froze ${updatedCount} student SR Bank account(s). Spending & transfers are blocked until unfrozen.`
+        : `Unfroze ${updatedCount} student SR Bank account(s). Students can now use their balance again.`
     });
   } catch (error) {
     res.status(500).json({ message: error.message });

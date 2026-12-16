@@ -8,8 +8,13 @@ const {
   verifySenderCardCvv,
   normalizeAccountNumber,
   normalizeIfscCode,
-  computeStudentTransferSrstBreakdown
+  computeStudentTransferSrstBreakdown,
+  buildBankFreezeUpdate
 } = require('./bankHelper');
+const User = require('../models/User');
+const Batch = require('../models/Batch');
+const Enrollment = require('../models/Enrollment');
+const { freezeStudentBankAccounts } = require('../controllers/bankController');
 const { SHOP_ITEMS, MYSTERY_BOX_PRICES, SPIN_TICKET_PRICE } = require('./gamificationCatalog');
 const { CHEST_TYPES, SPIN_WHEEL_SEGMENTS, openChest } = require('./gamification');
 
@@ -137,4 +142,94 @@ test('computeStudentTransferSrstBreakdown deducts 50% SRST tax for Mentor Bank a
   assert.equal(odd.netRecipientAmount, 50);
   assert.equal(odd.srstTaxAmount, 51);
   assert.equal(odd.netRecipientAmount + odd.srstTaxAmount, 101);
+});
+
+test('buildBankFreezeUpdate builds freeze and unfreeze update docs consistently', () => {
+  const fixedDate = new Date('2026-12-16T09:00:00.000Z');
+  const frozenDoc = buildBankFreezeUpdate({
+    action: 'freeze',
+    reason: '  Auto-frozen on Disciplinary Panel entry  ',
+    actorId: 'admin_1',
+    now: fixedDate
+  });
+  assert.equal(frozenDoc.isBankFrozen, true);
+  assert.equal(frozenDoc.bankFrozenReason, 'Auto-frozen on Disciplinary Panel entry');
+  assert.equal(frozenDoc.bankFrozenAt, fixedDate);
+  assert.equal(frozenDoc.bankFrozenBy, 'admin_1');
+
+  const unfrozenDoc = buildBankFreezeUpdate({ action: 'unfreeze', actorId: 'admin_1', now: fixedDate });
+  assert.equal(unfrozenDoc.isBankFrozen, false);
+  assert.equal(unfrozenDoc.bankFrozenReason, '');
+  assert.equal(unfrozenDoc.bankFrozenAt, null);
+  assert.equal(unfrozenDoc.bankFrozenBy, null);
+});
+
+test('freezeStudentBankAccounts supports scope="all" for admin and mentor', async (t) => {
+  const origUserFind = User.find;
+  const origUserUpdateMany = User.updateMany;
+  const origBatchFind = Batch.find;
+  const origEnrollDistinct = Enrollment.distinct;
+  t.after(() => {
+    User.find = origUserFind;
+    User.updateMany = origUserUpdateMany;
+    Batch.find = origBatchFind;
+    Enrollment.distinct = origEnrollDistinct;
+  });
+
+  const capturedFilters = [];
+  const capturedUpdates = [];
+  User.find = (filter) => {
+    capturedFilters.push(filter);
+    return {
+      select: () => ({
+        lean: async () => [{ _id: '65f0a1b2c3d4e5f60718293a' }, { _id: '65f0a1b2c3d4e5f60718293b' }]
+      })
+    };
+  };
+  User.updateMany = async (filter, update) => {
+    capturedUpdates.push({ filter, update });
+    return { modifiedCount: 2, matchedCount: 2 };
+  };
+
+  const makeRes = () => {
+    const out = { statusCode: 200, body: null };
+    out.status = (c) => {
+      out.statusCode = c;
+      return out;
+    };
+    out.json = (b) => {
+      out.body = b;
+      return out;
+    };
+    return out;
+  };
+
+  // Admin scope="all" targets all unfrozen students globally
+  const adminRes = makeRes();
+  await freezeStudentBankAccounts(
+    {
+      user: { _id: '65f0a1b2c3d4e5f607182999', role: 'admin' },
+      body: { scope: 'all', action: 'freeze', reason: 'Auto-frozen on Disciplinary Panel entry' }
+    },
+    adminRes
+  );
+  assert.equal(adminRes.statusCode, 200);
+  assert.equal(adminRes.body.updatedCount, 2);
+  assert.deepEqual(capturedFilters[0], { role: 'student', isBankFrozen: { $ne: true } });
+
+  // Mentor scope="all" restricts to mentor's assigned batches
+  Batch.find = () => ({ select: () => ({ lean: async () => [{ _id: '65f0a1b2c3d4e5f607182888' }] }) });
+  Enrollment.distinct = async () => ['65f0a1b2c3d4e5f60718293a'];
+
+  const mentorRes = makeRes();
+  await freezeStudentBankAccounts(
+    {
+      user: { _id: '65f0a1b2c3d4e5f607182777', role: 'mentor' },
+      body: { scope: 'all', action: 'freeze', reason: 'Auto-frozen on Disciplinary Panel entry' }
+    },
+    mentorRes
+  );
+  assert.equal(mentorRes.statusCode, 200);
+  assert.equal(capturedFilters[1].role, 'student');
+  assert.deepEqual(capturedFilters[1]._id, { $in: ['65f0a1b2c3d4e5f60718293a'] });
 });

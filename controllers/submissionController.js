@@ -612,6 +612,9 @@ const submitCodingTask = async (req, res) => {
       ? codingSpec.testCases
       : [{ input: '', expectedOutput: '', isSample: true }];
 
+    req.setTimeout?.(90000);
+    res.setTimeout?.(90000);
+
     // Authoritatively compile & evaluate all test cases + compute SaRu AI complexity on server
     const [execRes, saruComplexity] = await Promise.all([
       runAgainstTestCases({

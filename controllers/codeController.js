@@ -14,6 +14,8 @@ const { analyzeStudentCodeComplexity } = require('../utils/saruCodeAnalyzer');
 // @route   POST /api/code/run
 // @access  Private
 const runCodingWorkspace = async (req, res) => {
+  req.setTimeout?.(90000);
+  res.setTimeout?.(90000);
   try {
     const {
       taskId,
