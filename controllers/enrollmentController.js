@@ -46,8 +46,9 @@ const getPendingEnrollments = async (req, res) => {
       query.batchId = batchId;
     }
     const enrollments = await Enrollment.find(query)
-      .populate('studentId', 'name email profileImage')
-      .populate('batchId', 'batchName');
+      .populate('studentId', 'name email equippedAvatar')
+      .populate('batchId', 'batchName')
+      .lean();
 
     res.json(enrollments);
   } catch (error) {
@@ -132,10 +133,11 @@ const getMyEnrollments = async (req, res) => {
         path: 'batchId',
         populate: {
           path: 'mentorId',
-          select: 'name email phone profileImage equippedAvatar'
+          select: 'name email phone equippedAvatar'
         }
       })
-      .populate('clusterId', 'name color isDeleted');
+      .populate('clusterId', 'name color isDeleted')
+      .lean();
 
     res.json(enrollments);
   } catch (error) {
@@ -152,8 +154,9 @@ const getBatchEnrollments = async (req, res) => {
       batchId: req.params.batchId,
       status: 'approved'
     })
-      .populate('studentId', 'name email rollNumber profileImage')
-      .populate('clusterId', 'name color isDeleted');
+      .populate('studentId', 'name email rollNumber equippedAvatar')
+      .populate('clusterId', 'name color isDeleted')
+      .lean();
 
     res.json(enrollments);
   } catch (error) {

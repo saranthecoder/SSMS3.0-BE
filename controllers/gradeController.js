@@ -206,7 +206,7 @@ const getStudentGrades = async (req, res) => {
     if (pendingStudentSubs.length > 0) {
       await evaluatePendingSubmissionsWithSaruAI({ submissionIds: pendingStudentSubs.map(s => s._id) });
     }
-    const submissions = await Submission.find({ studentId });
+    const submissions = await Submission.find({ studentId }).select('_id').lean();
     const submissionIds = submissions.map(sub => sub._id);
 
     // Find all grades corresponding to these submissions, ordered newest submission/grade first
@@ -220,7 +220,8 @@ const getStudentGrades = async (req, res) => {
         }
       })
       .populate('reviewedBy', 'name')
-      .sort({ reviewedAt: -1, updatedAt: -1, createdAt: -1, _id: -1 });
+      .sort({ reviewedAt: -1, updatedAt: -1, createdAt: -1, _id: -1 })
+      .lean();
 
     res.json(sortGradesLatestFirst(filterGradesWithExistingTasks(grades)));
   } catch (error) {

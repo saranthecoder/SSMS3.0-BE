@@ -952,7 +952,9 @@ const getBatchTrackerData = async (req, res) => {
     }
 
     const enrollFilter = { batchId, status: 'approved' };
-    if (req.user.role !== 'student' && clusterId && clusterId !== 'all' && clusterId !== 'batch') {
+    if (req.user.role === 'student') {
+      enrollFilter.studentId = req.user._id;
+    } else if (clusterId && clusterId !== 'all' && clusterId !== 'batch') {
       enrollFilter.clusterId = clusterId === 'unassigned' ? null : clusterId;
     }
 

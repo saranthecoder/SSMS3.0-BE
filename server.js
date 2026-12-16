@@ -6,7 +6,7 @@ try {
 const mongoose = require('mongoose');
 const dotenv = require('dotenv');
 const cookieParser = require('cookie-parser');
-const zlib = require('zlib');
+const compression = require('compression');
 const connectDB = require('./config/db');
 
 // Load env vars
@@ -82,34 +82,8 @@ app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 app.use(cookieParser());
 
-// Non-blocking async gzip compression for JSON payloads (> 1 KB) so event loop stays responsive
-app.use((req, res, next) => {
-  const acceptEncoding = String(req.headers['accept-encoding'] || '');
-  if (!acceptEncoding.includes('gzip')) return next();
-
-  const origJson = res.json.bind(res);
-  res.json = (body) => {
-    if (res.headersSent) return origJson(body);
-    try {
-      const jsonStr = JSON.stringify(body);
-      if (!jsonStr || Buffer.byteLength(jsonStr, 'utf8') < 1024) {
-        return origJson(body);
-      }
-      zlib.gzip(jsonStr, { level: 5 }, (err, compressed) => {
-        if (res.headersSent) return;
-        if (err) return origJson(body);
-        res.setHeader('Vary', 'Accept-Encoding');
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.removeHeader('Content-Length');
-        return res.send(compressed);
-      });
-    } catch {
-      return origJson(body);
-    }
-  };
-  next();
-});
+// Full Express HTTP compression (gzip) across JSON, text, HTML, and static responses (> 1 KB)
+app.use(compression({ threshold: 1024, level: 5 }));
 
 const crypto = require('crypto');
 const metricsService = require('./utils/metricsService');
@@ -179,6 +153,7 @@ const mobileCollectionRoutes = require('./routes/mobileCollectionRoutes');
 const mobileDepositRoutes = require('./routes/mobileDepositRoutes');
 const path = require('path');
 const fs = require('fs');
+const { Readable } = require('stream');
 const cloudinary = require('cloudinary').v2;
 
 if (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET) {
@@ -189,19 +164,32 @@ if (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && proce
   });
 }
 
-const fetchCloudinaryFileBuffer = async (dbFile, filename) => {
-  if (!dbFile?.cloudinaryUrl) return null;
+const pipeWebStreamToResponse = async (webStream, res) => {
+  if (!webStream) return false;
+  const nodeStream = Readable.fromWeb(webStream);
+  await new Promise((resolve, reject) => {
+    nodeStream.on('error', reject);
+    res.on('close', resolve);
+    res.on('finish', resolve);
+    nodeStream.pipe(res);
+  });
+  return true;
+};
+
+const streamCloudinaryFileToResponse = async (dbFile, filename, res) => {
+  if (!dbFile?.cloudinaryUrl) return false;
 
   try {
     const cldRes = await fetch(dbFile.cloudinaryUrl);
-    if (cldRes.ok) {
-      return Buffer.from(await cldRes.arrayBuffer());
+    if (cldRes.ok && cldRes.body) {
+      await pipeWebStreamToResponse(cldRes.body, res);
+      return true;
     }
   } catch (err) {
     // Fallback to signed download URL below
   }
 
-  // Cloudinary blocks unsigned PDF/ZIP delivery with 401 ACL failure; fetch via signed private_download_url
+  // Cloudinary blocks unsigned PDF/ZIP delivery with 401 ACL failure; stream via signed private_download_url
   if (
     dbFile.cloudinaryPublicId &&
     process.env.CLOUDINARY_CLOUD_NAME &&
@@ -222,8 +210,9 @@ const fetchCloudinaryFileBuffer = async (dbFile, filename) => {
           { resource_type: resourceType, type: 'upload' }
         );
         const signedRes = await fetch(signedDownloadUrl);
-        if (signedRes.ok) {
-          return Buffer.from(await signedRes.arrayBuffer());
+        if (signedRes.ok && signedRes.body) {
+          await pipeWebStreamToResponse(signedRes.body, res);
+          return true;
         }
       } catch (err) {
         // try next resourceType
@@ -231,7 +220,7 @@ const fetchCloudinaryFileBuffer = async (dbFile, filename) => {
     }
   }
 
-  return null;
+  return false;
 };
 
 app.use('/api/auth', authRoutes);
@@ -272,32 +261,31 @@ const serveUploadedFile = async (req, res) => {
     const { filename } = req.params;
     const isPdf = filename.toLowerCase().endsWith('.pdf');
 
-    const dbFile = await Upload.findOne({ filename }).lean();
+    const dbFile = await Upload.findOne({ filename }).select('-data').lean();
     if (dbFile) {
       res.setHeader('Content-Type', dbFile.contentType || (isPdf ? 'application/pdf' : 'image/jpeg'));
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
       if (isPdf || dbFile.contentType === 'application/pdf') {
         res.setHeader('Content-Disposition', `inline; filename="${filename.replace(/"/g, '')}"`);
       }
 
-      // 1. If stored in MongoDB directly, serve immediately
-      if (dbFile.data && dbFile.data.length > 0) {
-        return res.send(dbFile.data);
+      // 1. If stored on Cloudinary, stream directly without buffering multi-MB files in Node RAM
+      if (dbFile.cloudinaryUrl) {
+        const streamed = await streamCloudinaryFileToResponse(dbFile, filename, res);
+        if (streamed) return;
       }
 
-      // 2. If stored on Cloudinary, proxy via direct or signed download URL fallback
-      if (dbFile.cloudinaryUrl) {
-        const buffer = await fetchCloudinaryFileBuffer(dbFile, filename);
-        if (buffer) {
-          return res.send(buffer);
-        }
+      // 2. Fallback: load binary payload from MongoDB only when Cloudinary unavailable or legacy Mongo upload
+      const legacyBlob = await Upload.findById(dbFile._id).select('+data').lean();
+      if (legacyBlob?.data && legacyBlob.data.length > 0) {
+        return res.send(legacyBlob.data);
       }
     }
 
     // 3. Fallback to physical disk file (for backward compatibility)
     const filePath = path.join(__dirname, 'uploads', filename);
     if (fs.existsSync(filePath)) {
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
       return res.sendFile(filePath);
     }
 
@@ -500,66 +488,72 @@ cron.schedule('0 * * * *', async () => {
   });
 });
 
-// Auto-Schedule WFH Access & On-Site Auto-Checkout Check - runs every minute
+// Auto-Schedule WFH Access & On-Site Auto-Checkout Check - runs every minute coordinated across replicas
 cron.schedule('* * * * *', async () => {
-  try {
-    const DailyWorkload = require('./models/DailyWorkload');
-    const {
-      triggerAutoWfhGrant,
-      triggerAutoOnsiteCheckoutAndRevoke,
-      getISTTimeStr,
-      getISTDateStr
-    } = require('./controllers/checkInAccessController');
-    const { normalizeHHmm } = require('./utils/autoWfhScheduler');
-    const dateStr = getISTDateStr();
-    const currentISTTime = getISTTimeStr();
+  await runDistributedJob('minute_workload_maintenance_cron', 55000, 45000, async () => {
+    try {
+      const DailyWorkload = require('./models/DailyWorkload');
+      const socketHandlers = require('./sockets/socketHandlers');
+      const {
+        triggerAutoWfhGrant,
+        triggerAutoOnsiteCheckoutAndRevoke,
+        getISTTimeStr,
+        getISTDateStr
+      } = require('./controllers/checkInAccessController');
+      const { normalizeHHmm } = require('./utils/autoWfhScheduler');
+      const dateStr = getISTDateStr();
+      const currentISTTime = getISTTimeStr();
 
-    const [pendingWorkloads, pendingOnsiteCheckouts] = await Promise.all([
-      DailyWorkload.find({
-        dateStr,
-        autoWfhEnabled: true,
-        autoWfhGranted: { $ne: true }
-      }).select('batchId clusterId autoWfhTime').lean(),
-      DailyWorkload.find({
-        dateStr,
-        autoOnsiteCheckoutEnabled: true,
-        autoOnsiteCheckoutDone: { $ne: true }
-      }).select('batchId clusterId autoOnsiteCheckoutTime').lean()
-    ]);
+      const [pendingWorkloads, pendingOnsiteCheckouts] = await Promise.all([
+        DailyWorkload.find({
+          dateStr,
+          autoWfhEnabled: true,
+          autoWfhGranted: { $ne: true }
+        }).select('batchId clusterId autoWfhTime').lean(),
+        DailyWorkload.find({
+          dateStr,
+          autoOnsiteCheckoutEnabled: true,
+          autoOnsiteCheckoutDone: { $ne: true }
+        }).select('batchId clusterId autoOnsiteCheckoutTime').lean()
+      ]);
 
-    for (const dw of pendingWorkloads) {
-      if (normalizeHHmm(dw.autoWfhTime, '19:00') <= currentISTTime) {
-        await triggerAutoWfhGrant(dw.batchId, dateStr, dw.clusterId || null);
+      for (const dw of pendingWorkloads) {
+        if (normalizeHHmm(dw.autoWfhTime, '19:00') <= currentISTTime) {
+          await triggerAutoWfhGrant(dw.batchId, dateStr, dw.clusterId || null);
+        }
       }
-    }
 
-    for (const dw of pendingOnsiteCheckouts) {
-      if (normalizeHHmm(dw.autoOnsiteCheckoutTime, '17:00') <= currentISTTime) {
-        await triggerAutoOnsiteCheckoutAndRevoke(dw.batchId, dateStr, dw.clusterId || null);
+      for (const dw of pendingOnsiteCheckouts) {
+        if (normalizeHHmm(dw.autoOnsiteCheckoutTime, '17:00') <= currentISTTime) {
+          await triggerAutoOnsiteCheckoutAndRevoke(dw.batchId, dateStr, dw.clusterId || null);
+        }
       }
-    }
 
-    // Auto-clear expired Under Maintenance mode and broadcast restoration
-    const TrafficConfig = require('./models/TrafficConfig');
-    const expiredCfg = await TrafficConfig.findOneAndUpdate(
-      { 'maintenanceMode.enabled': true, 'maintenanceMode.endsAt': { $ne: null, $lte: new Date() } },
-      { $set: { 'maintenanceMode.enabled': false, 'maintenanceMode.endsAt': null } },
-      { returnDocument: 'after' }
-    );
-    if (expiredCfg) {
-      try {
-        socketHandlers.broadcast('maintenance-updated', {
-          enabled: false,
-          endsAt: null,
-          message: '',
-          startedAt: null,
-          startedByName: ''
-        });
-      } catch {}
+      // Auto-clear expired Under Maintenance mode and broadcast restoration
+      const TrafficConfig = require('./models/TrafficConfig');
+      const expiredCfg = await TrafficConfig.findOneAndUpdate(
+        { 'maintenanceMode.enabled': true, 'maintenanceMode.endsAt': { $ne: null, $lte: new Date() } },
+        { $set: { 'maintenanceMode.enabled': false, 'maintenanceMode.endsAt': null } },
+        { returnDocument: 'after' }
+      );
+      if (expiredCfg) {
+        if (typeof trafficRoutes.invalidatePublicConfigCache === 'function') {
+          trafficRoutes.invalidatePublicConfigCache();
+        }
+        try {
+          socketHandlers.broadcast('maintenance-updated', {
+            enabled: false,
+            endsAt: null,
+            message: '',
+            startedAt: null,
+            startedByName: ''
+          });
+        } catch {}
+      }
+    } catch (err) {
+      console.error('Auto-Schedule WFH/Onsite cron error:', err.message);
     }
-  } catch (err) {
-    console.error('Auto-Schedule WFH/Onsite cron error:', err.message);
-  }
+  });
 });
 
 // Self-ping to keep server awake on Render free tier
@@ -609,24 +603,24 @@ const { processBatchAutoCheckouts, autoCloseAllOldSessions } = require('./contro
 const { autoCloseExpiredBatches } = require('./controllers/batchController');
 const { evaluatePendingSubmissionsWithSaruAI } = require('./controllers/gradeController');
 setInterval(async () => {
-  await runDistributedJob('batch_auto_checkout', 55000, 45000, async () => {
+  await runDistributedJob('batch_auto_checkout', 110000, 90000, async () => {
     await processBatchAutoCheckouts();
     await autoCloseAllOldSessions();
     await autoCloseExpiredBatches();
   });
-}, 60000);
+}, 120000);
 
-// Automatic SaRu AI Grading Sweep: catches any 'submitted' tasks within seconds (even across older worker nodes)
+// Automatic SaRu AI Grading Fallback Sweep (immediate grading already triggers on submit)
 setTimeout(() => {
-  runDistributedJob('saru_auto_grade_pending', 14000, 10000, async () => {
+  runDistributedJob('saru_auto_grade_pending', 50000, 45000, async () => {
     await evaluatePendingSubmissionsWithSaruAI({ batchLimit: 200 });
   });
 }, 4000);
 setInterval(async () => {
-  await runDistributedJob('saru_auto_grade_pending', 14000, 10000, async () => {
+  await runDistributedJob('saru_auto_grade_pending', 50000, 45000, async () => {
     await evaluatePendingSubmissionsWithSaruAI({ batchLimit: 200 });
   });
-}, 15000);
+}, 60000);
 
 // Auto Cloudinary Migration Routine (single execution across instances)
 const migrateFilesToCloudinary = require('./scripts/migrateToCloudinary');

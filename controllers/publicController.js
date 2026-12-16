@@ -1258,6 +1258,7 @@ const getAllocatedResources = async (req, res) => {
 
     const [tasksRaw, leetcodeRaw, notesRaw, allBatches] = await Promise.all([
       Task.find({ ...taskQuery, status: { $ne: 'draft' } })
+        .select('title category taskType maxMarks dueDate scheduledAt clusterId clusterNameSnapshot status batchId isOptional fileUrl linkUrl requiredLinks description createdAt')
         .sort({ createdAt: -1 })
         .lean(),
       Leetcode.find(leetcodeQuery)

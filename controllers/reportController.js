@@ -790,7 +790,9 @@ const releaseReports = async (req, res) => {
       return res.status(400).json({ message: 'Provide reportIds or batchId to release reports.' });
     }
 
-    const targets = await StudentReport.find(query).lean();
+    const targets = await StudentReport.find(query)
+      .select('_id batchId studentId status notificationSent reportType periodKey startDate endDate')
+      .lean();
     const toReleaseIds = [];
     let releasedCount = 0;
     const nowRelease = new Date();

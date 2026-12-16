@@ -1536,10 +1536,12 @@ const getAllocationHistory = async (req, res) => {
 
     const [runs, activeAllocations] = await Promise.all([
       WorkloadAllocationRun.find({ batchId: pub.batchId, weekKey: pub.weekKey })
+        .select('-errors')
         .sort({ createdAt: -1 })
         .limit(30)
         .lean(),
       StudentTaskAllocation.find({ batchId: pub.batchId, weekKey: pub.weekKey, status: 'active' })
+        .select('-history')
         .populate('studentId', 'name rollNumber')
         .populate('taskId', 'title category dueDate scheduledAt')
         .lean()
@@ -1731,14 +1733,14 @@ const getWorkloadDashboard = async (req, res) => {
           { weekKey: range.weekKey },
           { weekStartDate: { $lte: range.weekEndDate }, weekEndDate: { $gte: range.weekStartDate } }
         ]
-      }).lean(),
+      }).select('-history').lean(),
       WorkloadAllocationRun.find({
         batchId: { $in: scopedBatchIds },
         $or: [
           { weekKey: range.weekKey },
           { weekStartDate: { $lte: range.weekEndDate }, weekEndDate: { $gte: range.weekStartDate } }
         ]
-      }).sort({ createdAt: -1 }).limit(50).lean(),
+      }).select('-errors').sort({ createdAt: -1 }).limit(50).lean(),
       ClusterRequest.find({
         batchId: { $in: scopedBatchIds },
         status: 'pending'

@@ -77,11 +77,14 @@ const getAnnouncements = async (req, res) => {
       announcementCache.set(cacheKey, { data: announcements, timestamp: Date.now() });
     }
 
-    const formatted = announcements.map(a => ({
-      ...a,
-      isRead: Array.isArray(a.readBy) && a.readBy.some(id => id.toString() === userId.toString()),
-      readCount: Array.isArray(a.readBy) ? a.readBy.length : 0
-    }));
+    const formatted = announcements.map(a => {
+      const { readBy, ...rest } = a;
+      return {
+        ...rest,
+        isRead: Array.isArray(readBy) && readBy.some(id => id.toString() === userId.toString()),
+        readCount: Array.isArray(readBy) ? readBy.length : 0
+      };
+    });
 
     res.json(formatted);
   } catch (error) {
@@ -286,9 +289,11 @@ const getUnreadAnnouncementCount = async (req, res) => {
 
     const count = await Announcement.countDocuments({
       status: 'published',
-      $or: audienceConditions,
       readBy: { $ne: userId },
-      $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }]
+      $and: [
+        { $or: audienceConditions },
+        { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] }
+      ]
     });
 
     res.json({ count });

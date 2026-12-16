@@ -785,7 +785,9 @@ const getAttendanceSummary = async (req, res) => {
 
     if (batchId && batchId !== 'all') {
       const enrollFilter = { batchId, status: 'approved' };
-      if (clusterId && clusterId !== 'all') {
+      if (req.user?.role === 'student') {
+        enrollFilter.studentId = req.user._id;
+      } else if (clusterId && clusterId !== 'all') {
         enrollFilter.clusterId = (clusterId === 'unassigned' || clusterId === 'batch') ? null : clusterId;
       }
       scopedEnrollments = await Enrollment.find(enrollFilter)

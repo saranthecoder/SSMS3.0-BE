@@ -12,7 +12,8 @@ const uploadSchema = new mongoose.Schema({
   },
   data: {
     type: Buffer,
-    default: null
+    default: null,
+    select: false
   },
   cloudinaryUrl: {
     type: String,

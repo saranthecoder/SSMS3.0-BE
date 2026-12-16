@@ -549,10 +549,12 @@ module.exports.emitToAll = (event, data) => {
     ioInstance.emit(event, data);
   }
 
-  // Cross-instance propagation
-  module.exports.publishCrossInstance('to_all', 'all', event, data);
+  // Cross-instance propagation (matches SocketBroadcast schema enum 'broadcast')
+  module.exports.publishCrossInstance('broadcast', 'all', event, data);
   return true;
 };
+
+module.exports.broadcast = module.exports.emitToAll;
 
 /**
  * Publishes an event to the lightweight MongoDB broadcast collection for other backend instances.

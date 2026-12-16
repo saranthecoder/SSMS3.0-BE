@@ -1287,12 +1287,14 @@ const getClusterLeaderboard = async (req, res) => {
     const Leetcode = require('../models/Leetcode');
     const LeetcodeSubmission = require('../models/LeetcodeSubmission');
 
-    const [clusters, enrollments] = await Promise.all([
+    const [clusters, myStudentEnrollment] = await Promise.all([
       Cluster.find({ batchId, isDeleted: false }).select('_id name color').sort({ createdAt: 1 }).lean(),
-      Enrollment.find({ batchId, status: 'approved' })
-        .populate('studentId', 'name profileImage leetcodeStreak totalLeetcodeSubmissions points equippedAvatar badges currentTitle profileBorder currentTheme currentNamecolor equippedPet equippedEffect coins level')
-        .populate('clusterId', 'name color isDeleted')
-        .lean()
+      req.user?.role === 'student'
+        ? Enrollment.findOne({ batchId, studentId: req.user._id, status: 'approved' })
+            .select('clusterId clusterNameSnapshot')
+            .populate('clusterId', 'name color isDeleted')
+            .lean()
+        : Promise.resolve(null)
     ]);
 
     const normalizedClusters = clusters.map(c => ({
@@ -1305,7 +1307,7 @@ const getClusterLeaderboard = async (req, res) => {
     let isUnassignedStudent = false;
 
     if (req.user?.role === 'student') {
-      const myEnr = enrollments.find(e => normalizeIdStr(e.studentId) === String(req.user._id));
+      const myEnr = myStudentEnrollment;
       const myClusterDoc = myEnr?.clusterId && typeof myEnr.clusterId === 'object' && !myEnr.clusterId.isDeleted
         ? myEnr.clusterId
         : null;
@@ -1362,12 +1364,12 @@ const getClusterLeaderboard = async (req, res) => {
     } else {
       const computePromise = (async () => {
         try {
+          const enrollments = await Enrollment.find({ batchId, status: 'approved', clusterId: targetClusterId })
+            .populate('studentId', 'name profileImage leetcodeStreak totalLeetcodeSubmissions points equippedAvatar badges currentTitle profileBorder currentTheme currentNamecolor equippedPet equippedEffect coins level')
+            .populate('clusterId', 'name color isDeleted')
+            .lean();
+
           const clusterMemberIds = enrollments
-            .filter(e => {
-              const cDoc = e.clusterId && typeof e.clusterId === 'object' && !e.clusterId.isDeleted ? e.clusterId : null;
-              const cid = cDoc ? String(cDoc._id) : normalizeIdStr(e.clusterId);
-              return cid === targetClusterId;
-            })
             .map(e => e.studentId?._id)
             .filter(Boolean);
 
@@ -1516,7 +1518,7 @@ const getActivityLogs = async (req, res) => {
           { path: 'taskId', select: 'title' }
         ]
       }).lean(),
-      Task.find({ status: { $ne: 'draft' } }).sort({ createdAt: -1 }).limit(30).populate('batchId', 'batchName').lean(),
+      Task.find({ status: { $ne: 'draft' } }).sort({ createdAt: -1 }).limit(30).select('title type createdAt batchId').populate('batchId', 'batchName').lean(),
       StudentAccessLog.find().sort({ createdAt: -1 }).limit(30).lean()
     ]);
 

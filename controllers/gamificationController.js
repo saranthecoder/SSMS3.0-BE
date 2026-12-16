@@ -692,7 +692,9 @@ const getShopCatalog = async (req, res) => {
     if (category) filter.category = category;
 
     const items = await ShopItem.find(filter).sort({ sortOrder: 1, cost: 1 }).lean();
-    const user = await User.findById(req.user._id).lean();
+    const user = await User.findById(req.user._id)
+      .select('role coins equippedAvatar profileBorder currentTitle currentTheme currentNamecolor equippedPet unlockedAvatars unlockedBorders unlockedTitles unlockedThemes unlockedEffects unlockedNamecolors unlockedPets unlockedEmojis badges')
+      .lean();
 
     // Determine which items the user has unlocked
     const unlockedSets = {
@@ -1084,7 +1086,19 @@ const getMissions = async (req, res) => {
       scope,
       startDate: { $lte: now },
       endDate: { $gte: now }
-    }).lean();
+    })
+      .select({
+        title: 1,
+        description: 1,
+        type: 1,
+        target: 1,
+        reward: 1,
+        startDate: 1,
+        endDate: 1,
+        scope: 1,
+        participants: { $elemMatch: { userId: req.user._id } }
+      })
+      .lean();
 
     const result = missions.map(m => {
       const participant = (m.participants || []).find(p => p.userId?.toString() === req.user._id.toString());

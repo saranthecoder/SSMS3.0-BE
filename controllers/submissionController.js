@@ -357,9 +357,9 @@ const getSubmissions = async (req, res) => {
       baseQuery.studentId = req.user._id;
       const ownSubs = await Submission.find(baseQuery)
         .sort({ createdAt: -1 })
-        .select('-textContent')
+        .select('-textContent -codingResult.files -codingResult.testCaseDetails')
         .populate('taskId', 'title maxMarks dueDate')
-        .populate('studentId', 'name email profileImage')
+        .populate('studentId', 'name email equippedAvatar')
         .lean();
       return res.json(ownSubs.filter((s) => Boolean(s.taskId)));
     }
@@ -487,7 +487,8 @@ const getSubmissionById = async (req, res) => {
   try {
     const submission = await Submission.findById(req.params.id)
       .populate('taskId', 'title maxMarks dueDate category')
-      .populate('studentId', 'name email');
+      .populate('studentId', 'name email')
+      .lean();
 
     if (submission) {
       // Check if student is trying to view someone else's submission

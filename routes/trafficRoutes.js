@@ -15,6 +15,13 @@ const {
   getOrInitUsageDoc
 } = require('../utils/renderUsageService');
 
+const PUBLIC_CONFIG_CACHE_TTL_MS = 15 * 1000;
+let publicConfigDbCache = { data: null, timestamp: 0 };
+
+const invalidatePublicConfigCache = () => {
+  publicConfigDbCache = { data: null, timestamp: 0 };
+};
+
 const normalizeMaintenanceState = async (configDoc) => {
   if (!configDoc || !configDoc.maintenanceMode) {
     return {
@@ -83,31 +90,43 @@ const scheduleMaintenanceExpiryBroadcast = (endsAtDate) => {
 // @access  Public
 router.get('/public-config', async (req, res) => {
   try {
-    const servers = await BackendServer.find({ isActive: true });
-    
-    // Auto-heal/correct primary server URL if it points to localhost but is requested via a public domain name
-    const primaryServer = servers.find(s => s.isPrimary);
-    if (primaryServer && primaryServer.url.includes('localhost')) {
-      const requestHost = req.get('host');
-      if (requestHost && !requestHost.includes('localhost') && !requestHost.includes('127.0.0.1')) {
-        const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
-        const currentUrl = `${isSecure ? 'https' : 'http'}://${requestHost}`;
-        
-        // Save correction to database
-        await BackendServer.updateOne({ _id: primaryServer._id }, { $set: { url: currentUrl } });
-        primaryServer.url = currentUrl;
-        console.log(`Auto-corrected primary server URL from localhost to: ${currentUrl}`);
+    const now = Date.now();
+    let servers;
+    let config;
+
+    if (publicConfigDbCache.data && (now - publicConfigDbCache.timestamp) < PUBLIC_CONFIG_CACHE_TTL_MS) {
+      ({ servers, config } = publicConfigDbCache.data);
+    } else {
+      const [dbServers, dbConfig] = await Promise.all([
+        BackendServer.find({ isActive: true }).lean(),
+        TrafficConfig.findOne()
+      ]);
+
+      // Auto-heal/correct primary server URL if it points to localhost but is requested via a public domain name
+      const primaryServer = dbServers.find(s => s.isPrimary);
+      if (primaryServer && primaryServer.url.includes('localhost')) {
+        const requestHost = req.get('host');
+        if (requestHost && !requestHost.includes('localhost') && !requestHost.includes('127.0.0.1')) {
+          const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+          const currentUrl = `${isSecure ? 'https' : 'http'}://${requestHost}`;
+
+          await BackendServer.updateOne({ _id: primaryServer._id }, { $set: { url: currentUrl } });
+          primaryServer.url = currentUrl;
+          console.log(`Auto-corrected primary server URL from localhost to: ${currentUrl}`);
+        }
       }
+
+      servers = dbServers;
+      config = dbConfig;
+      publicConfigDbCache = { data: { servers, config }, timestamp: now };
     }
 
-    const config = await TrafficConfig.findOne();
     const maintenanceMode = await normalizeMaintenanceState(config);
     const liveMetrics = metricsService.getSnapshot();
     const STALE_HEALTH_MS = 15 * 60 * 1000; // 15 minutes
-    const now = Date.now();
-
     const reqHost = (req.get('host') || '').toLowerCase();
 
+    res.setHeader('Cache-Control', 'public, max-age=10');
     res.json({
       apiVersion: BACKEND_API_VERSION,
       policy: config ? config.policy : 'round-robin',
@@ -462,8 +481,12 @@ router.post('/config', protect, admin, async (req, res) => {
 // @access  Public
 router.get('/maintenance', async (req, res) => {
   try {
-    const config = await TrafficConfig.findOne();
+    const now = Date.now();
+    let config = (publicConfigDbCache.data && (now - publicConfigDbCache.timestamp) < PUBLIC_CONFIG_CACHE_TTL_MS)
+      ? publicConfigDbCache.data.config
+      : await TrafficConfig.findOne();
     const maintenanceMode = await normalizeMaintenanceState(config);
+    res.setHeader('Cache-Control', 'public, max-age=10');
     res.json({ maintenanceMode });
   } catch (error) {
     res.status(500).json({ message: 'Error retrieving maintenance mode', error: error.message });
@@ -502,6 +525,7 @@ router.post('/maintenance', protect, admin, async (req, res) => {
         startedByName: req.user?.name || 'Admin'
       };
       await config.save();
+      invalidatePublicConfigCache();
       const state = await normalizeMaintenanceState(config);
       scheduleMaintenanceExpiryBroadcast(parsedEnd);
       try {
@@ -522,6 +546,7 @@ router.post('/maintenance', protect, admin, async (req, res) => {
       startedByName: ''
     };
     await config.save();
+    invalidatePublicConfigCache();
     scheduleMaintenanceExpiryBroadcast(null);
     const cleared = { enabled: false, endsAt: null, message: '', startedAt: null, startedByName: '' };
     try {
@@ -546,14 +571,13 @@ async function probeRegisteredServers(reqHost = '') {
   const servers = await BackendServer.find({ isActive: true });
   const config = await TrafficConfig.findOne();
   const requestsCount = config ? (config.requestsPerPing || 1) : 1;
-  const pingResults = [];
 
   const localMetrics = metricsService.getSnapshot();
   const FAILURE_THRESHOLD = 2;
   const PROBE_TIMEOUT_MS = 5000;
   const normalizedHost = (reqHost || '').toLowerCase();
 
-  for (const server of servers) {
+  const pingResults = await Promise.all(servers.map(async (server) => {
     let totalLatency = 0;
     let successfulReqs = 0;
     let lastFailureReason = '';
@@ -668,7 +692,7 @@ async function probeRegisteredServers(reqHost = '') {
       server.status = 'online';
       await server.save();
 
-      pingResults.push({
+      return {
         id: server._id.toString(),
         _id: server._id.toString(),
         name: server.name,
@@ -682,41 +706,43 @@ async function probeRegisteredServers(reqHost = '') {
         cpuUsage: server.cpuUsage,
         memoryUsage: server.memoryUsage,
         requestsSent: requestsCount
-      });
-    } else {
-      server.consecutiveFailures = (server.consecutiveFailures || 0) + 1;
-      server.consecutiveSuccesses = 0;
-      server.failureReason = lastFailureReason;
-      server.cpuUsage = null;
-      server.memoryUsage = null;
-      server.avgProcessingLatencyMs = null;
-
-      if (incompatibleVersionReason || server.consecutiveFailures >= FAILURE_THRESHOLD) {
-        server.consecutiveFailures = Math.max(FAILURE_THRESHOLD, server.consecutiveFailures);
-        server.status = 'offline';
-        server.responseTime = 0;
-      }
-
-      await server.save();
-
-      pingResults.push({
-        id: server._id.toString(),
-        _id: server._id.toString(),
-        name: server.name,
-        url: server.url,
-        status: server.status,
-        failureReason: lastFailureReason,
-        responseTime: 0,
-        avgProcessingLatencyMs: null,
-        consecutiveFailures: server.consecutiveFailures,
-        consecutiveSuccesses: 0,
-        lastHealthCheck: server.lastHealthCheck,
-        cpuUsage: null,
-        memoryUsage: null,
-        requestsSent: requestsCount
-      });
+      };
     }
-  }
+
+    server.consecutiveFailures = (server.consecutiveFailures || 0) + 1;
+    server.consecutiveSuccesses = 0;
+    server.failureReason = lastFailureReason;
+    server.cpuUsage = null;
+    server.memoryUsage = null;
+    server.avgProcessingLatencyMs = null;
+
+    if (incompatibleVersionReason || server.consecutiveFailures >= FAILURE_THRESHOLD) {
+      server.consecutiveFailures = Math.max(FAILURE_THRESHOLD, server.consecutiveFailures);
+      server.status = 'offline';
+      server.responseTime = 0;
+    }
+
+    await server.save();
+
+    return {
+      id: server._id.toString(),
+      _id: server._id.toString(),
+      name: server.name,
+      url: server.url,
+      status: server.status,
+      failureReason: lastFailureReason,
+      responseTime: 0,
+      avgProcessingLatencyMs: null,
+      consecutiveFailures: server.consecutiveFailures,
+      consecutiveSuccesses: 0,
+      lastHealthCheck: server.lastHealthCheck,
+      cpuUsage: null,
+      memoryUsage: null,
+      requestsSent: requestsCount
+    };
+  }));
+
+  invalidatePublicConfigCache();
   return pingResults;
 }
 
@@ -882,5 +908,6 @@ router.post('/render-usage/refresh', protect, admin, async (req, res) => {
 
 router.BACKEND_API_VERSION = BACKEND_API_VERSION;
 router.probeRegisteredServers = probeRegisteredServers;
+router.invalidatePublicConfigCache = invalidatePublicConfigCache;
 
 module.exports = router;

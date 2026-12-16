@@ -68,11 +68,10 @@ router.post('/', upload.single('file'), async (req, res) => {
         public_id: uniqueFilename.split('.')[0]
       });
 
-      const isPdf = req.file.mimetype === 'application/pdf' || safeFilename.toLowerCase().endsWith('.pdf');
       uploadItem = new Upload({
         filename: uniqueFilename,
         contentType: req.file.mimetype,
-        data: (isPdf && req.file.buffer && req.file.buffer.length <= 10 * 1024 * 1024) ? req.file.buffer : null,
+        data: null,
         cloudinaryUrl: cldResult.secure_url,
         cloudinaryPublicId: cldResult.public_id,
         storageType: 'cloudinary'

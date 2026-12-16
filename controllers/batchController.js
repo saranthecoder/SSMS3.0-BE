@@ -80,8 +80,6 @@ const createBatch = async (req, res) => {
 // @access  Private
 const getBatches = async (req, res) => {
   try {
-    await autoCloseExpiredBatches();
-
     let query = {};
     if (req.user && req.user.role === 'mentor') {
       const uId = req.user._id;
@@ -220,7 +218,9 @@ const getBatchReport = async (req, res) => {
     const roundToTwo = (val) => typeof val === 'number' ? Math.round((val + Number.EPSILON) * 100) / 100 : val;
 
     // 1. Get all students enrolled in this batch
-    const enrollments = await Enrollment.find({ batchId, status: 'approved' }).populate('studentId').lean();
+    const enrollments = await Enrollment.find({ batchId, status: 'approved' })
+      .populate('studentId', 'name email rollNumber')
+      .lean();
     if (!enrollments.length) {
       return res.json([]);
     }
@@ -229,17 +229,23 @@ const getBatchReport = async (req, res) => {
     const studentIds = students.map(s => s._id);
 
     // 2. Get all tasks for this batch
-    const tasks = await Task.find({ batchId, status: { $ne: 'draft' } }).sort({ createdAt: 1 }).lean();
+    const tasks = await Task.find({ batchId, status: { $ne: 'draft' } })
+      .select('_id maxMarks category isOptional')
+      .sort({ createdAt: 1 })
+      .lean();
     const taskIds = tasks.map(t => t._id);
 
     // 4. Get all mock drives for this batch
     const MockDrive = require('../models/MockDrive');
-    const mockDrives = await MockDrive.find({ batchId }).sort({ date: 1 }).lean();
+    const mockDrives = await MockDrive.find({ batchId })
+      .select('_id title maxMarks date')
+      .sort({ date: 1 })
+      .lean();
     const mockDriveIds = mockDrives.map(md => md._id);
 
     // 5. Get all submissions, mock drive scores and attendance records in parallel
     const MockDriveScore = require('../models/MockDriveScore');
-    const batch = await Batch.findById(batchId).lean();
+    const batch = await Batch.findById(batchId).select('startDate').lean();
 
     const attQuery = { studentId: { $in: studentIds } };
     if (batch && batch.startDate) {
@@ -248,13 +254,22 @@ const getBatchReport = async (req, res) => {
     }
 
     const [submissions, mockDriveScores, attendanceRecords] = await Promise.all([
-      Submission.find({ studentId: { $in: studentIds }, taskId: { $in: taskIds } }).lean(),
-      MockDriveScore.find({ studentId: { $in: studentIds }, mockDriveId: { $in: mockDriveIds } }).lean(),
-      Attendance.find(attQuery).sort({ dateStr: 1 }).lean()
+      Submission.find({ studentId: { $in: studentIds }, taskId: { $in: taskIds } })
+        .select('_id studentId taskId status')
+        .lean(),
+      MockDriveScore.find({ studentId: { $in: studentIds }, mockDriveId: { $in: mockDriveIds } })
+        .select('studentId mockDriveId totalMarksObtained isAbsent')
+        .lean(),
+      Attendance.find(attQuery)
+        .select('studentId dateStr workHours sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds isLeave status')
+        .sort({ dateStr: 1 })
+        .lean()
     ]);
 
     const submissionIds = submissions.map(s => s._id);
-    const grades = await Grade.find({ submissionId: { $in: submissionIds } }).lean();
+    const grades = await Grade.find({ submissionId: { $in: submissionIds } })
+      .select('submissionId marksObtained')
+      .lean();
 
     // Optimize aggregation using Hash Maps for O(1) lookups
     const gradeMap = {};

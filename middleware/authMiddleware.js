@@ -22,7 +22,9 @@ const getCachedUser = async (userId) => {
     return cached.user;
   }
 
-  const user = await User.findById(userId).select('-password').lean();
+  const user = await User.findById(userId)
+    .select('-password -rewardHistory -treasureChests -achievementProgress -secretAchievements -unlockedAvatars -unlockedBorders -unlockedTitles -unlockedThemes -unlockedEffects -unlockedNamecolors -unlockedPets -unlockedEmojis -badges')
+    .lean();
   if (user) {
     // Keep cache bounded to at most 1,000 entries
     if (userCache.size > 1000) {
