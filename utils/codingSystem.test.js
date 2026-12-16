@@ -15,7 +15,10 @@ const {
   isCloudSandboxInfraError,
   isCompilerInfraError,
   buildCompilerInfraResponsePayload,
-  executeViaCloudFallback
+  executeViaCloudFallback,
+  executeCloudWithStreamingWaves,
+  createExecutionQueue,
+  getCompilerQueueStats
 } = require('./codeExecutionService');
 const { analyzeStudentCodeComplexity } = require('./saruCodeAnalyzer');
 const {
@@ -545,5 +548,163 @@ test('Wandbox Java cloud fallback executes 30 test cases in a single HTTP batch 
     assert.equal(wandboxHttpCalls, 1, '30 test cases must execute in 1 Wandbox HTTP batch request');
   } finally {
     global.fetch = originalFetch;
+  }
+});
+
+test('createExecutionQueue enforces concurrency, notifies waiters, and rejects overload with 503', async () => {
+  const queue = createExecutionQueue({ concurrency: 2, maxQueued: 2 });
+  assert.equal(typeof getCompilerQueueStats, 'function');
+
+  let activeCount = 0;
+  let maxObservedActive = 0;
+  const gates = [];
+  const makeJob = (id) =>
+    () =>
+      new Promise((resolve) => {
+        activeCount += 1;
+        maxObservedActive = Math.max(maxObservedActive, activeCount);
+        gates.push(() => {
+          activeCount -= 1;
+          resolve(id);
+        });
+      });
+
+  const p1 = queue.enqueue(makeJob('j1'));
+  const p2 = queue.enqueue(makeJob('j2'));
+  const updates3 = [];
+  const updates4 = [];
+  const p3 = queue.enqueue(makeJob('j3'), { onQueueUpdate: (u) => updates3.push(u.position) });
+  const p4 = queue.enqueue(makeJob('j4'), { onQueueUpdate: (u) => updates4.push(u.position) });
+
+  // 5th enqueue exceeds maxQueued=2 (2 active + 2 waiting) -> must fail cleanly with 503 overloaded
+  await assert.rejects(
+    () => queue.enqueue(makeJob('j5')),
+    (err) => err && err.status === 503 && err.overloaded === true && err.isNetworkOrCompilerInfra === true
+  );
+
+  assert.equal(queue.getStats().active, 2);
+  assert.equal(queue.getStats().queued, 2);
+  assert.equal(updates3[0], 1);
+  assert.equal(updates4[0], 2);
+
+  // Release all 4 queued/active jobs cleanly
+  let releasedCount = 0;
+  while (releasedCount < 4) {
+    if (gates.length > 0) {
+      const release = gates.shift();
+      release();
+      releasedCount += 1;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  const results = await Promise.all([p1, p2, p3, p4]);
+  assert.deepEqual(results.sort(), ['j1', 'j2', 'j3', 'j4']);
+  assert.equal(maxObservedActive, 2);
+  assert.equal(queue.getStats().active, 0);
+  assert.equal(queue.getStats().queued, 0);
+});
+
+test('executeCloudWithStreamingWaves emits 1..30 case_result events across progressive sample-first waves', async () => {
+  const originalFetch = global.fetch;
+  const waveSizes = [];
+
+  try {
+    global.fetch = async (url, opts) => {
+      const target = String(url);
+      if (target.includes('judge0')) {
+        return { ok: false, status: 401 };
+      }
+      if (target.includes('wandbox.org')) {
+        const body = JSON.parse(opts.body);
+        const stdinLines = String(body.stdin || '').trim().split('\n').filter(Boolean);
+        const headerParts = String(stdinLines[0] || '').trim().split(/\s+/);
+        const count = Number(headerParts[headerParts.length - 1] || 0);
+        const b64Inputs = stdinLines.slice(1, 1 + count);
+        waveSizes.push(b64Inputs.length);
+        const lines = b64Inputs.map((b64, idx) => {
+          const decoded = Buffer.from(b64, 'base64').toString('utf8').trim();
+          const outB64 = Buffer.from(`${Number(decoded) * 5}\n`, 'utf8').toString('base64');
+          return `__SSMS_CASE__|${idx}|0|0|4|${outB64}|`;
+        }).join('\n');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: '0',
+            program_output: `${lines}\n`,
+            program_error: ''
+          })
+        };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const cases30 = Array.from({ length: 30 }, (_, i) => ({
+      input: `${i}`,
+      expectedOutput: `${i * 5}`,
+      isSample: i < 2
+    }));
+
+    const streamedEvents = [];
+    const res = await executeCloudWithStreamingWaves({
+      language: 'java',
+      files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] args) {} }' }],
+      entryFile: 'Main.java',
+      testCases: cases30,
+      timeLimitMs: 5000,
+      onEvent: (ev) => streamedEvents.push(ev)
+    });
+
+    assert.equal(res.compiled, true);
+    assert.equal(res.passedCount, 30);
+    assert.equal(res.totalCount, 30);
+    assert.deepEqual(waveSizes, [2, 10, 10, 8], 'Expected sample-first wave (2) followed by waves of 10, 10, 8');
+
+    const caseEvents = streamedEvents.filter((ev) => ev.type === 'case_result');
+    assert.equal(caseEvents.length, 30);
+    assert.equal(caseEvents[0].completed, 1);
+    assert.equal(caseEvents[29].completed, 30);
+    assert.equal(caseEvents[29].total, 30);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('runAgainstTestCases deduplicates 50 simultaneous classroom runs and replays 30 live case events to every caller', async () => {
+  const uniqueSalt = `${Date.now()}_${Math.random()}`;
+  const jsFiles = [
+    {
+      filename: 'main.js',
+      content: `// salt ${uniqueSalt}\nconst fs = require('fs');\nconst n = Number(fs.readFileSync(0, 'utf8').trim() || '0');\nconsole.log(n * 2);`
+    }
+  ];
+  const cases30 = Array.from({ length: 30 }, (_, i) => ({
+    input: `${i + 1}`,
+    expectedOutput: `${(i + 1) * 2}`,
+    isSample: i < 2
+  }));
+
+  const eventCounts = new Array(50).fill(0);
+  const runs = Array.from({ length: 50 }, (_, idx) =>
+    runAgainstTestCases({
+      language: 'javascript',
+      files: jsFiles,
+      entryFile: 'main.js',
+      testCases: cases30,
+      timeLimitMs: 4000,
+      onEvent: (ev) => {
+        if (ev.type === 'case_result') eventCounts[idx] += 1;
+      }
+    })
+  );
+
+  const settled = await Promise.all(runs);
+  assert.equal(settled.length, 50);
+  for (let i = 0; i < 50; i += 1) {
+    assert.equal(settled[i].compiled, true);
+    assert.equal(settled[i].passedCount, 30);
+    assert.equal(settled[i].totalCount, 30);
+    assert.equal(eventCounts[i], 30, `Caller ${i} should receive all 30 case_result events`);
   }
 });

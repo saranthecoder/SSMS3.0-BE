@@ -1,7 +1,9 @@
 const fs = require('fs/promises');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { coalesceCached } = require('./responseCache');
 
 const MAX_FILES = 20;
 const MAX_FILE_BYTES = 64 * 1024;
@@ -9,12 +11,82 @@ const MAX_OUTPUT_BYTES = 256 * 1024;
 const BATCH_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_TEST_CASES = Number(process.env.MAX_TEST_CASES) || 100;
 const MAX_CASES_PER_CLOUD_BATCH = Number(process.env.MAX_CASES_PER_CLOUD_BATCH) || 50;
+const MAX_CASES_PER_STREAM_WAVE = Number(process.env.MAX_CASES_PER_STREAM_WAVE) || 10;
 const MAX_TIMEOUT_MS = 8000;
 const CLOUD_TIMEOUT_MS = 18000;
 const MAX_CONCURRENT_LOCAL_RUNS = Number(process.env.MAX_CONCURRENT_LOCAL_RUNS) || 2;
+const MAX_CONCURRENT_CLOUD_RUNS = Number(process.env.MAX_CONCURRENT_CLOUD_RUNS) || 3;
+const MAX_QUEUED_EXEC_JOBS = Number(process.env.MAX_QUEUED_EXEC_JOBS) || 18;
 const MAX_LOCAL_EXEC_RSS_MB = Number(process.env.MAX_LOCAL_EXEC_RSS_MB) || 355;
 const localCompilerCache = new Map();
 let activeLocalRuns = 0;
+
+const createExecutionQueue = ({ concurrency = 3, maxQueued = 18 } = {}) => {
+  let active = 0;
+  const waiting = [];
+
+  const notifyQueue = () => {
+    waiting.forEach((entry, idx) => {
+      if (typeof entry.onQueueUpdate === 'function') {
+        try {
+          entry.onQueueUpdate({ position: idx + 1, totalWaiting: waiting.length });
+        } catch {}
+      }
+    });
+  };
+
+  const runNext = () => {
+    while (active < concurrency && waiting.length > 0) {
+      const next = waiting.shift();
+      active += 1;
+      notifyQueue();
+      Promise.resolve()
+        .then(next.fn)
+        .then(next.resolve, next.reject)
+        .finally(() => {
+          active = Math.max(0, active - 1);
+          runNext();
+        });
+    }
+  };
+
+  const enqueue = (fn, { onQueueUpdate = null } = {}) =>
+    new Promise((resolve, reject) => {
+      if (active < concurrency && waiting.length === 0) {
+        active += 1;
+        Promise.resolve()
+          .then(fn)
+          .then(resolve, reject)
+          .finally(() => {
+            active = Math.max(0, active - 1);
+            runNext();
+          });
+        return;
+      }
+
+      if (waiting.length >= maxQueued) {
+        const err = new Error('Compiler queue busy on this node. Routing to another healthy server...');
+        err.status = 503;
+        err.overloaded = true;
+        err.retryable = true;
+        err.isNetworkOrCompilerInfra = true;
+        reject(err);
+        return;
+      }
+
+      waiting.push({ fn, resolve, reject, onQueueUpdate });
+      notifyQueue();
+    });
+
+  const getStats = () => ({ active, queued: waiting.length, concurrency, maxQueued });
+
+  return { enqueue, getStats };
+};
+
+const compilerDispatchQueue = createExecutionQueue({
+  concurrency: MAX_CONCURRENT_CLOUD_RUNS,
+  maxQueued: MAX_QUEUED_EXEC_JOBS
+});
 
 const getLocalExecutionCapacity = (rssMbOverride = null) => {
   const rssMb = rssMbOverride !== null ? Number(rssMbOverride) : Math.round(process.memoryUsage().rss / (1024 * 1024));
@@ -139,7 +211,7 @@ const sanitizeWorkspaceFiles = (files = []) => {
   return clean;
 };
 
-const runSpawnCommand = (cmd, args = [], { cwd, stdin = '', timeoutMs = 5000, maxOutputBytes = MAX_OUTPUT_BYTES, maxTimeoutCapMs = MAX_TIMEOUT_MS } = {}) =>
+const runSpawnCommand = (cmd, args = [], { cwd, stdin = '', timeoutMs = 5000, maxOutputBytes = MAX_OUTPUT_BYTES, maxTimeoutCapMs = MAX_TIMEOUT_MS, onStdoutLine = null } = {}) =>
   new Promise((resolve) => {
     const start = Date.now();
     const safeEnv = {
@@ -165,6 +237,7 @@ const runSpawnCommand = (cmd, args = [], { cwd, stdin = '', timeoutMs = 5000, ma
     let stdoutBuf = Buffer.alloc(0);
     let stderrBuf = Buffer.alloc(0);
     let timedOut = false;
+    let lineCarry = '';
 
     const effectiveTimeout = Math.min(maxTimeoutCapMs, Math.max(500, Number(timeoutMs) || 5000));
     const timer = setTimeout(() => {
@@ -177,6 +250,17 @@ const runSpawnCommand = (cmd, args = [], { cwd, stdin = '', timeoutMs = 5000, ma
     proc.stdout.on('data', (chunk) => {
       if (stdoutBuf.length < maxOutputBytes) {
         stdoutBuf = Buffer.concat([stdoutBuf, chunk]).subarray(0, maxOutputBytes);
+      }
+      if (typeof onStdoutLine === 'function') {
+        lineCarry += chunk.toString('utf8');
+        let nlIdx;
+        while ((nlIdx = lineCarry.indexOf('\n')) !== -1) {
+          const line = lineCarry.slice(0, nlIdx).replace(/\r$/, '');
+          lineCarry = lineCarry.slice(nlIdx + 1);
+          if (line) {
+            try { onStdoutLine(line); } catch {}
+          }
+        }
       }
     });
     proc.stderr.on('data', (chunk) => {
@@ -198,6 +282,9 @@ const runSpawnCommand = (cmd, args = [], { cwd, stdin = '', timeoutMs = 5000, ma
 
     proc.on('close', (code) => {
       clearTimeout(timer);
+      if (typeof onStdoutLine === 'function' && lineCarry.trim()) {
+        try { onStdoutLine(lineCarry.replace(/\r$/, '')); } catch {}
+      }
       const runtimeMs = Date.now() - start;
       let stderrText = stderrBuf.toString('utf8');
       if (timedOut) {
@@ -674,29 +761,28 @@ const buildJavaBatchStdinPayload = (entryClass, timeLimitMs, testCases = []) => 
   return `${lines.join('\n')}\n`;
 };
 
-const parseJavaBatchOutput = (stdoutText = '', testCases = [], startOffset = 0, timeLimitMs = 5000) => {
-  const parsedMap = new Map();
-  const lines = String(stdoutText || '').split(/\r?\n/);
-  for (const line of lines) {
-    if (!line.startsWith('__SSMS_CASE__|')) continue;
-    const parts = line.split('|');
-    if (parts.length < 7) continue;
-    const idx = Number(parts[1]);
-    if (!Number.isInteger(idx) || idx < 0 || idx >= testCases.length) continue;
-    const exitCode = Number(parts[2]) || 0;
-    const timedOut = parts[3] === '1';
-    const runtimeMs = Number(parts[4]) || 0;
-    const actualOutput = parts[5] ? Buffer.from(parts[5], 'base64').toString('utf8') : '';
-    let stderr = parts[6] ? Buffer.from(parts[6], 'base64').toString('utf8') : '';
-    if (timedOut && !stderr) {
-      stderr = `Time Limit Exceeded (${timeLimitMs}ms)`;
-    }
-    const tc = testCases[idx];
-    const actualNorm = normalizeOutput(actualOutput);
-    const expectedNorm = normalizeOutput(tc.expectedOutput);
-    const passed = !timedOut && exitCode === 0 && actualNorm === expectedNorm;
+const parseJavaBatchLine = (line = '', testCases = [], startOffset = 0, timeLimitMs = 5000) => {
+  if (!line || !line.startsWith('__SSMS_CASE__|')) return null;
+  const parts = line.split('|');
+  if (parts.length < 7) return null;
+  const idx = Number(parts[1]);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= testCases.length) return null;
+  const exitCode = Number(parts[2]) || 0;
+  const timedOut = parts[3] === '1';
+  const runtimeMs = Number(parts[4]) || 0;
+  const actualOutput = parts[5] ? Buffer.from(parts[5], 'base64').toString('utf8') : '';
+  let stderr = parts[6] ? Buffer.from(parts[6], 'base64').toString('utf8') : '';
+  if (timedOut && !stderr) {
+    stderr = `Time Limit Exceeded (${timeLimitMs}ms)`;
+  }
+  const tc = testCases[idx];
+  const actualNorm = normalizeOutput(actualOutput);
+  const expectedNorm = normalizeOutput(tc.expectedOutput);
+  const passed = !timedOut && exitCode === 0 && actualNorm === expectedNorm;
 
-    parsedMap.set(idx, {
+  return {
+    localIdx: idx,
+    row: {
       index: startOffset + idx + 1,
       isSample: tc.isSample !== false,
       input: tc.input || '',
@@ -713,7 +799,18 @@ const parseJavaBatchOutput = (stdoutText = '', testCases = [], startOffset = 0, 
           : passed
             ? 'Accepted'
             : 'Wrong Answer'
-    });
+    }
+  };
+};
+
+const parseJavaBatchOutput = (stdoutText = '', testCases = [], startOffset = 0, timeLimitMs = 5000) => {
+  const parsedMap = new Map();
+  const lines = String(stdoutText || '').split(/\r?\n/);
+  for (const line of lines) {
+    const parsed = parseJavaBatchLine(line, testCases, startOffset, timeLimitMs);
+    if (parsed) {
+      parsedMap.set(parsed.localIdx, parsed.row);
+    }
   }
   return parsedMap;
 };
@@ -1031,32 +1128,128 @@ const prepareLocalExecution = async ({ tmpDir, files, language, entryFile, timeo
 };
 
 /**
- * Compile workspace once and evaluate against an array of test cases.
+ * Runs cloud fallback execution cleanly in progressive waves when `onEvent` streaming is requested
+ * (sample cases first -> small waves of ~10 cases = max ~3-4 HTTP calls for 30 cases),
+ * emitting each test case result sequentially so the UI shows live 1-by-1 progress cleanly.
  */
-const runAgainstTestCases = async ({
+const executeCloudWithStreamingWaves = async ({
+  language,
   files,
-  language = 'python',
+  entryFile,
+  testCases = [],
+  timeLimitMs = 5000,
+  onEvent = null
+}) => {
+  if (typeof onEvent !== 'function' || testCases.length <= 6) {
+    const res = await executeViaCloudFallback({ language, files, entryFile, testCases, timeLimitMs });
+    if (typeof onEvent === 'function' && res.compiled && Array.isArray(res.results)) {
+      res.results.forEach((row, idx) => {
+        onEvent({ type: 'case_result', completed: idx + 1, total: testCases.length, result: row });
+      });
+    }
+    return res;
+  }
+
+  onEvent({ type: 'compiling', engine: 'cloud-sandbox', totalCount: testCases.length });
+
+  const sampleIndices = [];
+  const otherIndices = [];
+  testCases.forEach((tc, i) => {
+    if (tc?.isSample !== false && sampleIndices.length < 6) sampleIndices.push(i);
+    else otherIndices.push(i);
+  });
+
+  const waveSlices = [];
+  if (sampleIndices.length > 0) waveSlices.push(sampleIndices);
+  const waveSize = Math.max(6, MAX_CASES_PER_STREAM_WAVE);
+  for (let i = 0; i < otherIndices.length; i += waveSize) {
+    waveSlices.push(otherIndices.slice(i, i + waveSize));
+  }
+
+  const orderedResults = new Array(testCases.length);
+  let completedCount = 0;
+  let passedCount = 0;
+  let totalRuntimeMs = 0;
+  let finalEngine = 'wandbox';
+
+  for (const idxList of waveSlices) {
+    const sliceCases = idxList.map((origIdx) => testCases[origIdx]);
+    const waveRes = await executeViaCloudFallback({
+      language,
+      files,
+      entryFile,
+      testCases: sliceCases,
+      timeLimitMs
+    });
+    finalEngine = waveRes.engine || finalEngine;
+    if (!waveRes.compiled) {
+      return {
+        compiled: false,
+        compileError: waveRes.compileError,
+        engine: finalEngine,
+        passedCount: 0,
+        totalCount: testCases.length,
+        totalRuntimeMs: waveRes.totalRuntimeMs || 0,
+        peakMemoryKb: 0,
+        results: []
+      };
+    }
+
+    const waveRows = Array.isArray(waveRes.results) ? waveRes.results : [];
+    for (let j = 0; j < idxList.length; j += 1) {
+      const origIdx = idxList[j];
+      const baseRow = waveRows[j];
+      if (!baseRow) continue;
+      const mappedRow = { ...baseRow, index: origIdx + 1 };
+      orderedResults[origIdx] = mappedRow;
+      completedCount += 1;
+      if (mappedRow.passed) passedCount += 1;
+      totalRuntimeMs += mappedRow.runtimeMs || 0;
+      onEvent({
+        type: 'case_result',
+        completed: completedCount,
+        total: testCases.length,
+        result: mappedRow
+      });
+    }
+  }
+
+  return {
+    compiled: true,
+    compileError: '',
+    engine: finalEngine,
+    passedCount,
+    totalCount: testCases.length,
+    totalRuntimeMs,
+    peakMemoryKb: 0,
+    results: orderedResults.filter(Boolean)
+  };
+};
+
+const runAgainstTestCasesCore = async ({
+  orderedFiles,
+  normLang,
   entryFile = '',
   testCases = [],
-  timeLimitMs = 5000
+  timeLimitMs = 5000,
+  onEvent = null
 }) => {
-  if (Array.isArray(testCases) && testCases.length > MAX_TEST_CASES) {
-    throw new Error(`Maximum ${MAX_TEST_CASES} test cases supported per run (received ${testCases.length}). Please reduce test cases to ${MAX_TEST_CASES} or fewer.`);
-  }
-  const normLang = normalizeLanguage(language);
-  const cleanFiles = sanitizeWorkspaceFiles(files);
-  const orderedFiles = entryFile
-    ? [...cleanFiles.filter((f) => f.filename === entryFile), ...cleanFiles.filter((f) => f.filename !== entryFile)]
-    : cleanFiles;
+  const emit = (ev) => {
+    if (typeof onEvent === 'function') {
+      try { onEvent(ev); } catch {}
+    }
+  };
 
   // Remote Piston mode when configured
   if (process.env.PISTON_API_URL) {
+    emit({ type: 'compiling', engine: 'piston', totalCount: testCases.length });
     const results = [];
     let passedCount = 0;
     let totalRuntimeMs = 0;
 
     for (let i = 0; i < testCases.length; i++) {
       const tc = testCases[i];
+      emit({ type: 'case_start', index: i + 1, total: testCases.length });
       const res = await executeViaRemotePiston({
         language: normLang,
         files: orderedFiles,
@@ -1080,7 +1273,7 @@ const runAgainstTestCases = async ({
       const passed = res.exitCode === 0 && actualNorm === expectedNorm;
       if (passed) passedCount += 1;
       totalRuntimeMs += res.runtimeMs || 0;
-      results.push({
+      const row = {
         index: i + 1,
         isSample: tc.isSample !== false,
         input: tc.input || '',
@@ -1091,7 +1284,9 @@ const runAgainstTestCases = async ({
         runtimeMs: res.runtimeMs || 0,
         passed,
         status: res.timedOut ? 'Time Limit Exceeded' : res.exitCode !== 0 ? 'Runtime Error' : passed ? 'Accepted' : 'Wrong Answer'
-      });
+      };
+      results.push(row);
+      emit({ type: 'case_result', completed: i + 1, total: testCases.length, result: row });
     }
 
     return {
@@ -1106,19 +1301,27 @@ const runAgainstTestCases = async ({
     };
   }
 
-  // If local compiler binary is missing OR web container is under memory/concurrency load, automatically offload to cloud sandbox
+  // If local compiler binary is missing OR web container is under memory/concurrency load, queue and offload cleanly
   const localAvailable = await hasLocalRuntime(normLang);
   const localCapacity = getLocalExecutionCapacity();
   if (!localAvailable || !localCapacity.allowed) {
-    return executeViaCloudFallback({
-      language: normLang,
-      files: orderedFiles,
-      entryFile,
-      testCases,
-      timeLimitMs
-    });
+    return compilerDispatchQueue.enqueue(
+      () => executeCloudWithStreamingWaves({
+        language: normLang,
+        files: orderedFiles,
+        entryFile,
+        testCases,
+        timeLimitMs,
+        onEvent
+      }),
+      {
+        onQueueUpdate: ({ position, totalWaiting }) =>
+          emit({ type: 'queued', position, totalWaiting })
+      }
+    );
   }
 
+  emit({ type: 'compiling', engine: 'local-sandbox', totalCount: testCases.length });
   activeLocalRuns += 1;
   let tmpDir = null;
   try {
@@ -1133,13 +1336,20 @@ const runAgainstTestCases = async ({
     if (!prep.compiled) {
       if (/is not installed on this server/i.test(prep.compileError || '') || isCloudSandboxInfraError(prep.compileError)) {
         localCompilerCache.set(normLang, false);
-        return executeViaCloudFallback({
-          language: normLang,
-          files: orderedFiles,
-          entryFile,
-          testCases,
-          timeLimitMs
-        });
+        return compilerDispatchQueue.enqueue(
+          () => executeCloudWithStreamingWaves({
+            language: normLang,
+            files: orderedFiles,
+            entryFile,
+            testCases,
+            timeLimitMs,
+            onEvent
+          }),
+          {
+            onQueueUpdate: ({ position, totalWaiting }) =>
+              emit({ type: 'queued', position, totalWaiting })
+          }
+        );
       }
       return {
         compiled: false,
@@ -1157,7 +1367,7 @@ const runAgainstTestCases = async ({
     let passedCount = 0;
     let totalRuntimeMs = 0;
 
-    // Fast path for Java multi-case suites: compile batch driver once and run all cases in ONE JVM with fresh ClassLoader isolation
+    // Fast path for Java multi-case suites: compile batch driver once and stream stdout line-by-line from 1 JVM
     if (normLang === 'java' && testCases.length > 1) {
       try {
         const entryClass = resolveJavaMainClassName(orderedFiles, entryFile);
@@ -1168,6 +1378,7 @@ const runAgainstTestCases = async ({
           { cwd: tmpDir, timeoutMs: 7000 }
         );
         if (driverComp.exitCode === 0) {
+          const streamedMap = new Map();
           const batchRun = await runSpawnCommand(
             'java',
             ['-Xms16m', '-Xmx96m', '-XX:+UseSerialGC', '-cp', '.', '__SSMSBatchDriver'],
@@ -1176,10 +1387,22 @@ const runAgainstTestCases = async ({
               stdin: buildJavaBatchStdinPayload(entryClass, timeLimitMs, testCases),
               timeoutMs: Math.min(60000, Math.max(8000, testCases.length * 1500)),
               maxTimeoutCapMs: 60000,
-              maxOutputBytes: BATCH_OUTPUT_BYTES
+              maxOutputBytes: BATCH_OUTPUT_BYTES,
+              onStdoutLine: (line) => {
+                const parsed = parseJavaBatchLine(line, testCases, 0, timeLimitMs);
+                if (parsed && !streamedMap.has(parsed.localIdx)) {
+                  streamedMap.set(parsed.localIdx, parsed.row);
+                  emit({
+                    type: 'case_result',
+                    completed: streamedMap.size,
+                    total: testCases.length,
+                    result: parsed.row
+                  });
+                }
+              }
             }
           );
-          const parsedMap = parseJavaBatchOutput(batchRun.stdout, testCases, 0, timeLimitMs);
+          const parsedMap = streamedMap.size > 0 ? streamedMap : parseJavaBatchOutput(batchRun.stdout, testCases, 0, timeLimitMs);
           if (parsedMap.size > 0) {
             for (let i = 0; i < testCases.length; i += 1) {
               let row = parsedMap.get(i);
@@ -1205,6 +1428,12 @@ const runAgainstTestCases = async ({
                   passed,
                   status: singleExec.timedOut ? 'Time Limit Exceeded' : singleExec.exitCode !== 0 ? 'Runtime Error' : passed ? 'Accepted' : 'Wrong Answer'
                 };
+                emit({
+                  type: 'case_result',
+                  completed: i + 1,
+                  total: testCases.length,
+                  result: row
+                });
               }
               if (row.passed) passedCount += 1;
               totalRuntimeMs += row.runtimeMs || 0;
@@ -1228,6 +1457,7 @@ const runAgainstTestCases = async ({
     }
 
     for (let i = 0; i < testCases.length; i++) {
+      emit({ type: 'case_start', index: i + 1, total: testCases.length });
       const tc = testCases[i];
       const execRes = await runSpawnCommand(prep.cmd, prep.args, {
         cwd: tmpDir,
@@ -1240,7 +1470,7 @@ const runAgainstTestCases = async ({
       if (passed) passedCount += 1;
       totalRuntimeMs += execRes.runtimeMs || 0;
 
-      results.push({
+      const row = {
         index: i + 1,
         isSample: tc.isSample !== false,
         input: tc.input || '',
@@ -1257,7 +1487,9 @@ const runAgainstTestCases = async ({
             : passed
               ? 'Accepted'
               : 'Wrong Answer'
-      });
+      };
+      results.push(row);
+      emit({ type: 'case_result', completed: i + 1, total: testCases.length, result: row });
     }
 
     return {
@@ -1276,6 +1508,69 @@ const runAgainstTestCases = async ({
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   }
+};
+
+/**
+ * Compile workspace once and evaluate against an array of test cases.
+ * Supports deduplication across identical concurrent classroom runs + live streaming events via `onEvent`.
+ */
+const runAgainstTestCases = async ({
+  files,
+  language = 'python',
+  entryFile = '',
+  testCases = [],
+  timeLimitMs = 5000,
+  onEvent = null,
+  skipCache = false
+}) => {
+  if (Array.isArray(testCases) && testCases.length > MAX_TEST_CASES) {
+    throw new Error(`Maximum ${MAX_TEST_CASES} test cases supported per run (received ${testCases.length}). Please reduce test cases to ${MAX_TEST_CASES} or fewer.`);
+  }
+  const normLang = normalizeLanguage(language);
+  const cleanFiles = sanitizeWorkspaceFiles(files);
+  const orderedFiles = entryFile
+    ? [...cleanFiles.filter((f) => f.filename === entryFile), ...cleanFiles.filter((f) => f.filename !== entryFile)]
+    : cleanFiles;
+
+  if (skipCache || testCases.length === 0) {
+    return runAgainstTestCasesCore({ orderedFiles, normLang, entryFile, testCases, timeLimitMs, onEvent });
+  }
+
+  const execSignature = crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ normLang, entryFile, orderedFiles, testCases, timeLimitMs }))
+    .digest('hex');
+
+  let computedInline = false;
+  const result = await coalesceCached(`code_exec:${execSignature}`, 25000, async () => {
+    computedInline = true;
+    return runAgainstTestCasesCore({
+      orderedFiles,
+      normLang,
+      entryFile,
+      testCases,
+      timeLimitMs,
+      onEvent
+    });
+  });
+
+  // If served from warm/coalesced cache, replay streaming progress cleanly so UI updates 1..N
+  if (!computedInline && typeof onEvent === 'function' && result) {
+    if (!result.compiled) {
+      onEvent({ type: 'compile_error', compileError: result.compileError });
+    } else if (Array.isArray(result.results)) {
+      result.results.forEach((row, idx) => {
+        onEvent({
+          type: 'case_result',
+          completed: idx + 1,
+          total: result.results.length,
+          result: row
+        });
+      });
+    }
+  }
+
+  return result;
 };
 
 /**
@@ -1438,11 +1733,14 @@ module.exports = {
   sanitizeWorkspaceFiles,
   hasLocalRuntime,
   getLocalExecutionCapacity,
+  createExecutionQueue,
+  getCompilerQueueStats: () => compilerDispatchQueue.getStats(),
   prepareWandboxJavaMain,
   isCloudSandboxInfraError,
   isCompilerInfraError,
   buildCompilerInfraResponsePayload,
   executeViaCloudFallback,
+  executeCloudWithStreamingWaves,
   runAgainstTestCases,
   runTerminalCommand
 };

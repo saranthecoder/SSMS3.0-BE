@@ -44,14 +44,18 @@ const getGamificationStatus = async (req, res) => {
     const levelStats = calculateLevel(user.points || 0);
     const league = getLeagueForLevel(levelStats.level);
 
-    // Import lazily or at module level to check rank
+    const isStudent = user.role === 'student';
     const { isStudentRankOne } = require('./analyticsController');
-    const isRankOne = await isStudentRankOne(user._id);
-
     const Attendance = require('../models/Attendance');
     const todayStr = getISTDateStr();
-    const todayCheckIn = await Attendance.findOne({ studentId: user._id, dateStr: todayStr });
-    const hasCheckedInToday = !!todayCheckIn;
+
+    const [isRankOne, todayCheckIn] = isStudent
+      ? await Promise.all([
+          isStudentRankOne(user._id),
+          Attendance.findOne({ studentId: user._id, dateStr: todayStr }).select('_id').lean()
+        ])
+      : [false, null];
+    const hasCheckedInToday = Boolean(todayCheckIn);
 
     res.json({
       coins: user.coins || 0,

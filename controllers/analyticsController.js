@@ -19,6 +19,7 @@ const {
 } = require('../utils/clusterHelper');
 const { loadStudentAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
 const { isWorkloadCategoryExcludedForStudent } = require('../utils/studentWorkloadHelper');
+const { coalesceCached, invalidateCachePrefix } = require('../utils/responseCache');
 
 const appendWorkloadAndClusterNotifications = async ({
   notifications = [],
@@ -853,6 +854,7 @@ const ADMIN_STATS_CACHE_TTL_MS = 30000; // 30 seconds Cache TTL
 
 const invalidateAdminDashboardCache = () => {
   Object.keys(adminStatsCache).forEach(k => delete adminStatsCache[k]);
+  invalidateCachePrefix('admin_dash:');
 };
 
 const getAdminDashboardStats = async (req, res) => {
@@ -869,97 +871,82 @@ const getAdminDashboardStats = async (req, res) => {
       return res.status(200).json(adminStatsCache[cacheKey].data);
     }
 
-    let startDate;
-    if (timeframe === 'daily') {
-      startDate = new Date();
-      startDate.setDate(startDate.getDate() - 6);
-      startDate.setHours(0, 0, 0, 0);
-    } else if (timeframe === 'weekly') {
-      startDate = new Date();
-      startDate.setDate(startDate.getDate() - 27);
-      startDate.setHours(0, 0, 0, 0);
-    } else if (timeframe === 'monthly') {
-      startDate = new Date();
-      startDate.setMonth(startDate.getMonth() - 11);
-      startDate.setDate(1);
-      startDate.setHours(0, 0, 0, 0);
-    } else if (timeframe === 'yearly') {
-      startDate = new Date();
-      startDate.setFullYear(startDate.getFullYear() - 4);
-      startDate.setMonth(0, 1);
-      startDate.setHours(0, 0, 0, 0);
-    }
-
-    let targetBatchIds = null;
-
-    if (req.user.role === 'mentor') {
-      const mentorBatches = await Batch.find({ mentorId: req.user._id }).select('_id').lean();
-      const mentorBatchIds = mentorBatches.map(b => b._id);
-      if (batchId && batchId !== 'all') {
-        targetBatchIds = [batchId];
-      } else {
-        targetBatchIds = mentorBatchIds;
+    const computeAdminStatsPayload = async () => {
+      let startDate;
+      if (timeframe === 'daily') {
+        startDate = new Date();
+        startDate.setDate(startDate.getDate() - 6);
+        startDate.setHours(0, 0, 0, 0);
+      } else if (timeframe === 'weekly') {
+        startDate = new Date();
+        startDate.setDate(startDate.getDate() - 27);
+        startDate.setHours(0, 0, 0, 0);
+      } else if (timeframe === 'monthly') {
+        startDate = new Date();
+        startDate.setMonth(startDate.getMonth() - 11);
+        startDate.setDate(1);
+        startDate.setHours(0, 0, 0, 0);
+      } else if (timeframe === 'yearly') {
+        startDate = new Date();
+        startDate.setFullYear(startDate.getFullYear() - 4);
+        startDate.setMonth(0, 1);
+        startDate.setHours(0, 0, 0, 0);
       }
-    } else if (batchId && batchId !== 'all') {
-      targetBatchIds = [batchId];
-    }
 
-    let taskFilter = { status: { $ne: 'draft' } };
-    let studentFilter = { role: 'student' };
-    let batchFilter = {};
+      let targetBatchIds = null;
 
-    if (targetBatchIds) {
-      batchFilter._id = { $in: targetBatchIds };
-      taskFilter.batchId = { $in: targetBatchIds };
-      
-      const enrollments = await Enrollment.find({ 
-        batchId: { $in: targetBatchIds }, 
-        status: { $regex: /^approved$/i } 
-      }).select('studentId').lean();
-      const batchStudentIds = enrollments.map(e => e.studentId);
-      studentFilter._id = { $in: batchStudentIds };
-    }
+      if (req.user.role === 'mentor') {
+        const mentorBatches = await Batch.find({ mentorId: req.user._id }).select('_id').lean();
+        const mentorBatchIds = mentorBatches.map(b => b._id);
+        if (batchId && batchId !== 'all') {
+          targetBatchIds = [batchId];
+        } else {
+          targetBatchIds = mentorBatchIds;
+        }
+      } else if (batchId && batchId !== 'all') {
+        targetBatchIds = [batchId];
+      }
 
-    const tasksInScope = await Task.find(taskFilter).select('_id').lean();
-    const taskIdsInScope = tasksInScope.map(t => t._id);
+      let taskFilter = { status: { $ne: 'draft' } };
+      let studentFilter = { role: 'student' };
+      let batchFilter = {};
+      let submissionFilter = {};
+      let gradeFilter = {};
+      let leaveFilter = { status: 'pending' };
+      let attendanceFilter = {
+        dateStr: getISTDateStr(),
+        isActive: true
+      };
+      let recentSubmissionFilter = {
+        $or: [
+          { submittedAt: { $gte: startDate } },
+          { createdAt: { $gte: startDate } }
+        ]
+      };
 
-    let submissionFilter = {};
-    if (targetBatchIds) {
-      submissionFilter.taskId = { $in: taskIdsInScope };
-    }
+      if (targetBatchIds) {
+        batchFilter._id = { $in: targetBatchIds };
+        taskFilter.batchId = { $in: targetBatchIds };
 
-    const scopedSubmissions = await Submission.find(submissionFilter).select('_id').lean();
-    const submissionIdsInScope = scopedSubmissions.map(s => s._id);
+        const [enrollments, tasksInScope] = await Promise.all([
+          Enrollment.find({
+            batchId: { $in: targetBatchIds },
+            status: { $regex: /^approved$/i }
+          }).select('studentId').lean(),
+          Task.find(taskFilter).select('_id').lean()
+        ]);
 
-    let gradeFilter = {};
-    if (targetBatchIds) {
-      gradeFilter.submissionId = { $in: submissionIdsInScope };
-    }
+        const batchStudentIds = enrollments.map(e => e.studentId);
+        const taskIdsInScope = tasksInScope.map(t => t._id);
+        studentFilter._id = { $in: batchStudentIds };
+        submissionFilter.taskId = { $in: taskIdsInScope };
+        recentSubmissionFilter.taskId = { $in: taskIdsInScope };
+        leaveFilter.studentId = { $in: batchStudentIds };
+        attendanceFilter.studentId = { $in: batchStudentIds };
 
-    let recentSubmissionFilter = {
-      $or: [
-        { submittedAt: { $gte: startDate } },
-        { createdAt: { $gte: startDate } }
-      ]
-    };
-    if (targetBatchIds) {
-      recentSubmissionFilter.taskId = { $in: taskIdsInScope };
-    }
-
-    let leaveFilter = { status: 'pending' };
-    let attendanceFilter = {
-      dateStr: getISTDateStr(),
-      isActive: true
-    };
-    if (targetBatchIds) {
-      const enrollments = await Enrollment.find({ 
-        batchId: { $in: targetBatchIds }, 
-        status: { $regex: /^approved$/i } 
-      }).select('studentId').lean();
-      const studentIds = enrollments.map(e => e.studentId);
-      leaveFilter.studentId = { $in: studentIds };
-      attendanceFilter.studentId = { $in: studentIds };
-    }
+        const scopedSubmissions = await Submission.find(submissionFilter).select('_id').lean();
+        gradeFilter.submissionId = { $in: scopedSubmissions.map(s => s._id) };
+      }
 
     const ClusterRequest = require('../models/ClusterRequest');
     const clusterReqScope = {
@@ -1199,25 +1186,30 @@ const getAdminDashboardStats = async (req, res) => {
       }
     } catch {}
 
-    const payload = {
-      totalStudents,
-      totalBatches,
-      totalTasks,
-      pendingReviews,
-      completedReviews: totalGrades,
-      chartData,
-      notifications,
-      pendingLeavesCount: pendingLeaves.length,
-      pendingDisciplinaryAppealsCount,
-      joinRequestsCount: pendingEnrollmentsCount,
-      pendingClusterRequestsCount: pendingClusterRequestsCount || 0,
-      todayAttendance,
-      recentChats
+      return {
+        totalStudents,
+        totalBatches,
+        totalTasks,
+        pendingReviews,
+        completedReviews: totalGrades,
+        chartData,
+        notifications,
+        pendingLeavesCount: pendingLeaves.length,
+        pendingDisciplinaryAppealsCount,
+        joinRequestsCount: pendingEnrollmentsCount,
+        pendingClusterRequestsCount: pendingClusterRequestsCount || 0,
+        todayAttendance,
+        recentChats
+      };
     };
+
+    const payload = refresh === 'true'
+      ? await computeAdminStatsPayload()
+      : await coalesceCached(`admin_dash:${cacheKey}`, ADMIN_STATS_CACHE_TTL_MS, computeAdminStatsPayload);
 
     adminStatsCache[cacheKey] = {
       data: payload,
-      timestamp: now
+      timestamp: Date.now()
     };
 
     res.json(payload);

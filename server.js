@@ -278,8 +278,16 @@ const serveUploadedFile = async (req, res) => {
         res.setHeader('Content-Disposition', `inline; filename="${filename.replace(/"/g, '')}"`);
       }
 
-      // 1. If stored on Cloudinary, stream directly without buffering multi-MB files in Node RAM
+      // 1. If stored on Cloudinary: redirect standard images directly to Cloudinary CDN (zero Node proxy latency/RAM),
+      // while keeping PDF/raw streaming proxy fallback for unsigned raw ACL compatibility.
       if (dbFile.cloudinaryUrl) {
+        const isImageUpload = !isPdf &&
+          !dbFile.cloudinaryUrl.includes('/raw/upload/') &&
+          dbFile.contentType !== 'application/pdf' &&
+          String(dbFile.contentType || '').toLowerCase().startsWith('image/');
+        if (isImageUpload) {
+          return res.redirect(302, dbFile.cloudinaryUrl);
+        }
         const streamed = await streamCloudinaryFileToResponse(dbFile, filename, res);
         if (streamed) return;
       }

@@ -819,6 +819,15 @@ const submitCodingTask = async (req, res) => {
       xpAwarded: actualXpGiven
     });
   } catch (error) {
+    if (error?.overloaded) {
+      return res.status(503).json({
+        message: error.message,
+        overloaded: true,
+        retryable: true,
+        isNetworkOrCompilerInfra: true,
+        retryAfterSeconds: 4
+      });
+    }
     const { isCompilerInfraError, buildCompilerInfraResponsePayload } = require('../utils/codeExecutionService');
     if (isCompilerInfraError(error?.message)) {
       return res.status(503).json(buildCompilerInfraResponsePayload(error));

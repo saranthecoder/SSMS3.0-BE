@@ -7,6 +7,7 @@ const Cluster = require('../models/Cluster');
 const ClusterMembership = require('../models/ClusterMembership');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+const { invalidateCacheKey } = require('../utils/responseCache');
 const { inferTaskWorkloadCategory, WORKLOAD_CATEGORIES } = require('../utils/weeklyWorkloadPublication');
 const { buildFestivalDateSet } = require('../utils/workloadPayload');
 const { filterTasksForStudentClusters, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
@@ -601,6 +602,7 @@ const updateTask = async (req, res) => {
     });
 
     if (task) {
+      invalidateCacheKey(`task_spec:${req.params.id}`);
       const saruAutoAllocation = null;
       if (effectiveStatus !== 'draft') {
         invalidateStudentAnalyticsCache();

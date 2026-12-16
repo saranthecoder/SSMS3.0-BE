@@ -1,0 +1,9 @@
+node_modules
+.env
+.env copy
+.git
+.gitignore
+uploads
+scratch
+temp_input_*.json
+*.log

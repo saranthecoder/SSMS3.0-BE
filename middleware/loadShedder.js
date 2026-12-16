@@ -42,7 +42,7 @@ const extractClientKey = (req) => {
 const createLoadShedder = (options = {}) => {
   const maxRssMb = Number(options.maxRssMb ?? process.env.MAX_RSS_MB) || 410;
   const maxInflight = Number(options.maxInflight ?? process.env.MAX_INFLIGHT_REQUESTS) || 85;
-  const maxHeavyInflight = Number(options.maxHeavyInflight ?? process.env.MAX_HEAVY_INFLIGHT) || 10;
+  const maxHeavyInflight = Number(options.maxHeavyInflight ?? process.env.MAX_HEAVY_INFLIGHT) || 24;
   const maxRpmPerKey = Number(options.maxRpmPerKey ?? process.env.MAX_RPM_PER_KEY) || 240;
   const getMemoryRssMb = options.getMemoryRssMb || (() => Math.round(process.memoryUsage().rss / (1024 * 1024)));
 
