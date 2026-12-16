@@ -1,6 +1,13 @@
 const Task = require('../models/Task');
 const Submission = require('../models/Submission');
-const { runAgainstTestCases, runTerminalCommand, normalizeLanguage, sanitizeWorkspaceFiles } = require('../utils/codeExecutionService');
+const {
+  runAgainstTestCases,
+  runTerminalCommand,
+  normalizeLanguage,
+  sanitizeWorkspaceFiles,
+  isCompilerInfraError,
+  buildCompilerInfraResponsePayload
+} = require('../utils/codeExecutionService');
 const { analyzeStudentCodeComplexity } = require('../utils/saruCodeAnalyzer');
 
 // @desc    Compile & run multi-file workspace against sample/custom test cases + return SaRu AI Complexity
@@ -97,6 +104,9 @@ const runCodingWorkspace = async (req, res) => {
       saruComplexity
     });
   } catch (error) {
+    if (isCompilerInfraError(error?.message)) {
+      return res.status(503).json(buildCompilerInfraResponsePayload(error));
+    }
     res.status(500).json({ message: error.message || 'Code execution failed.' });
   }
 };
@@ -158,6 +168,9 @@ const executeIdeTerminal = async (req, res) => {
       saruComplexity
     });
   } catch (error) {
+    if (isCompilerInfraError(error?.message)) {
+      return res.status(503).json(buildCompilerInfraResponsePayload(error));
+    }
     res.status(500).json({ message: error.message || 'Terminal execution failed.' });
   }
 };

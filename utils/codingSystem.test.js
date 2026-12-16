@@ -12,6 +12,8 @@ const {
   sanitizeWorkspaceFiles,
   prepareWandboxJavaMain,
   isCloudSandboxInfraError,
+  isCompilerInfraError,
+  buildCompilerInfraResponsePayload,
   executeViaCloudFallback
 } = require('./codeExecutionService');
 const { analyzeStudentCodeComplexity } = require('./saruCodeAnalyzer');
@@ -417,4 +419,15 @@ test('isCloudSandboxInfraError detects crun/OCI errors and executeViaCloudFallba
   } finally {
     global.fetch = originalFetch;
   }
+});
+
+test('isCompilerInfraError detects cloud/network failures distinctly from Java syntax/runtime bugs', () => {
+  assert.equal(isCompilerInfraError('Wandbox compiler HTTP 503'), true);
+  assert.equal(isCompilerInfraError('No local java compiler is installed on this server and cloud fallback failed (fetch failed).'), true);
+  assert.equal(isCompilerInfraError('NullPointerException at Main.java:10'), false);
+
+  const payload = buildCompilerInfraResponsePayload(new Error('Wandbox compiler HTTP 503'));
+  assert.equal(payload.errorCategory, 'COMPILER_SERVICE_UNAVAILABLE');
+  assert.equal(payload.isNetworkOrCompilerInfra, true);
+  assert.equal(payload.retryable, true);
 });

@@ -1007,6 +1007,22 @@ const runTerminalCommand = async ({
   };
 };
 
+const isCompilerInfraError = (rawMessage = '') => {
+  const text = String(rawMessage || '');
+  if (!text) return false;
+  if (isCloudSandboxInfraError(text)) return true;
+  return /wandbox|judge0|piston|cloud fallback failed|network unavailable|compiler unavailable|temporarily unavailable|fetch failed|econnreset|econnrefused|etimedout|enotfound|epipe|abort|timed out|http\s*(429|502|503|504)/i.test(text);
+};
+
+const buildCompilerInfraResponsePayload = (err) => ({
+  errorCategory: 'COMPILER_SERVICE_UNAVAILABLE',
+  isNetworkOrCompilerInfra: true,
+  retryable: true,
+  message:
+    'The remote code execution server is temporarily busy or unreachable due to a network/server hiccup. Your code did NOT fail compilation and is safe — wait 5–10 seconds and click Retry.',
+  technicalDetail: String(err?.message || '').slice(0, 220)
+});
+
 module.exports = {
   normalizeLanguage,
   normalizeOutput,
@@ -1014,6 +1030,8 @@ module.exports = {
   hasLocalRuntime,
   prepareWandboxJavaMain,
   isCloudSandboxInfraError,
+  isCompilerInfraError,
+  buildCompilerInfraResponsePayload,
   executeViaCloudFallback,
   runAgainstTestCases,
   runTerminalCommand

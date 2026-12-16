@@ -816,6 +816,10 @@ const submitCodingTask = async (req, res) => {
       xpAwarded: actualXpGiven
     });
   } catch (error) {
+    const { isCompilerInfraError, buildCompilerInfraResponsePayload } = require('../utils/codeExecutionService');
+    if (isCompilerInfraError(error?.message)) {
+      return res.status(503).json(buildCompilerInfraResponsePayload(error));
+    }
     res.status(500).json({ message: error.message || 'Coding submission failed.' });
   }
 };
