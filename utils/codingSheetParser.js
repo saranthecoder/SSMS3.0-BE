@@ -318,9 +318,15 @@ const CODING_SHEET_TEMPLATE = {
 
 function preprocessInputOutputBlocks(raw) {
   if (raw === undefined || raw === null) return '';
-  const text = String(raw).replace(/\r\n/g, '\n').trim();
-  if (!text || text.startsWith('[') || text.includes('=>') || text.includes('->')) {
+  const text = unescapeNewlines(String(raw)).trim();
+  if (!text || text.includes('=>') || text.includes('->')) {
     return raw;
+  }
+  if (text.startsWith('[')) {
+    try {
+      const parsedJson = JSON.parse(text);
+      if (Array.isArray(parsedJson)) return raw;
+    } catch {}
   }
   if (!/(?:^|\n)\s*input\s*:/i.test(text) || !/(?:^|\n)\s*(?:expected\s*)?output\s*:/i.test(text)) {
     return raw;

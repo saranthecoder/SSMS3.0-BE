@@ -1003,6 +1003,7 @@ const getMyAttendanceSummary = async (req, res) => {
       .sort({ dateStr: -1, createdAt: -1 })
       .lean();
     
+    const serverNowMs = Date.now();
     const summaryList = logs.map(log => {
       const reconciled = reconcileSplitSeconds(
         log.sessionDurationSeconds || 0,
@@ -1010,12 +1011,14 @@ const getMyAttendanceSummary = async (req, res) => {
         log.wfhDurationSeconds || 0,
         log.accessType || 'on-site'
       );
-      let currentOnsite = reconciled.onsite;
-      let currentWfh = reconciled.wfh;
+      const baseOnsiteSeconds = reconciled.onsite;
+      const baseWfhSeconds = reconciled.wfh;
+      let currentOnsite = baseOnsiteSeconds;
+      let currentWfh = baseWfhSeconds;
       let currentDuration = Math.max(log.sessionDurationSeconds || 0, currentOnsite + currentWfh);
 
-      if (log.isActive) {
-        const delta = Math.floor((Date.now() - new Date(log.lastCheckInTime).getTime()) / 1000);
+      if (log.isActive && log.lastCheckInTime) {
+        const delta = Math.max(0, Math.floor((serverNowMs - new Date(log.lastCheckInTime).getTime()) / 1000));
         currentDuration += delta;
         if (log.accessType === 'wfh') {
           currentWfh += delta;
@@ -1035,6 +1038,9 @@ const getMyAttendanceSummary = async (req, res) => {
         totalSeconds: currentDuration,
         onsiteSeconds: currentOnsite,
         wfhSeconds: currentWfh,
+        baseOnsiteSeconds,
+        baseWfhSeconds,
+        serverNowMs,
         onsiteMinHours: log.onsiteMinHours || 2,
         onsiteMaxHours: log.onsiteMaxHours || 10,
         wfhMinHours: log.wfhMinHours || 3,
@@ -1047,8 +1053,6 @@ const getMyAttendanceSummary = async (req, res) => {
         isActive: log.isActive,
         isLeave: log.isLeave,
         leaveHours: log.leaveHours,
-        requiredPresentHours: log.minRequiredHours || log.workHours || (log.accessType === 'wfh' ? (log.wfhMinHours || 3) : (log.onsiteMinHours || 2)),
-        maxValidHours: log.maxValidHours || 10,
         status: log.status,
         accessType: log.accessType || 'on-site',
         workHours: log.workHours || dayReqHours,
@@ -1058,6 +1062,7 @@ const getMyAttendanceSummary = async (req, res) => {
       };
     });
     
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json(summaryList);
   } catch (error) {
     res.status(500).json({ message: error.message });

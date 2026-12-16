@@ -8,6 +8,7 @@ const {
 } = require('./codingSheetParser');
 const {
   MAX_TEST_CASES,
+  normalizeDsaStdin,
   runAgainstTestCases,
   runTerminalCommand,
   sanitizeWorkspaceFiles,
@@ -713,10 +714,10 @@ test('runAgainstTestCases deduplicates 50 simultaneous classroom runs and replay
 });
 
 test('sealExecutionProofToken & verifyExecutionProofToken allow fast cross-server submit reuse while blocking tampering and edits', () => {
-  const files = [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] a){ System.out.println(42); } }' }];
+  const files = [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] a){ System.out.println("EXPECTED_987654321"); } }' }];
   const cases = Array.from({ length: 30 }, (_, i) => ({
     input: `${i}`,
-    expectedOutput: '42',
+    expectedOutput: 'EXPECTED_987654321',
     isSample: i < 2
   }));
   const execRes = {
@@ -732,7 +733,7 @@ test('sealExecutionProofToken & verifyExecutionProofToken allow fast cross-serve
       passed: true,
       runtimeMs: 3,
       status: 'Accepted',
-      actualOutput: '42',
+      actualOutput: 'EXPECTED_987654321',
       stderr: ''
     }))
   };
@@ -742,7 +743,7 @@ test('sealExecutionProofToken & verifyExecutionProofToken allow fast cross-serve
   assert.ok(token && token.split('.').length === 3);
 
   // Encrypted token must not leak plaintext expected output or source details
-  assert.equal(token.includes('42'), false);
+  assert.equal(token.includes('EXPECTED_987654321'), false);
 
   // Exact match succeeds cleanly
   const verified = verifyExecutionProofToken(token, { userId: 'stu_1', taskId: 'task_99', execDigest: digest });
@@ -839,4 +840,98 @@ test('getSubmissionById returns full coding submission files, test stats, SaRu A
     Submission.findById = origSubFindById;
     Grade.findOne = origGradeFindOne;
   }
+});
+
+test('DSA array STDIN normalization, Java array execution, error unwrapping, and sheet literal Input:/Output: blocks', async () => {
+  // 1. Normalization of common DSA / LeetCode input shapes
+  assert.equal(normalizeDsaStdin('[1,2,3,2,4,5,1]'), '1 2 3 2 4 5 1\n');
+  assert.equal(normalizeDsaStdin('[[1,2,3],[4,5,6]]'), '1 2 3\n4 5 6\n');
+  assert.equal(normalizeDsaStdin('nums = [2,7,11,15], target = 9'), '2 7 11 15\n9\n');
+  assert.equal(normalizeDsaStdin('1, 2, -3, 4'), '1 2 -3 4\n');
+  assert.equal(normalizeDsaStdin('["flower","flow","flight"]'), 'flower flow flight\n');
+  assert.equal(normalizeDsaStdin('()[]{}'), '()[]{}\n');
+  assert.equal(normalizeDsaStdin('{[()]}'), '{[()]}\n');
+
+  // If student code explicitly strips brackets/splits on commas, preserve raw STDIN
+  assert.equal(
+    normalizeDsaStdin('[1,2,3]', [{ filename: 'Main.java', content: 'sc.nextLine().replace("[","").split(",")' }]),
+    '[1,2,3]\n'
+  );
+
+  // 2. Live Java DSA execution on Find Duplicates with bracketed array input [1,2,3,2,4,5,1]
+  const findDupJava = `import java.util.*;
+public class Main {
+  public static void main(String[] args) {
+    Scanner sc = new Scanner(System.in);
+    Set<Integer> seen = new HashSet<>();
+    Set<Integer> printed = new LinkedHashSet<>();
+    while (sc.hasNextInt()) {
+      int x = sc.nextInt();
+      if (!seen.add(x)) printed.add(x);
+    }
+    StringBuilder sb = new StringBuilder();
+    for (int d : printed) {
+      if (sb.length() > 0) sb.append(' ');
+      sb.append(d);
+    }
+    System.out.println(sb.toString());
+  }
+}`;
+  const dupRes = await runAgainstTestCases({
+    language: 'java',
+    files: [{ filename: 'Main.java', content: findDupJava }],
+    testCases: [
+      { input: '[1,2,3,2,4,5,1]', expectedOutput: '2 1', isSample: true },
+      { input: 'nums = [4,3,2,7,8,2,3,1]', expectedOutput: '2 3', isSample: false },
+      { input: '[[5,5],[5,9]]', expectedOutput: '5', isSample: false }
+    ]
+  });
+  assert.equal(dupRes.compiled, true, dupRes.compileError);
+  assert.equal(dupRes.passedCount, 3);
+  assert.equal(dupRes.results[0].input, '[1,2,3,2,4,5,1]', 'Original display input stays intact');
+
+  // 3. Empty-array nextInt() + nextLine() works cleanly & runtime exceptions unwrap real Java exception name
+  const nextLineJava = `import java.util.*;
+public class Main {
+  public static void main(String[] args) {
+    Scanner sc = new Scanner(System.in);
+    int n = sc.nextInt();
+    sc.nextLine();
+    String line = sc.hasNextLine() ? sc.nextLine().trim() : "";
+    System.out.println(n == 0 ? 0 : line.split("\\\\s+").length);
+  }
+}`;
+  const emptyArrRes = await runAgainstTestCases({
+    language: 'java',
+    files: [{ filename: 'Main.java', content: nextLineJava }],
+    testCases: [
+      { input: '0', expectedOutput: '0', isSample: true },
+      { input: '3\n10 20 30', expectedOutput: '3', isSample: false }
+    ]
+  });
+  assert.equal(emptyArrRes.compiled, true, emptyArrRes.compileError);
+  assert.equal(emptyArrRes.passedCount, 2);
+
+  const errUnwrapRes = await runAgainstTestCases({
+    language: 'java',
+    files: [{ filename: 'Main.java', content: 'import java.util.*; public class Main { public static void main(String[] a){ int[] x = new int[1]; System.out.println(x[5]); } }' }],
+    testCases: [
+      { input: '1', expectedOutput: '0', isSample: true },
+      { input: '2', expectedOutput: '0', isSample: false }
+    ]
+  });
+  assert.match(errUnwrapRes.results[0].stderr, /ArrayIndexOutOfBoundsException/);
+  assert.equal(/InvocationTargetException/.test(errUnwrapRes.results[0].stderr.split('\n')[0]), false);
+
+  // 4. codingSheetParser supports literal \n inside Input:/Output: blocks
+  const { tasks } = parseCodingQuestionsFromRows([
+    {
+      Title: 'Array Sum',
+      Description: 'Sum all array elements',
+      SampleTestCases: 'Input:\\n5\\n1 2 3 4 5\\nOutput:\\n15'
+    }
+  ]);
+  assert.equal(tasks[0].codingSpec.testCases.length, 1);
+  assert.equal(tasks[0].codingSpec.testCases[0].input, '5\n1 2 3 4 5');
+  assert.equal(tasks[0].codingSpec.testCases[0].expectedOutput, '15');
 });

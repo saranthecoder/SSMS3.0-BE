@@ -169,6 +169,143 @@ const hasLocalRuntime = async (language) => {
   return available;
 };
 
+const codeUsesRawBracketOrCommaParsing = (files = []) => {
+  const codeText = (Array.isArray(files) ? files : [])
+    .map((f) => String(f?.content || ''))
+    .join('\n');
+  return /\.split\s*\(\s*["'][^"']*[,[\]]|replace(?:All|First)?\s*\(\s*["'][^"']*[\[\]]/.test(codeText);
+};
+
+const stripVariablePrefix = (text = '') =>
+  String(text || '').replace(/\b[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*(?=\[|-?\d|["'])/g, '');
+
+const flattenBracketArrayExpr = (expr = '') => {
+  const trimmed = String(expr || '').trim();
+  // Pure bracket strings like ()[]{}, {[]}, [] with no commas/numbers/quotes belong to string/stack problems
+  if (/^[()[\]{}\s]+$/.test(trimmed)) return trimmed;
+
+  // 2D matrix syntax e.g. [[1,2,3],[4,5,6]] -> one row per line: "1 2 3\n4 5 6"
+  if (/^\[\s*\[[\s\S]*\]\s*\]$/.test(trimmed)) {
+    const inner = trimmed.slice(1, -1).trim();
+    const rowMatches = inner.match(/\[[^\[\]]*\]/g);
+    if (rowMatches && rowMatches.length > 0) {
+      return rowMatches
+        .map((row) =>
+          row
+            .slice(1, -1)
+            .replace(/["']/g, ' ')
+            .replace(/\s*,\s*/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+        )
+        .filter((row) => row.length > 0)
+        .join('\n');
+    }
+  }
+
+  // 1D array syntax e.g. [1,2,3,2,4,5,1], [-5, 0, 10], [42], ["ab","cd"]
+  if (/^\[[\s\S]*\]$/.test(trimmed)) {
+    const inner = trimmed.slice(1, -1).trim();
+    const isArrayPayload =
+      inner.includes(',') ||
+      /^-?\d+(?:\.\d+)?$/.test(inner) ||
+      /^["'][^"']*["']$/.test(inner);
+    if (isArrayPayload) {
+      return inner
+        .replace(/["']/g, ' ')
+        .replace(/\s*,\s*/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+  }
+
+  // Comma-separated numbers without brackets e.g. "1,2,3,4,5" or "1, 2, -3"
+  if (/^-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)+$/.test(trimmed)) {
+    return trimmed.replace(/\s*,\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  return trimmed;
+};
+
+/**
+ * Normalizes LeetCode/DSA array & matrix STDIN (e.g. `[1,2,3]`, `[[1,2],[3,4]]`, `nums = [1,2], k = 3`)
+ * into clean whitespace/newline-separated tokens readable by Java Scanner/BufferedReader, C++ cin, C scanf, and Python.
+ * Preserves pure bracket strings (`()[]{}`), raw inputs when code parses commas/brackets directly, and original display `tc.input`.
+ */
+const normalizeDsaStdin = (rawInput = '', files = []) => {
+  const base = String(rawInput ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (base.length === 0) return '';
+  if (codeUsesRawBracketOrCommaParsing(files)) {
+    return base.endsWith('\n') ? base : `${base}\n`;
+  }
+
+  const lines = base.split('\n');
+  const outLines = [];
+  for (const rawLine of lines) {
+    const strippedLine = stripVariablePrefix(rawLine).trim();
+    if (!strippedLine) {
+      outLines.push('');
+      continue;
+    }
+
+    // Pure bracket/parenthesis sequences like "()[]{}" or "{[()]}" must stay intact on one line
+    if (/^[()[\]{}\s]+$/.test(strippedLine)) {
+      outLines.push(strippedLine);
+      continue;
+    }
+
+    // Handle multi-parameter single line e.g. "[2,7,11,15], 9" or "[1,2] [3,4]"
+    const topSegments = [];
+    let cur = '';
+    let depth = 0;
+    let inQuote = null;
+    for (let i = 0; i < strippedLine.length; i += 1) {
+      const ch = strippedLine[i];
+      if (inQuote) {
+        cur += ch;
+        if (ch === inQuote && strippedLine[i - 1] !== '\\') inQuote = null;
+      } else if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        cur += ch;
+      } else if (ch === '[') {
+        depth += 1;
+        cur += ch;
+      } else if (ch === ']') {
+        depth = Math.max(0, depth - 1);
+        cur += ch;
+        if (depth === 0) {
+          topSegments.push(cur.trim());
+          cur = '';
+        }
+      } else if (ch === ',' && depth === 0 && /\]/.test(strippedLine)) {
+        if (cur.trim()) topSegments.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) topSegments.push(cur.trim());
+
+    if (topSegments.length > 1) {
+      for (const seg of topSegments) {
+        const cleanSeg = flattenBracketArrayExpr(seg);
+        if (cleanSeg) outLines.push(cleanSeg);
+      }
+    } else {
+      outLines.push(flattenBracketArrayExpr(strippedLine));
+    }
+  }
+
+  const joined = outLines.join('\n');
+  return joined.endsWith('\n') ? joined : `${joined}\n`;
+};
+
+const prepareNormalizedTestCases = (testCases = [], files = []) =>
+  (Array.isArray(testCases) ? testCases : []).map((tc) => ({
+    ...tc,
+    _execStdin: normalizeDsaStdin(tc?.input ?? '', files)
+  }));
+
 const normalizeOutput = (text = '') =>
   String(text || '')
     .replace(/\r\n/g, '\n')
@@ -490,7 +627,7 @@ const executeBatchViaJudge0 = async ({ language, files, entryFile, testCases = [
     const submissionsPayload = slice.map((tc) => ({
       source_code: entryObj.content,
       language_id: languageId,
-      stdin: String(tc.input || ''),
+      stdin: tc._execStdin !== undefined ? tc._execStdin : String(tc.input || ''),
       cpu_time_limit: cpuLimit
     }));
 
@@ -720,9 +857,10 @@ class __SSMSBatchDriver {
         stuckTimeouts++;
       } catch (Throwable t) {
         exitCode = 1;
-        Throwable cause = (t instanceof InvocationTargetException && t.getCause() != null)
-          ? t.getCause()
-          : (t.getCause() != null ? t.getCause() : t);
+        Throwable cause = t;
+        while ((cause instanceof java.util.concurrent.ExecutionException || cause instanceof InvocationTargetException) && cause.getCause() != null) {
+          cause = cause.getCause();
+        }
         if (cause != null) {
           PrintStream ps = new PrintStream(errBuf, true, "UTF-8");
           cause.printStackTrace(ps);
@@ -756,7 +894,7 @@ const buildJavaBatchStdinPayload = (entryClass, timeLimitMs, testCases = []) => 
   const safeTimeout = Math.min(MAX_TIMEOUT_MS, Math.max(500, Number(timeLimitMs) || 5000));
   const lines = [`${entryClass} ${safeTimeout} ${testCases.length}`];
   for (const tc of testCases) {
-    const raw = String(tc?.input ?? '');
+    const raw = String(tc?._execStdin !== undefined ? tc._execStdin : (tc?.input ?? ''));
     lines.push(raw.length === 0 ? '-' : Buffer.from(raw, 'utf8').toString('base64'));
   }
   return `${lines.join('\n')}\n`;
@@ -952,7 +1090,7 @@ const executeViaCloudFallback = async ({ language, files, entryFile, testCases =
       language,
       files,
       entryFile,
-      stdin: testCases[0].input || '',
+      stdin: testCases[0]._execStdin !== undefined ? testCases[0]._execStdin : (testCases[0].input || ''),
       timeoutMs: timeLimitMs
     });
     if (!first.compiled) {
@@ -978,7 +1116,7 @@ const executeViaCloudFallback = async ({ language, files, entryFile, testCases =
             language,
             files,
             entryFile,
-            stdin: tc.input || '',
+            stdin: tc._execStdin !== undefined ? tc._execStdin : (tc.input || ''),
             timeoutMs: timeLimitMs
           })
         )
@@ -1231,10 +1369,11 @@ const runAgainstTestCasesCore = async ({
   orderedFiles,
   normLang,
   entryFile = '',
-  testCases = [],
+  testCases: rawTestCases = [],
   timeLimitMs = 5000,
   onEvent = null
 }) => {
+  const testCases = prepareNormalizedTestCases(rawTestCases, orderedFiles);
   const emit = (ev) => {
     if (typeof onEvent === 'function') {
       try { onEvent(ev); } catch {}
@@ -1254,7 +1393,7 @@ const runAgainstTestCasesCore = async ({
       const res = await executeViaRemotePiston({
         language: normLang,
         files: orderedFiles,
-        stdin: tc.input || '',
+        stdin: tc._execStdin !== undefined ? tc._execStdin : (tc.input || ''),
         timeoutMs: timeLimitMs
       });
       if (!res.compiled) {
@@ -1411,7 +1550,7 @@ const runAgainstTestCasesCore = async ({
                 const tc = testCases[i];
                 const singleExec = await runSpawnCommand(prep.cmd, prep.args, {
                   cwd: tmpDir,
-                  stdin: tc.input || '',
+                  stdin: tc._execStdin !== undefined ? tc._execStdin : (tc.input || ''),
                   timeoutMs: timeLimitMs
                 });
                 const actualNorm = normalizeOutput(singleExec.stdout);
@@ -1462,7 +1601,7 @@ const runAgainstTestCasesCore = async ({
       const tc = testCases[i];
       const execRes = await runSpawnCommand(prep.cmd, prep.args, {
         cwd: tmpDir,
-        stdin: tc.input || '',
+        stdin: tc._execStdin !== undefined ? tc._execStdin : (tc.input || ''),
         timeoutMs: timeLimitMs
       });
       const actualNorm = normalizeOutput(execRes.stdout);
@@ -1698,10 +1837,18 @@ const runTerminalCommand = async ({
     return { exitCode: 1, stdout: '', stderr: res.compileError, runtimeMs: res.totalRuntimeMs, command: rawCmd };
   }
   const first = res.results[0] || {};
+  let stderr = first.stderr || '';
+  if (Number(first.exitCode ?? 0) !== 0 && stderr) {
+    if (!String(stdin || '').trim() && /NoSuchElementException/i.test(stderr)) {
+      stderr += '\n[Tip] Your program expected STDIN input, but Custom STDIN was empty. Click "Custom STDIN" above the terminal, enter your sample input, and click Run.';
+    } else if (/InputMismatchException|NoSuchElementException/i.test(stderr)) {
+      stderr += '\n[Tip] STDIN count or token format mismatched your Scanner calls. If the array size n is not given in input, read dynamically using: while (sc.hasNextInt()) list.add(sc.nextInt());';
+    }
+  }
   return {
     exitCode: first.exitCode ?? 0,
     stdout: first.actualOutput || '',
-    stderr: first.stderr || '',
+    stderr,
     runtimeMs: first.runtimeMs || 0,
     command: rawCmd
   };
@@ -1819,6 +1966,7 @@ module.exports = {
   MAX_FILE_BYTES,
   MAX_TIMEOUT_MS,
   normalizeLanguage,
+  normalizeDsaStdin,
   normalizeOutput,
   sanitizeWorkspaceFiles,
   hasLocalRuntime,
