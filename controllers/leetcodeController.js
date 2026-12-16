@@ -123,9 +123,14 @@ const allocateProblem = async (req, res) => {
 };
 
 const { getApprovedBatchIds } = require('../utils/studentBatchCache');
+const { createManagedCache } = require('../utils/responseCache');
 
-const activeProblemsCache = new Map();
 const ACTIVE_PROBLEMS_TTL_MS = 30000; // 30 seconds
+const activeProblemsCache = createManagedCache('leetcodeActiveCache', {
+  maxEntries: 80,
+  defaultTtlMs: ACTIVE_PROBLEMS_TTL_MS,
+  maxBytes: 4 * 1024 * 1024
+});
 
 // @desc    Get active problems for student's batches
 // @route   GET /api/leetcode/active

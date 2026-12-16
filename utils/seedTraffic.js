@@ -22,10 +22,21 @@ const seedTraffic = async () => {
     const configCount = await TrafficConfig.countDocuments();
     if (configCount === 0) {
       await TrafficConfig.create({
-        policy: 'failover',
+        policy: 'round-robin',
+        autoSplitUpgraded: true,
         manualSelectedServerId: null
       });
-      console.log('Seeded default traffic routing config (Failover)');
+      console.log('Seeded default traffic routing config (Equal Round-Robin)');
+    } else if (serverCount > 1) {
+      // One-time auto-upgrade from legacy single-primary 'failover' default so multi-server clusters split load evenly
+      const upgraded = await TrafficConfig.findOneAndUpdate(
+        { policy: 'failover', autoSplitUpgraded: { $ne: true } },
+        { $set: { policy: 'round-robin', autoSplitUpgraded: true } },
+        { returnDocument: 'after' }
+      );
+      if (upgraded) {
+        console.log('Upgraded legacy Failover traffic policy -> Equal Round-Robin across active servers');
+      }
     }
   } catch (err) {
     console.error('Error seeding traffic configuration:', err);

@@ -40,7 +40,7 @@ const extractClientKey = (req) => {
  * so client Axios failover switches cleanly to healthier backend nodes.
  */
 const createLoadShedder = (options = {}) => {
-  const maxRssMb = Number(options.maxRssMb ?? process.env.MAX_RSS_MB) || 410;
+  const maxRssMb = Number(options.maxRssMb ?? process.env.MAX_RSS_MB) || 370;
   const maxInflight = Number(options.maxInflight ?? process.env.MAX_INFLIGHT_REQUESTS) || 85;
   const maxHeavyInflight = Number(options.maxHeavyInflight ?? process.env.MAX_HEAVY_INFLIGHT) || 24;
   const maxRpmPerKey = Number(options.maxRpmPerKey ?? process.env.MAX_RPM_PER_KEY) || 240;

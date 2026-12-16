@@ -1,6 +1,7 @@
 const Note = require('../models/Note');
 const Enrollment = require('../models/Enrollment');
 const { getApprovedBatchIds } = require('../utils/studentBatchCache');
+const { createManagedCache } = require('../utils/responseCache');
 
 const invalidatePublicNotesCache = () => {
   notesCache.clear();
@@ -14,8 +15,12 @@ const invalidatePublicNotesCache = () => {
   }
 };
 
-const notesCache = new Map();
 const NOTES_CACHE_TTL_MS = 30000; // 30 seconds
+const notesCache = createManagedCache('notesCache', {
+  maxEntries: 80,
+  defaultTtlMs: NOTES_CACHE_TTL_MS,
+  maxBytes: 4 * 1024 * 1024
+});
 
 // @desc    Get notes (all for admin, batch-specific + global for students)
 // @route   GET /api/notes

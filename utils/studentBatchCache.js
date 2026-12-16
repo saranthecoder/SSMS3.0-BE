@@ -1,7 +1,26 @@
 const Enrollment = require('../models/Enrollment');
+const { registerManagedCache } = require('./responseCache');
 
 const studentBatchCache = new Map();
 const TTL_MS = 60000; // 60 seconds
+const MAX_STUDENT_BATCH_ENTRIES = 500;
+
+registerManagedCache('studentBatchCache', {
+  getSize: () => studentBatchCache.size,
+  pruneFn: (now) => {
+    for (const [k, entry] of studentBatchCache.entries()) {
+      if (!entry || (now - entry.timestamp) >= TTL_MS) {
+        studentBatchCache.delete(k);
+      }
+    }
+    while (studentBatchCache.size > MAX_STUDENT_BATCH_ENTRIES) {
+      const oldestKey = studentBatchCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      studentBatchCache.delete(oldestKey);
+    }
+  },
+  clearFn: () => studentBatchCache.clear()
+});
 
 const getApprovedBatchIds = async (studentId) => {
   if (!studentId) return [];
@@ -17,9 +36,9 @@ const getApprovedBatchIds = async (studentId) => {
     .lean();
   const batchIds = enrollments.map(e => e.batchId).filter(Boolean);
 
-  if (studentBatchCache.size > 2000) {
+  if (studentBatchCache.size >= MAX_STUDENT_BATCH_ENTRIES) {
     const oldestKey = studentBatchCache.keys().next().value;
-    studentBatchCache.delete(oldestKey);
+    if (oldestKey !== undefined) studentBatchCache.delete(oldestKey);
   }
 
   studentBatchCache.set(sId, { batchIds, timestamp: now });

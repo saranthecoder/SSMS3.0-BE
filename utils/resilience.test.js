@@ -3,7 +3,15 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { createLoadShedder, isHeavyEndpoint, isExemptFromShedding } = require('../middleware/loadShedder');
 const { getLocalExecutionCapacity } = require('./codeExecutionService');
-const { coalesceCached, invalidateCachePrefix, clearAllCache } = require('./responseCache');
+const {
+  coalesceCached,
+  invalidateCachePrefix,
+  clearAllCache,
+  createManagedCache,
+  sweepExpiredCaches,
+  trimAllCaches,
+  getCacheRegistryStats
+} = require('./responseCache');
 
 const makeMockReq = ({ method = 'GET', url = '/api/tasks', origin = 'https://ssms.saranv.in', userId = 'u1' } = {}) => ({
   method,
@@ -150,4 +158,37 @@ test('coalesceCached deduplicates concurrent identical requests and avoids cachi
   });
   assert.equal(errCalls, 2);
   assert.equal(recovered, 'ok');
+});
+
+test('createManagedCache enforces entry/byte bounds, sweeps TTL entries, and clears on aggressive trim', () => {
+  const testCache = createManagedCache('testBoundedCache', {
+    maxEntries: 3,
+    defaultTtlMs: 500,
+    maxBytes: 1024
+  });
+  testCache.clear();
+
+  const now = Date.now();
+  testCache.set('k1', { data: 'a', timestamp: now - 1000 }); // already expired
+  testCache.set('k2', { data: 'b', timestamp: now });
+  testCache.set('k3', { data: 'c', timestamp: now });
+  assert.equal(testCache.size, 2, 'Expired entry k1 should be pruned on set');
+
+  testCache.set('k4', { data: 'd', timestamp: now });
+  testCache.set('k5', { data: 'e', timestamp: now });
+  assert.equal(testCache.size, 3, 'Should remain capped at maxEntries=3');
+  assert.equal(testCache.has('k2'), false, 'Oldest LRU entry k2 should be evicted');
+
+  // Huge payload exceeding >50% of maxBytes should not pin memory
+  testCache.set('huge', { data: 'x'.repeat(2000), timestamp: now });
+  assert.equal(testCache.has('huge'), false);
+
+  sweepExpiredCaches(now + 2000);
+  assert.equal(testCache.size, 0, 'sweepExpiredCaches should evict expired entries');
+
+  testCache.set('active', { data: 'hello', timestamp: Date.now() });
+  assert.equal(testCache.size, 1);
+  trimAllCaches({ aggressive: true });
+  assert.equal(testCache.size, 0, 'Aggressive watchdog trim clears managed caches');
+  assert.ok(getCacheRegistryStats().totalWatchdogTrims >= 1);
 });

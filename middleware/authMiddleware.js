@@ -2,10 +2,29 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { getISTDateStr } = require('../utils/checkinEligibility');
 const { hasActiveTemporaryAccess } = require('../utils/disciplinaryPolicy');
+const { registerManagedCache } = require('../utils/responseCache');
 
 // Bounded in-memory user lookup cache to eliminate redundant User.findById queries during concurrent bursts
 const userCache = new Map();
 const USER_CACHE_TTL_MS = 30000; // 30 seconds
+const USER_CACHE_MAX_ENTRIES = 500;
+
+registerManagedCache('userAuthCache', {
+  getSize: () => userCache.size,
+  pruneFn: (now) => {
+    for (const [k, entry] of userCache.entries()) {
+      if (!entry || (now - entry.timestamp) >= USER_CACHE_TTL_MS) {
+        userCache.delete(k);
+      }
+    }
+    while (userCache.size > USER_CACHE_MAX_ENTRIES) {
+      const oldestKey = userCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      userCache.delete(oldestKey);
+    }
+  },
+  clearFn: () => userCache.clear()
+});
 
 const invalidateUserCache = (userId) => {
   if (userId) {
@@ -26,10 +45,10 @@ const getCachedUser = async (userId) => {
     .select('-password -rewardHistory -treasureChests -achievementProgress -secretAchievements -unlockedAvatars -unlockedBorders -unlockedTitles -unlockedThemes -unlockedEffects -unlockedNamecolors -unlockedPets -unlockedEmojis -badges')
     .lean();
   if (user) {
-    // Keep cache bounded to at most 1,000 entries
-    if (userCache.size > 1000) {
+    // Keep cache bounded to at most USER_CACHE_MAX_ENTRIES
+    if (userCache.size >= USER_CACHE_MAX_ENTRIES) {
       const oldestKey = userCache.keys().next().value;
-      userCache.delete(oldestKey);
+      if (oldestKey !== undefined) userCache.delete(oldestKey);
     }
     userCache.set(userId, { user, timestamp: now });
   }

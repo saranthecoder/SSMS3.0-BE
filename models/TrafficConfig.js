@@ -4,7 +4,11 @@ const trafficConfigSchema = new mongoose.Schema({
   policy: {
     type: String,
     enum: ['round-robin', 'failover', 'latency', 'cpu-adaptive', 'manual'],
-    default: 'failover'
+    default: 'round-robin'
+  },
+  autoSplitUpgraded: {
+    type: Boolean,
+    default: false
   },
   cpuThreshold: {
     type: Number,

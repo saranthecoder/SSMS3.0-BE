@@ -4,9 +4,14 @@ const Enrollment = require('../models/Enrollment');
 const Batch = require('../models/Batch');
 const socketHandlers = require('../sockets/socketHandlers');
 const { getApprovedBatchIds } = require('../utils/studentBatchCache');
+const { createManagedCache } = require('../utils/responseCache');
 
-const announcementCache = new Map();
 const ANNOUNCEMENT_CACHE_TTL_MS = 30000; // 30 seconds
+const announcementCache = createManagedCache('announcementCache', {
+  maxEntries: 80,
+  defaultTtlMs: ANNOUNCEMENT_CACHE_TTL_MS,
+  maxBytes: 4 * 1024 * 1024
+});
 
 // @desc    Get announcements scoped to current user
 // @route   GET /api/announcements

@@ -453,7 +453,10 @@ router.post('/config', protect, admin, async (req, res) => {
       config = new TrafficConfig();
     }
 
-    if (policy) config.policy = policy;
+    if (policy) {
+      config.policy = policy;
+      config.autoSplitUpgraded = true;
+    }
     if (cpuThreshold !== undefined) config.cpuThreshold = Number(cpuThreshold);
     if (manualSelectedServerId !== undefined) {
       config.manualSelectedServerId = manualSelectedServerId;
@@ -470,6 +473,7 @@ router.post('/config', protect, admin, async (req, res) => {
     }
 
     const updatedConfig = await config.save();
+    invalidatePublicConfigCache();
     res.json(updatedConfig);
   } catch (error) {
     res.status(500).json({ message: 'Error updating traffic config', error: error.message });

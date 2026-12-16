@@ -4,6 +4,7 @@ const DailyWorkload = require('../models/DailyWorkload');
 const ClusterMembership = require('../models/ClusterMembership');
 const { buildClusterKey, resolveClusterIdForDate, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
 const { buildFestivalDateSet, resolveStudentEffectiveDailyWorkload } = require('../utils/workloadPayload');
+const { createManagedCache } = require('../utils/responseCache');
 
 const getISTDateStr = (date = new Date()) => {
   const istTime = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
@@ -1187,8 +1188,12 @@ const adminCheckOutAll = async (req, res) => {
 };
 
 // In-memory bounded cache for active student count
-const activeCountCache = new Map();
 const ACTIVE_COUNT_CACHE_TTL_MS = 5000; // 5 seconds
+const activeCountCache = createManagedCache('activeCountCache', {
+  maxEntries: 250,
+  defaultTtlMs: ACTIVE_COUNT_CACHE_TTL_MS,
+  maxBytes: 512 * 1024
+});
 
 // @desc    Get count of active students
 // @route   GET /api/attendance/active-count

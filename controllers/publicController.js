@@ -22,11 +22,16 @@ const DisciplinaryAppeal = require('../models/DisciplinaryAppeal');
 const DisciplinaryPolicy = require('../models/DisciplinaryPolicy');
 const { buildDefaultPolicyTemplate } = require('../utils/disciplinaryPolicy');
 const { fetchLatestReportSummaries } = require('../services/reportAnalyticsService');
+const { createManagedCache } = require('../utils/responseCache');
 
-// Short-lived per-student verify cache + in-flight deduplication
-const verifyStudentCacheMap = new Map();
-const inFlightVerifyMap = new Map();
+// Bounded per-student verify cache + in-flight deduplication
 const VERIFY_STUDENT_CACHE_TTL_MS = 20000;
+const verifyStudentCacheMap = createManagedCache('verifyStudentCache', {
+  maxEntries: 150,
+  defaultTtlMs: VERIFY_STUDENT_CACHE_TTL_MS,
+  maxBytes: 4 * 1024 * 1024
+});
+const inFlightVerifyMap = new Map();
 
 // @desc    Verify student by roll number and get all performance data
 // @route   GET /api/public/verify/:rollNumber
@@ -175,11 +180,6 @@ const verifyStudent = async (req, res) => {
         }
       };
 
-      // Keep cache bounded
-      if (verifyStudentCacheMap.size >= 250) {
-        const oldestKey = verifyStudentCacheMap.keys().next().value;
-        verifyStudentCacheMap.delete(oldestKey);
-      }
       verifyStudentCacheMap.set(rollNumber, { payload, cachedAt: Date.now() });
       return payload;
     })();
@@ -203,11 +203,15 @@ const verifyStudent = async (req, res) => {
   }
 };
 
-// In-memory cache & in-flight deduplication for monitor dashboard stats by PIN/Scope
-const monitorCacheMap = new Map();
-const inFlightMonitorMap = new Map();
+// Bounded cache & in-flight deduplication for monitor dashboard stats by PIN/Scope
 const MONITOR_CACHE_TTL_MS = 30000; // 30 seconds fresh cache for snappy UI loads
-const MONITOR_STALE_TTL_MS = 1800000; // 30 minutes stale-while-revalidate window
+const MONITOR_STALE_TTL_MS = 300000; // 5 minutes stale-while-revalidate window
+const monitorCacheMap = createManagedCache('monitorDashboardCache', {
+  maxEntries: 15,
+  defaultTtlMs: MONITOR_STALE_TTL_MS,
+  maxBytes: 6 * 1024 * 1024
+});
+const inFlightMonitorMap = new Map();
 
 const invalidateMonitorCache = () => {
   monitorCacheMap.clear();
@@ -1187,7 +1191,11 @@ const getMonitorDashboardData = async (req, res) => {
   }
 };
 
-const allocatedResourcesCacheMap = new Map();
+const allocatedResourcesCacheMap = createManagedCache('allocatedResourcesCache', {
+  maxEntries: 25,
+  defaultTtlMs: MONITOR_CACHE_TTL_MS,
+  maxBytes: 4 * 1024 * 1024
+});
 
 const invalidateAllocatedResourcesCache = () => {
   allocatedResourcesCacheMap.clear();

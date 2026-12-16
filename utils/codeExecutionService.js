@@ -18,7 +18,7 @@ const CLOUD_TIMEOUT_MS = 18000;
 const MAX_CONCURRENT_LOCAL_RUNS = Number(process.env.MAX_CONCURRENT_LOCAL_RUNS) || 2;
 const MAX_CONCURRENT_CLOUD_RUNS = Number(process.env.MAX_CONCURRENT_CLOUD_RUNS) || 3;
 const MAX_QUEUED_EXEC_JOBS = Number(process.env.MAX_QUEUED_EXEC_JOBS) || 18;
-const MAX_LOCAL_EXEC_RSS_MB = Number(process.env.MAX_LOCAL_EXEC_RSS_MB) || 355;
+const MAX_LOCAL_EXEC_RSS_MB = Number(process.env.MAX_LOCAL_EXEC_RSS_MB) || 325;
 const localCompilerCache = new Map();
 let activeLocalRuns = 0;
 
@@ -1543,7 +1543,7 @@ const runAgainstTestCases = async ({
     .digest('hex');
 
   let computedInline = false;
-  const result = await coalesceCached(`code_exec:${execSignature}`, 120000, async () => {
+  const result = await coalesceCached(`code_exec:${execSignature}`, 60000, async () => {
     computedInline = true;
     return runAgainstTestCasesCore({
       orderedFiles,
@@ -1553,7 +1553,7 @@ const runAgainstTestCases = async ({
       timeLimitMs,
       onEvent
     });
-  });
+  }, { maxEntries: 60, maxBytes: 8 * 1024 * 1024 });
 
   // If served from warm/coalesced cache, replay streaming progress cleanly so UI updates 1..N
   if (!computedInline && typeof onEvent === 'function' && result) {

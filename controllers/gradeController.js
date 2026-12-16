@@ -254,16 +254,19 @@ const runPendingSaruAutoEvaluation = async ({
   submissionIds = null,
   submissionId = null,
   reviewerUserId = null,
-  batchLimit = 200
+  batchLimit = 60
 } = {}) => {
   const query = { status: 'submitted' };
   if (Array.isArray(submissionIds) && submissionIds.length > 0) {
-    query._id = { $in: submissionIds.slice(0, 100) };
+    query._id = { $in: submissionIds.slice(0, 60) };
   } else if (submissionId) {
     query._id = submissionId;
   }
 
-  let cursor = Submission.find(query).populate('taskId');
+  let cursor = Submission.find(query)
+    .populate('taskId', '-codingSpec.testCases -testCases')
+    .sort({ createdAt: 1 })
+    .lean();
   if (!query._id && batchLimit > 0) {
     cursor = cursor.limit(batchLimit);
   }

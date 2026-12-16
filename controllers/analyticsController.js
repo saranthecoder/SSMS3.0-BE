@@ -19,7 +19,7 @@ const {
 } = require('../utils/clusterHelper');
 const { loadStudentAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
 const { isWorkloadCategoryExcludedForStudent } = require('../utils/studentWorkloadHelper');
-const { coalesceCached, invalidateCachePrefix } = require('../utils/responseCache');
+const { coalesceCached, invalidateCachePrefix, createManagedCache } = require('../utils/responseCache');
 
 const appendWorkloadAndClusterNotifications = async ({
   notifications = [],
@@ -140,16 +140,20 @@ const getISTDateStr = (date = new Date()) => {
   return `${year}-${month}-${day}`;
 };
 
-// In-memory cache for leaderboard computations to avoid heavy database queries on every page/dashboard load.
-// Schema: { [batchId]: { leaderboard: [...], timestamp: number } }
-const leaderboardCache = {};
+// Bounded in-memory cache for leaderboard computations to avoid heavy database queries on every page/dashboard load.
 const CACHE_TTL_MS = 180000; // 3 minutes Cache TTL
+const leaderboardCache = createManagedCache('leaderboardCache', {
+  maxEntries: 30,
+  defaultTtlMs: CACHE_TTL_MS,
+  maxBytes: 4 * 1024 * 1024
+});
 const leaderboardInFlight = new Map();
 
 const getLeaderboardData = async (batchId) => {
   const now = Date.now();
-  if (leaderboardCache[batchId] && (now - leaderboardCache[batchId].timestamp) < CACHE_TTL_MS) {
-    return leaderboardCache[batchId].leaderboard;
+  const cachedLb = leaderboardCache.get(batchId);
+  if (cachedLb && (now - cachedLb.timestamp) < CACHE_TTL_MS) {
+    return cachedLb.leaderboard;
   }
 
   const batchKey = batchId ? batchId.toString() : 'global';
@@ -200,12 +204,12 @@ const getLeaderboardData = async (batchId) => {
         leaderboardMode
       });
 
-      leaderboardCache[batchId] = {
+      leaderboardCache.set(batchId, {
         leaderboard,
         mockDrives: visibleDrives,
         totalMaxMockMarks,
         timestamp: Date.now()
-      };
+      });
 
       return leaderboard;
     } finally {
@@ -220,22 +224,30 @@ const getLeaderboardData = async (batchId) => {
 const { getApprovedBatchIds } = require('../utils/studentBatchCache');
 const { computeStudentAttendanceStats, buildStudentDateMetaMap } = require('../utils/studentAttendanceStats');
 
-// In-memory cache for student analytics & cluster leaderboard to avoid heavy queries.
-const studentAnalyticsCache = {};
-const clusterLeaderboardCache = {};
-const clusterLeaderboardInFlight = new Map();
+// Bounded in-memory caches for student analytics & cluster leaderboard to prevent unbounded heap growth.
 const STUDENT_ANALYTICS_CACHE_TTL_MS = 30000; // 30s Cache TTL for fast responsiveness
+const studentAnalyticsCache = createManagedCache('studentAnalyticsCache', {
+  maxEntries: 180,
+  defaultTtlMs: STUDENT_ANALYTICS_CACHE_TTL_MS,
+  maxBytes: 6 * 1024 * 1024
+});
+const clusterLeaderboardCache = createManagedCache('clusterLeaderboardCache', {
+  maxEntries: 40,
+  defaultTtlMs: CACHE_TTL_MS,
+  maxBytes: 4 * 1024 * 1024
+});
+const clusterLeaderboardInFlight = new Map();
 
 const invalidateLeaderboardCache = (batchId = null) => {
   if (batchId) {
     const bKey = batchId.toString();
-    delete leaderboardCache[bKey];
-    Object.keys(clusterLeaderboardCache).forEach(k => {
-      if (k.startsWith(`${bKey}_`)) delete clusterLeaderboardCache[k];
-    });
+    leaderboardCache.delete(bKey);
+    for (const k of Array.from(clusterLeaderboardCache.keys())) {
+      if (String(k).startsWith(`${bKey}_`)) clusterLeaderboardCache.delete(k);
+    }
   } else {
-    Object.keys(leaderboardCache).forEach(k => delete leaderboardCache[k]);
-    Object.keys(clusterLeaderboardCache).forEach(k => delete clusterLeaderboardCache[k]);
+    leaderboardCache.clear();
+    clusterLeaderboardCache.clear();
   }
 };
 
@@ -254,10 +266,10 @@ const formatLeaveRangeLabel = (leave) => {
 const invalidateStudentAnalyticsCache = (studentId = null) => {
   if (studentId) {
     const sId = studentId.toString();
-    delete studentAnalyticsCache[`${sId}_mini`];
-    delete studentAnalyticsCache[`${sId}_full`];
+    studentAnalyticsCache.delete(`${sId}_mini`);
+    studentAnalyticsCache.delete(`${sId}_full`);
   } else {
-    Object.keys(studentAnalyticsCache).forEach(k => delete studentAnalyticsCache[k]);
+    studentAnalyticsCache.clear();
   }
 };
 
@@ -276,8 +288,9 @@ const getStudentAnalytics = async (req, res) => {
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
     const cacheKey = `${studentId}_${isMini ? 'mini' : 'full'}`;
     const now = Date.now();
-    if (!bypassCache && studentAnalyticsCache[cacheKey] && (now - studentAnalyticsCache[cacheKey].timestamp) < STUDENT_ANALYTICS_CACHE_TTL_MS) {
-      return res.json(studentAnalyticsCache[cacheKey].data);
+    const cachedAnalytics = !bypassCache ? studentAnalyticsCache.get(cacheKey) : null;
+    if (cachedAnalytics && (now - cachedAnalytics.timestamp) < STUDENT_ANALYTICS_CACHE_TTL_MS) {
+      return res.json(cachedAnalytics.data);
     }
 
     if (isMini) {
@@ -486,10 +499,10 @@ const getStudentAnalytics = async (req, res) => {
         notifications
       };
 
-      studentAnalyticsCache[cacheKey] = {
+      studentAnalyticsCache.set(cacheKey, {
         data: miniPayload,
         timestamp: now
-      };
+      });
 
       return res.json(miniPayload);
     }
@@ -836,10 +849,10 @@ const getStudentAnalytics = async (req, res) => {
       attendanceStats
     };
 
-    studentAnalyticsCache[cacheKey] = {
+    studentAnalyticsCache.set(cacheKey, {
       data: payload,
       timestamp: now
-    };
+    });
 
     res.json(payload);
 
@@ -1249,14 +1262,15 @@ const getLeaderboard = async (req, res) => {
   try {
     const batchId = req.params.batchId || req.query.batchId;
     if (req.query.refresh === 'true' && batchId) {
-      delete leaderboardCache[batchId];
+      leaderboardCache.delete(batchId);
     }
     const leaderboard = await getLeaderboardData(batchId);
     if (req.query.includeDrives === 'true') {
+      const lbMeta = leaderboardCache.get(batchId);
       return res.json({
         entries: leaderboard,
-        mockDrives: leaderboardCache[batchId]?.mockDrives || [],
-        totalMaxMockMarks: leaderboardCache[batchId]?.totalMaxMockMarks || 0
+        mockDrives: lbMeta?.mockDrives || [],
+        totalMaxMockMarks: lbMeta?.totalMaxMockMarks || 0
       });
     }
     res.json(leaderboard);
@@ -1337,16 +1351,16 @@ const getClusterLeaderboard = async (req, res) => {
     const forceRefresh = req.query.refresh === 'true';
     const now = Date.now();
 
-    if (!forceRefresh && clusterLeaderboardCache[cacheKey] && (now - clusterLeaderboardCache[cacheKey].timestamp) < CACHE_TTL_MS) {
-      const cached = clusterLeaderboardCache[cacheKey];
+    const cachedClusterLb = !forceRefresh ? clusterLeaderboardCache.get(cacheKey) : null;
+    if (cachedClusterLb && (now - cachedClusterLb.timestamp) < CACHE_TTL_MS) {
       return res.json({
         batchId,
         clusterId: targetClusterId,
-        clusterName: targetClusterMeta?.name || cached.clusterName || '',
-        clusterColor: targetClusterMeta?.color || cached.clusterColor || 'indigo',
+        clusterName: targetClusterMeta?.name || cachedClusterLb.clusterName || '',
+        clusterColor: targetClusterMeta?.color || cachedClusterLb.clusterColor || 'indigo',
         isUnassignedStudent: false,
         clusters: req.user?.role === 'student' ? (targetClusterMeta ? [targetClusterMeta] : []) : normalizedClusters,
-        entries: cached.entries
+        entries: cachedClusterLb.entries
       });
     }
 
@@ -1424,12 +1438,12 @@ const getClusterLeaderboard = async (req, res) => {
             targetClusterId
           });
 
-          clusterLeaderboardCache[cacheKey] = {
+          clusterLeaderboardCache.set(cacheKey, {
             entries: computed,
             clusterName: targetClusterMeta?.name || computed[0]?.clusterName || '',
             clusterColor: targetClusterMeta?.color || computed[0]?.clusterColor || 'indigo',
             timestamp: Date.now()
-          };
+          });
           return computed;
         } finally {
           clusterLeaderboardInFlight.delete(cacheKey);
@@ -1475,7 +1489,7 @@ const resetBatchLeaderboard = async (req, res) => {
     batch.leaderboardResetAt = new Date();
     await batch.save();
 
-    delete leaderboardCache[batchId];
+    leaderboardCache.delete(batchId);
     const leaderboard = await getLeaderboardData(batchId);
     res.json({
       success: true,

@@ -7,6 +7,7 @@ const Batch = require('../models/Batch');
 const User = require('../models/User');
 const JobLock = require('../models/JobLock');
 const socketHandlers = require('../sockets/socketHandlers');
+const { createManagedCache } = require('../utils/responseCache');
 const {
   DEFAULT_WEIGHTS,
   toISTDateStr,
@@ -17,8 +18,12 @@ const {
   resolveBatchPeriodSelection
 } = require('../services/reportAnalyticsService');
 
-const batchReportsCache = new Map();
 const BATCH_REPORTS_CACHE_TTL_MS = 30000;
+const batchReportsCache = createManagedCache('batchReportsCache', {
+  maxEntries: 40,
+  defaultTtlMs: BATCH_REPORTS_CACHE_TTL_MS,
+  maxBytes: 6 * 1024 * 1024
+});
 
 const safeInvalidateMonitorCache = (batchId = null) => {
   if (batchId) {

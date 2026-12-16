@@ -78,10 +78,12 @@ const parseMockDriveExcel = async (req, res) => {
     if (!batchId) return res.status(400).json({ message: 'Batch ID is required' });
     if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
 
-    const enrollments = await Enrollment.find({ batchId, status: 'approved' }).populate('studentId', 'name email rollNumber');
+    const enrollments = await Enrollment.find({ batchId, status: 'approved' }).populate('studentId', 'name email rollNumber').lean();
     const students = enrollments.map(e => e.studentId).filter(s => s !== null);
 
     const wb = xlsx.read(req.file.buffer, { type: 'buffer' });
+    // Release uploaded file buffer promptly so GC can reclaim it while rows are processed
+    req.file.buffer = null;
     let ws = null;
     let rawData = [];
 

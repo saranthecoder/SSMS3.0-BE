@@ -396,6 +396,7 @@ app.get(['/health', '/api/health'], (req, res) => {
     processRssMb: metrics.processRssMb,
     heapUsedMb: metrics.heapUsedMb,
     loadShedder: loadShedder.getStats(),
+    caches: getCacheRegistryStats(),
     appRequests: metrics.appRequests,
     appRpm: metrics.appRpm,
     avgProcessingLatencyMs: metrics.avgProcessingLatencyMs
@@ -434,6 +435,41 @@ const getISTDateStr = (date = new Date()) => {
 
 // Distributed background job coordinator
 const { runDistributedJob } = require('./utils/distributedJobRunner');
+const { trimAllCaches, getCacheRegistryStats } = require('./utils/responseCache');
+
+const MEMORY_SOFT_TRIM_RSS_MB = Number(process.env.MEMORY_SOFT_TRIM_RSS_MB) || 320;
+const MEMORY_CRON_SKIP_RSS_MB = Number(process.env.MEMORY_CRON_SKIP_RSS_MB) || 350;
+
+const getCurrentRssMb = () => Math.round(process.memoryUsage().rss / (1024 * 1024));
+
+const isMemoryTooHighForCron = (jobLabel = 'cron') => {
+  let rssMb = getCurrentRssMb();
+  if (rssMb >= MEMORY_SOFT_TRIM_RSS_MB) {
+    trimAllCaches({ aggressive: true });
+    rssMb = getCurrentRssMb();
+  }
+  if (rssMb >= MEMORY_CRON_SKIP_RSS_MB) {
+    console.warn(`[MemoryWatchdog] Deferring ${jobLabel} because RSS is ${rssMb} MB (limit ${MEMORY_CRON_SKIP_RSS_MB} MB) — letting peer cluster nodes take lock.`);
+    return true;
+  }
+  return false;
+};
+
+// Proactive background RSS watchdog (runs every 30s without blocking exit)
+const memoryWatchdogTimer = setInterval(() => {
+  const rssMb = getCurrentRssMb();
+  if (rssMb >= MEMORY_SOFT_TRIM_RSS_MB) {
+    trimAllCaches({ aggressive: true });
+    if (typeof global.gc === 'function') {
+      try { global.gc(); } catch {}
+    }
+    const postTrimMb = getCurrentRssMb();
+    console.warn(`[MemoryWatchdog] High RSS (${rssMb} MB >= ${MEMORY_SOFT_TRIM_RSS_MB} MB) — cleared caches -> ${postTrimMb} MB.`);
+  }
+}, 30 * 1000);
+if (typeof memoryWatchdogTimer.unref === 'function') {
+  memoryWatchdogTimer.unref();
+}
 
 // Run every day at exactly 12:00 AM (midnight) for Attendance reset (single instance lease)
 cron.schedule('0 0 * * *', async () => {
@@ -441,27 +477,31 @@ cron.schedule('0 0 * * *', async () => {
     const now = new Date();
     const todayStr = getISTDateStr(now);
 
-    // Find all 'In Progress' records from before today
-    const activeRecords = await Attendance.find({ 
+    // Find all 'In Progress' record IDs from before today cleanly, then process in small chunks
+    const activeRecordIds = await Attendance.find({
       status: 'In Progress',
       dateStr: { $lt: todayStr }
-    });
+    }).select('_id').lean();
 
     const { evaluateAttendanceRecord } = require('./controllers/attendanceController');
 
-    for (const record of activeRecords) {
-      let elapsedSec = 0;
-      if (record.isActive) {
-        // Since cron runs exactly at midnight, use 'now' as the cutoff
-        const durationMs = now.getTime() - new Date(record.lastCheckInTime).getTime();
-        elapsedSec = Math.max(0, Math.floor(durationMs / 1000));
-        record.checkOutTime = now;
-        record.isActive = false;
-      }
+    for (let i = 0; i < activeRecordIds.length; i += 25) {
+      const chunkIds = activeRecordIds.slice(i, i + 25).map(r => r._id);
+      const chunkDocs = await Attendance.find({ _id: { $in: chunkIds } });
+      for (const record of chunkDocs) {
+        let elapsedSec = 0;
+        if (record.isActive) {
+          // Since cron runs exactly at midnight, use 'now' as the cutoff
+          const durationMs = now.getTime() - new Date(record.lastCheckInTime).getTime();
+          elapsedSec = Math.max(0, Math.floor(durationMs / 1000));
+          record.checkOutTime = now;
+          record.isActive = false;
+        }
 
-      // Compute final status for the past day maintaining On-Site and WFH records separately
-      evaluateAttendanceRecord(record, elapsedSec);
-      await record.save();
+        // Compute final status for the past day maintaining On-Site and WFH records separately
+        evaluateAttendanceRecord(record, elapsedSec);
+        await record.save();
+      }
     }
   });
 });
@@ -624,6 +664,7 @@ if (typeof trafficRoutes.probeRegisteredServers === 'function') {
     });
   }, 3000);
   setInterval(async () => {
+    if (isMemoryTooHighForCron('cluster_health_probe')) return;
     await runDistributedJob('cluster_health_probe', 45000, 150000, async () => {
       await trafficRoutes.probeRegisteredServers(selfHost);
     });
@@ -635,6 +676,7 @@ const { processBatchAutoCheckouts, autoCloseAllOldSessions } = require('./contro
 const { autoCloseExpiredBatches } = require('./controllers/batchController');
 const { evaluatePendingSubmissionsWithSaruAI } = require('./controllers/gradeController');
 setInterval(async () => {
+  if (isMemoryTooHighForCron('batch_auto_checkout')) return;
   await runDistributedJob('batch_auto_checkout', 110000, 90000, async () => {
     await processBatchAutoCheckouts();
     await autoCloseAllOldSessions();
@@ -644,13 +686,15 @@ setInterval(async () => {
 
 // Automatic SaRu AI Grading Fallback Sweep (immediate grading already triggers on submit)
 setTimeout(() => {
+  if (isMemoryTooHighForCron('saru_auto_grade_pending_boot')) return;
   runDistributedJob('saru_auto_grade_pending', 50000, 45000, async () => {
-    await evaluatePendingSubmissionsWithSaruAI({ batchLimit: 200 });
+    await evaluatePendingSubmissionsWithSaruAI({ batchLimit: 60 });
   });
 }, 4000);
 setInterval(async () => {
+  if (isMemoryTooHighForCron('saru_auto_grade_pending')) return;
   await runDistributedJob('saru_auto_grade_pending', 50000, 45000, async () => {
-    await evaluatePendingSubmissionsWithSaruAI({ batchLimit: 200 });
+    await evaluatePendingSubmissionsWithSaruAI({ batchLimit: 60 });
   });
 }, 60000);
 

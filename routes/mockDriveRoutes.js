@@ -2,8 +2,14 @@ const express = require('express');
 const router = express.Router();
 const multer = require('multer');
 
-// Configure multer for memory storage
-const upload = multer({ storage: multer.memoryStorage() });
+// Configure bounded multer memory storage (10 MB max per spreadsheet upload)
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+    files: 1
+  }
+});
 
 const {
   parseMockDriveExcel,
