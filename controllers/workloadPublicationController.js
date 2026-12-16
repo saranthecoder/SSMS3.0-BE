@@ -2358,8 +2358,11 @@ const getMyWeeklyWorkload = async (req, res) => {
       StudentTaskAllocation.find({
         studentId: req.user._id,
         batchId: targetBatchId,
-        weekKey: range.weekKey,
-        status: 'active'
+        status: 'active',
+        $or: [
+          { weekKey: range.weekKey },
+          { weekStartDate: { $lte: range.weekEndDate }, weekEndDate: { $gte: range.weekStartDate } }
+        ]
       })
         .populate('taskId', 'title category workloadCategory maxMarks dueDate scheduledAt isOptional')
         .lean(),
