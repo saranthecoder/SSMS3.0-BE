@@ -588,4 +588,27 @@ describe('clusterHelper utilities', () => {
     });
     assert.equal(doc.validateSync(), undefined);
   });
+
+  it('keeps undated open tasks visible after a cluster shift while still hiding expired past-due tasks', () => {
+    const batchId = 'b1';
+    const clusterAId = 'clA';
+    const shiftTime = new Date('2026-12-16T13:53:52.000Z');
+    const preShiftCreatedAt = new Date('2026-12-16T10:00:00.000Z');
+
+    const visible = filterTasksForStudentClusters({
+      tasks: [
+        { _id: 'undated_open', batchId, clusterId: clusterAId, scheduledAt: preShiftCreatedAt, dueDate: null },
+        { _id: 'future_due', batchId, clusterId: clusterAId, scheduledAt: preShiftCreatedAt, dueDate: new Date('2026-12-16T15:00:00.000Z') },
+        { _id: 'expired_pre_shift', batchId, clusterId: clusterAId, scheduledAt: preShiftCreatedAt, dueDate: new Date('2026-12-16T12:00:00.000Z') }
+      ],
+      enrollments: [{ batchId, clusterId: { _id: clusterAId, name: 'Cluster A', workloadType: 'structured' } }],
+      memberships: [{ batchId, clusterId: clusterAId, joinedAt: shiftTime, leftAt: null, shiftReason: 'shifted' }],
+      submittedTaskIds: []
+    });
+
+    assert.deepEqual(
+      visible.map((t) => t._id),
+      ['undated_open', 'future_due']
+    );
+  });
 });

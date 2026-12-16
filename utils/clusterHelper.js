@@ -131,7 +131,7 @@ const isTaskVisibleToStudent = ({
       const rawDue = task.dueDate || task.deadline;
       const taskDueTime = rawDue ? new Date(rawDue).getTime() : 0;
       const shiftTime = new Date(activeMem.joinedAt).getTime();
-      if (taskCreatedTime < shiftTime - 60000 && taskDueTime < shiftTime) {
+      if (taskCreatedTime < shiftTime - 60000 && rawDue && taskDueTime < shiftTime) {
         return false;
       }
     }

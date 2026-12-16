@@ -312,6 +312,43 @@ const syncStudentClusterAssignments = async ({
     console.warn('Sync CheckInAccess/Attendance on cluster shift warning:', syncErr.message);
   }
 
+  // Sync personalized Cluster B StudentTaskAllocations cleanly on cluster transition:
+  // 1) Moving OUT of Cluster B -> deactivate unsubmitted Cluster B allocations so Cluster A titles/deadlines show cleanly.
+  // 2) Moving INTO Cluster B -> backfill active current/upcoming Cluster B publications so student sees live tasks immediately.
+  try {
+    const StudentTaskAllocation = require('../models/StudentTaskAllocation');
+    const Submission = require('../models/Submission');
+    const submittedTaskIds = await Submission.distinct('taskId', { studentId: { $in: affectedStudentIds } });
+
+    if (!targetClusterId || !targetIsFlexibleB) {
+      await StudentTaskAllocation.updateMany(
+        {
+          batchId,
+          studentId: { $in: affectedStudentIds },
+          status: 'active',
+          ...(submittedTaskIds.length > 0 ? { taskId: { $nin: submittedTaskIds } } : {})
+        },
+        {
+          $set: {
+            status: 'removed',
+            removedAt: now,
+            removalReason: 'Student shifted out of Cluster B'
+          }
+        }
+      );
+    } else if (targetClusterId && targetIsFlexibleB) {
+      const { backfillClusterBAllocationsForStudents } = require('./workloadPublicationController');
+      await backfillClusterBAllocationsForStudents({
+        batchId,
+        studentIds: affectedStudentIds,
+        actor: { _id: actorId, name: 'Mentor', role: 'mentor' },
+        now
+      });
+    }
+  } catch (allocSyncErr) {
+    console.warn('Cluster transition task backfill warning:', allocSyncErr.message);
+  }
+
   emitClusterUpdates(batchId, affectedStudentIds, {
     targetClusterId: targetClusterIdStr || null,
     ...extraEventPayload

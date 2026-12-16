@@ -2966,6 +2966,194 @@ const clearClusterBAssignedLoads = async (req, res) => {
   }
 };
 
+/**
+ * Automatically backfills active current/upcoming Cluster B task allocations for students
+ * who were newly shifted, approved, or assigned into Cluster B after publications were already allocated.
+ * Only touches the targeted student IDs and never modifies other Cluster B students' schedules.
+ */
+const backfillClusterBAllocationsForStudents = async ({
+  batchId,
+  studentIds = [],
+  actor = null,
+  now = new Date()
+}) => {
+  const uniqueIds = Array.from(
+    new Set((Array.isArray(studentIds) ? studentIds : []).map(id => normalizeIdStr(id)).filter(id => mongoose.Types.ObjectId.isValid(id)))
+  );
+  if (!batchId || uniqueIds.length === 0) {
+    return { publicationsProcessed: 0, totalTasksAllocated: 0 };
+  }
+
+  const todayStr = getISTDateStr(now);
+  const candidatePubs = await WeeklyWorkloadPublication.find({
+    batchId,
+    weekEndDate: { $gte: todayStr },
+    'allocationStatus.status': { $in: ['allocated', 'partial_failure'] }
+  })
+    .sort({ createdAt: 1 })
+    .lean();
+
+  if (candidatePubs.length === 0) {
+    return { publicationsProcessed: 0, totalTasksAllocated: 0 };
+  }
+
+  const targetIdSet = new Set(uniqueIds);
+  const submissions = await Submission.find({ studentId: { $in: uniqueIds } })
+    .select('studentId taskId status')
+    .lean();
+  const submittedKeySet = new Set(submissions.map(s => `${normalizeIdStr(s.studentId)}:${normalizeIdStr(s.taskId)}`));
+
+  let publicationsProcessed = 0;
+  let totalTasksAllocated = 0;
+  const actorObj = actor && actor._id ? actor : { _id: null, name: 'System', role: 'mentor' };
+
+  for (const pub of candidatePubs) {
+    const hasActiveAllocs = pub.status === 'published'
+      ? true
+      : Boolean(await StudentTaskAllocation.exists({ publicationId: pub._id, status: 'active' }));
+    if (!hasActiveAllocs) continue;
+
+    const pubTaskIds = Array.from(
+      new Set((pub.tasks || []).map(item => normalizeIdStr(item?.taskId)).filter(id => mongoose.Types.ObjectId.isValid(id)))
+    );
+    if (pubTaskIds.length === 0) continue;
+
+    const [inputs, weekExistingAllocs, peerPubAllocs] = await Promise.all([
+      loadWorkingHoursAndClusterBInputs({
+        batchId: pub.batchId,
+        taskIds: pubTaskIds,
+        startDateStr: pub.weekStartDate,
+        endDateStr: pub.weekEndDate,
+        weekKey: pub.weekKey,
+        preserveExistingActive: true
+      }),
+      StudentTaskAllocation.find({
+        batchId: pub.batchId,
+        weekKey: pub.weekKey,
+        studentId: { $in: uniqueIds },
+        status: 'active'
+      }).lean(),
+      StudentTaskAllocation.find({
+        publicationId: pub._id,
+        status: 'active'
+      })
+        .select('taskId approvedWorkloadPercent scheduledAt dueDate')
+        .lean()
+    ]);
+
+    const scopedEnrollments = (inputs.clusterBEnrollments || []).filter(e =>
+      targetIdSet.has(normalizeIdStr(e.studentId?._id || e.studentId))
+    );
+    if (scopedEnrollments.length === 0) continue;
+
+    const peerTimingByKey = new Map();
+    for (const pa of peerPubAllocs) {
+      const key = `${normalizeIdStr(pa.taskId)}:${Number(pa.approvedWorkloadPercent) || 100}`;
+      if (!peerTimingByKey.has(key)) {
+        peerTimingByKey.set(key, { scheduledAt: pa.scheduledAt || null, dueDate: pa.dueDate || null });
+      }
+    }
+
+    const previewPlan = generateClusterBWorkloadPreview({
+      publication: pub,
+      dbTasks: inputs.dbTasks,
+      clusterBEnrollments: scopedEnrollments,
+      membershipsByStudentMap: inputs.membershipsByStudentMap,
+      existingActiveTaskIdsByStudentMap: inputs.existingActiveTaskIdsByStudentMap,
+      roundingRule: normalizeRoundingRule(pub.clusterBGeneration?.roundingRule || DEFAULT_ROUNDING_RULE),
+      strictPercentReduction: true,
+      generatedBy: actorObj._id || pub.publishedBy,
+      workingHoursContext: inputs.workingHoursContext
+    });
+
+    // Apply peer personalized timings when available and keep only tasks that are still open (or submitted)
+    const filteredStudentPlans = (previewPlan.studentPlans || []).map((sp) => {
+      const sIdStr = normalizeIdStr(sp.studentId);
+      const filteredSelected = (sp.selectedTasks || [])
+        .map((st) => {
+          const peerTiming = peerTimingByKey.get(`${normalizeIdStr(st.taskId)}:${sp.approvedWorkloadPercent}`);
+          return peerTiming
+            ? { ...st, scheduledAt: peerTiming.scheduledAt, dueDate: peerTiming.dueDate }
+            : st;
+        })
+        .filter((st) => {
+          if (submittedKeySet.has(`${sIdStr}:${normalizeIdStr(st.taskId)}`)) return true;
+          if (!st.dueDate) return true;
+          return new Date(st.dueDate).getTime() >= now.getTime();
+        });
+      return {
+        ...sp,
+        selectedTasks: filteredSelected
+      };
+    });
+
+    const diffPreview = buildAllocationDiffPreview({
+      plan: { ...previewPlan, studentPlans: filteredStudentPlans },
+      existingAllocations: weekExistingAllocs,
+      submissions,
+      now,
+      allowReplaceUnsubmitted: false
+    });
+
+    const clusterMetaByStudent = new Map(
+      scopedEnrollments.map(e => [
+        normalizeIdStr(e.studentId?._id || e.studentId),
+        {
+          clusterId: e.clusterId?._id || e.clusterId || null,
+          clusterName: e.clusterId?.name || e.clusterNameSnapshot || 'Cluster B'
+        }
+      ])
+    );
+
+    const syntheticRunId = new mongoose.Types.ObjectId();
+    const combinedOps = [];
+    const notifications = [];
+
+    for (const sp of diffPreview.studentPreviews || []) {
+      const sIdStr = normalizeIdStr(sp.studentId);
+      const cMeta = clusterMetaByStudent.get(sIdStr) || { clusterId: null, clusterName: 'Cluster B' };
+      const built = buildStudentAllocationBulkOps({
+        publication: pub,
+        plan: { ...previewPlan, _id: null },
+        runId: syntheticRunId,
+        studentPreview: { ...sp, clusterId: cMeta.clusterId, clusterName: cMeta.clusterName },
+        actor: actorObj,
+        applyFutureRemovals: false,
+        actionType: 'allocated',
+        now
+      });
+      if (built.ops.length > 0) {
+        combinedOps.push(...built.ops);
+      }
+      if (built.newlyTargetedCount > 0) {
+        totalTasksAllocated += built.newlyTargetedCount;
+        notifications.push({
+          studentId: sp.studentId,
+          allocatedTaskIds: built.allocatedTaskIds,
+          workloadPercent: sp.approvedWorkloadPercent
+        });
+      }
+    }
+
+    if (combinedOps.length > 0) {
+      await writeStudentAllocationOps(combinedOps);
+      publicationsProcessed += 1;
+      for (const n of notifications) {
+        await notifyStudentOfAllocatedTasks({
+          studentId: n.studentId,
+          allocatedTaskIds: n.allocatedTaskIds,
+          publication: pub,
+          workloadPercent: n.workloadPercent,
+          source: 'saru_ai',
+          actorName: actorObj.name || 'Mentor'
+        });
+      }
+    }
+  }
+
+  return { publicationsProcessed, totalTasksAllocated };
+};
+
 module.exports = {
   getWeeklyWorkloadPreview,
   getWeeklyWorkloadPublications,
@@ -2989,5 +3177,6 @@ module.exports = {
   createVersionedPublicationSnapshot,
   previewDailyClusterBSplit,
   assignDailyClusterBSplit,
-  clearClusterBAssignedLoads
+  clearClusterBAssignedLoads,
+  backfillClusterBAllocationsForStudents
 };
