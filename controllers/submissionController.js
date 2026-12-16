@@ -1,8 +1,10 @@
+const mongoose = require('mongoose');
 const Submission = require('../models/Submission');
 const Grade = require('../models/Grade');
 const Task = require('../models/Task');
 const User = require('../models/User');
 const GamificationEvent = require('../models/GamificationEvent');
+const { coalesceCached } = require('../utils/responseCache');
 const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../utils/gamification');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
@@ -544,15 +546,17 @@ const submitCodingTask = async (req, res) => {
       files,
       language = 'java',
       entryFile = '',
-      antiCheat = {}
+      antiCheat = {},
+      execProofToken = ''
     } = req.body || {};
 
-    const task = await Task.findById(taskId);
-    if (!task || task.status === 'draft' || task.taskType !== 'coding') {
-      return res.status(404).json({ message: 'Coding task not found or unavailable for submission.' });
-    }
-
-    const { runAgainstTestCases, normalizeLanguage, sanitizeWorkspaceFiles } = require('../utils/codeExecutionService');
+    const {
+      runAgainstTestCases,
+      normalizeLanguage,
+      sanitizeWorkspaceFiles,
+      computeExecutionDigest,
+      verifyExecutionProofToken
+    } = require('../utils/codeExecutionService');
     const { analyzeStudentCodeComplexity } = require('../utils/saruCodeAnalyzer');
     const { computeCodingAutoGrade } = require('../utils/codingAutoGrade');
 
@@ -561,6 +565,16 @@ const submitCodingTask = async (req, res) => {
       cleanFiles = sanitizeWorkspaceFiles(files);
     } catch (fileErr) {
       return res.status(400).json({ message: fileErr.message });
+    }
+
+    const [task, existingSub, studentUser] = await Promise.all([
+      taskId ? coalesceCached(`task_spec:${taskId}`, 30000, () => Task.findById(taskId).lean()) : Promise.resolve(null),
+      taskId && req.user?._id ? Submission.findOne({ taskId, studentId: req.user._id }) : Promise.resolve(null),
+      req.user?._id ? User.findById(req.user._id) : Promise.resolve(null)
+    ]);
+
+    if (!task || task.status === 'draft' || task.taskType !== 'coding') {
+      return res.status(404).json({ message: 'Coding task not found or unavailable for submission.' });
     }
 
     let studentAllocRecord = null;
@@ -590,7 +604,7 @@ const submitCodingTask = async (req, res) => {
         studentTaskAllocations: allocCtx.studentTaskAllocations,
         managedTaskIdsByBatch: allocCtx.managedTaskIdsByBatch
       });
-      const hasExisting = await Submission.exists({ taskId, studentId: req.user._id });
+      const hasExisting = Boolean(existingSub);
       if (allowed.length === 0 && !hasExisting) {
         return res.status(403).json({ message: 'Task is not allocated to your active cluster workload.' });
       }
@@ -601,7 +615,6 @@ const submitCodingTask = async (req, res) => {
       }
     }
 
-    const existingSub = await Submission.findOne({ taskId, studentId: req.user._id });
     if (existingSub && existingSub.status !== 'resubmit') {
       return res.status(400).json({ message: 'You have already submitted and received an auto-grade for this coding challenge.' });
     }
@@ -611,19 +624,50 @@ const submitCodingTask = async (req, res) => {
     const allCases = Array.isArray(codingSpec.testCases) && codingSpec.testCases.length > 0
       ? codingSpec.testCases
       : [{ input: '', expectedOutput: '', isSample: true }];
+    const effectiveTimeoutMs = codingSpec.timeLimitMs || 5000;
 
     req.setTimeout?.(90000);
     res.setTimeout?.(90000);
 
-    // Authoritatively compile & evaluate all test cases + compute SaRu AI complexity on server
-    const [execRes, saruComplexity] = await Promise.all([
-      runAgainstTestCases({
-        files: cleanFiles,
+    // Fast path: reuse verified encrypted execution proof from the student's recent Run All Tests if code & test cases match 1:1
+    let verifiedProofRes = null;
+    if (execProofToken) {
+      const expectedDigest = computeExecutionDigest({
         language: normLang,
         entryFile,
+        files: cleanFiles,
         testCases: allCases,
-        timeLimitMs: codingSpec.timeLimitMs || 5000
-      }),
+        timeLimitMs: effectiveTimeoutMs
+      });
+      const rawProof = verifyExecutionProofToken(execProofToken, {
+        userId: req.user?._id,
+        taskId: task._id,
+        execDigest: expectedDigest
+      });
+      if (rawProof && Array.isArray(rawProof.results) && rawProof.results.length === allCases.length) {
+        verifiedProofRes = {
+          ...rawProof,
+          results: rawProof.results.map((r, i) => ({
+            ...r,
+            input: String(allCases[i]?.input ?? ''),
+            expectedOutput: String(allCases[i]?.expectedOutput ?? ''),
+            isSample: allCases[i]?.isSample !== false
+          }))
+        };
+      }
+    }
+
+    // Authoritatively compile & evaluate (or reuse verified proof / warm cache) + compute SaRu AI complexity
+    const [execRes, saruComplexity] = await Promise.all([
+      verifiedProofRes
+        ? Promise.resolve(verifiedProofRes)
+        : runAgainstTestCases({
+            files: cleanFiles,
+            language: normLang,
+            entryFile,
+            testCases: allCases,
+            timeLimitMs: effectiveTimeoutMs
+          }),
       Promise.resolve(
         analyzeStudentCodeComplexity({
           files: cleanFiles,
@@ -678,22 +722,11 @@ const submitCodingTask = async (req, res) => {
 
     let actualCoinsGiven = 0;
     let actualXpGiven = 0;
-    const studentUser = await User.findById(req.user._id);
+    const rewardReason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases): "${effectiveTaskTitle}"`;
     if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
-      const reason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases): "${effectiveTaskTitle}"`;
-      if (deltaCoins > 0) actualCoinsGiven = awardCoinsWithCap(studentUser, deltaCoins, reason, true);
-      if (deltaXP > 0) actualXpGiven = (awardXPWithCap(studentUser, deltaXP, reason, true))?.actual || 0;
+      if (deltaCoins > 0) actualCoinsGiven = awardCoinsWithCap(studentUser, deltaCoins, rewardReason, true);
+      if (deltaXP > 0) actualXpGiven = (awardXPWithCap(studentUser, deltaXP, rewardReason, true))?.actual || 0;
       checkAndAwardBadges(studentUser);
-      await studentUser.save();
-
-      await GamificationEvent.create({
-        userId: studentUser._id,
-        eventType: 'coins_earned',
-        coinsChange: actualCoinsGiven,
-        xpChange: actualXpGiven,
-        reason,
-        metadata: { taskId: task._id, finalMarks: autoGrade.finalMarks, maxMarks: taskMarks }
-      });
     }
 
     const codingResultPayload = {
@@ -729,52 +762,72 @@ const submitCodingTask = async (req, res) => {
       }
     };
 
-    let savedSubmission;
-    if (existingSub) {
-      existingSub.submissionType = 'coding';
-      existingSub.textContent = primaryFile.content;
-      existingSub.codingResult = codingResultPayload;
-      existingSub.status = 'graded';
-      existingSub.submittedAt = submitTime;
-      existingSub.isLate = isLate;
-      existingSub.delayHours = delayHours;
-      existingSub.latePenalty = latePenalty;
-      existingSub.coinsAwarded = priorCoins + actualCoinsGiven;
-      existingSub.xpAwarded = priorXP + actualXpGiven;
-      savedSubmission = await existingSub.save();
-    } else {
-      savedSubmission = await Submission.create({
-        taskId,
-        studentId: req.user._id,
-        submissionType: 'coding',
-        textContent: primaryFile.content,
-        codingResult: codingResultPayload,
-        status: 'graded',
-        submittedAt: submitTime,
-        isLate,
-        delayHours,
-        latePenalty,
-        coinsAwarded: actualCoinsGiven,
-        xpAwarded: actualXpGiven
-      });
+    const targetSubmissionId = existingSub?._id || new mongoose.Types.ObjectId();
+    const saveSubmissionPromise = existingSub
+      ? (() => {
+          existingSub.submissionType = 'coding';
+          existingSub.textContent = primaryFile.content;
+          existingSub.codingResult = codingResultPayload;
+          existingSub.status = 'graded';
+          existingSub.submittedAt = submitTime;
+          existingSub.isLate = isLate;
+          existingSub.delayHours = delayHours;
+          existingSub.latePenalty = latePenalty;
+          existingSub.coinsAwarded = priorCoins + actualCoinsGiven;
+          existingSub.xpAwarded = priorXP + actualXpGiven;
+          return existingSub.save();
+        })()
+      : Submission.create({
+          _id: targetSubmissionId,
+          taskId,
+          studentId: req.user._id,
+          submissionType: 'coding',
+          textContent: primaryFile.content,
+          codingResult: codingResultPayload,
+          status: 'graded',
+          submittedAt: submitTime,
+          isLate,
+          delayHours,
+          latePenalty,
+          coinsAwarded: actualCoinsGiven,
+          xpAwarded: actualXpGiven
+        });
+
+    const parallelWrites = [
+      saveSubmissionPromise,
+      Grade.findOneAndUpdate(
+        { submissionId: targetSubmissionId },
+        {
+          submissionId: targetSubmissionId,
+          marksObtained: autoGrade.finalMarks,
+          rawMarks: autoGrade.rawMarks,
+          latePenalty,
+          delayHours,
+          feedback: autoGrade.feedback,
+          reviewedBy: task.createdBy || req.user._id,
+          evaluationSource: 'saru_ai',
+          evaluatedByName: 'SaRu AI',
+          reviewedAt: new Date()
+        },
+        { upsert: true, returnDocument: 'after' }
+      )
+    ];
+
+    if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
+      parallelWrites.push(studentUser.save());
+      parallelWrites.push(
+        GamificationEvent.create({
+          userId: studentUser._id,
+          eventType: 'coins_earned',
+          coinsChange: actualCoinsGiven,
+          xpChange: actualXpGiven,
+          reason: rewardReason,
+          metadata: { taskId: task._id, finalMarks: autoGrade.finalMarks, maxMarks: taskMarks }
+        })
+      );
     }
 
-    const gradeDoc = await Grade.findOneAndUpdate(
-      { submissionId: savedSubmission._id },
-      {
-        submissionId: savedSubmission._id,
-        marksObtained: autoGrade.finalMarks,
-        rawMarks: autoGrade.rawMarks,
-        latePenalty,
-        delayHours,
-        feedback: autoGrade.feedback,
-        reviewedBy: task.createdBy || req.user._id,
-        evaluationSource: 'saru_ai',
-        evaluatedByName: 'SaRu AI',
-        reviewedAt: new Date()
-      },
-      { upsert: true, returnDocument: 'after' }
-    );
+    const [savedSubmission, gradeDoc] = await Promise.all(parallelWrites);
 
     const { invalidateLeaderboardCache } = require('./analyticsController');
     invalidateStudentAnalyticsCache(req.user._id);

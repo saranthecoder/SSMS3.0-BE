@@ -5,6 +5,8 @@ const {
   runTerminalCommand,
   normalizeLanguage,
   sanitizeWorkspaceFiles,
+  computeExecutionDigest,
+  sealExecutionProofToken,
   isCompilerInfraError,
   buildCompilerInfraResponsePayload,
   getCompilerQueueStats
@@ -118,9 +120,26 @@ const runCodingWorkspace = async (req, res) => {
       ? execRes.results.map((r) => redactTestCaseResult(r, ctx.redactHidden))
       : [];
 
+    const execProofToken =
+      ctx.mode !== 'custom' && ctx.task?._id && execRes.compiled && Array.isArray(ctx.task?.codingSpec?.testCases) && ctx.task.codingSpec.testCases.length > 0
+        ? sealExecutionProofToken({
+            userId: req.user?._id,
+            taskId: ctx.task._id,
+            execDigest: computeExecutionDigest({
+              language: ctx.normLang,
+              entryFile: ctx.entryFile,
+              files: ctx.cleanFiles,
+              testCases: ctx.casesToRun,
+              timeLimitMs: ctx.codingSpec.timeLimitMs || 5000
+            }),
+            execRes
+          })
+        : null;
+
     res.json({
       ...execRes,
       results: safeResults,
+      execProofToken,
       language: ctx.normLang,
       mode: ctx.mode,
       saruComplexity: ctx.saruComplexity
@@ -216,15 +235,33 @@ const streamCodingWorkspace = async (req, res) => {
       ? execRes.results.map((r) => redactTestCaseResult(r, ctx.redactHidden))
       : [];
 
+    const execProofToken =
+      ctx.mode !== 'custom' && ctx.task?._id && execRes.compiled && Array.isArray(ctx.task?.codingSpec?.testCases) && ctx.task.codingSpec.testCases.length > 0
+        ? sealExecutionProofToken({
+            userId: req.user?._id,
+            taskId: ctx.task._id,
+            execDigest: computeExecutionDigest({
+              language: ctx.normLang,
+              entryFile: ctx.entryFile,
+              files: ctx.cleanFiles,
+              testCases: ctx.casesToRun,
+              timeLimitMs: ctx.codingSpec.timeLimitMs || 5000
+            }),
+            execRes
+          })
+        : null;
+
     emitChunk({
       type: 'done',
       execReport: {
         ...execRes,
         results: safeResults,
+        execProofToken,
         language: ctx.normLang,
         mode: ctx.mode,
         saruComplexity: ctx.saruComplexity
       },
+      execProofToken,
       saruComplexity: ctx.saruComplexity
     });
     if (!res.writableEnded) res.end();

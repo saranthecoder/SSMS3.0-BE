@@ -2,6 +2,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { spawn } = require('child_process');
 const { coalesceCached } = require('./responseCache');
 
@@ -1542,7 +1543,7 @@ const runAgainstTestCases = async ({
     .digest('hex');
 
   let computedInline = false;
-  const result = await coalesceCached(`code_exec:${execSignature}`, 25000, async () => {
+  const result = await coalesceCached(`code_exec:${execSignature}`, 120000, async () => {
     computedInline = true;
     return runAgainstTestCasesCore({
       orderedFiles,
@@ -1713,6 +1714,95 @@ const isCompilerInfraError = (rawMessage = '') => {
   return /wandbox|judge0|piston|cloud fallback failed|network unavailable|compiler unavailable|temporarily unavailable|fetch failed|econnreset|econnrefused|etimedout|enotfound|epipe|abort|timed out|http\s*(429|502|503|504)/i.test(text);
 };
 
+const getExecutionProofKey = () =>
+  crypto
+    .createHash('sha256')
+    .update(`${process.env.JWT_SECRET || 'ssms_local_exec_secret'}:coding_exec_proof_v1`)
+    .digest();
+
+const computeExecutionDigest = ({ language = 'java', entryFile = '', files = [], testCases = [], timeLimitMs = 5000 }) => {
+  const normLang = normalizeLanguage(language);
+  const cleanFiles = sanitizeWorkspaceFiles(files);
+  const orderedFiles = entryFile
+    ? [...cleanFiles.filter((f) => f.filename === entryFile), ...cleanFiles.filter((f) => f.filename !== entryFile)]
+    : cleanFiles;
+  const compactCases = (Array.isArray(testCases) ? testCases : []).map((tc) => [
+    String(tc?.input ?? ''),
+    String(tc?.expectedOutput ?? ''),
+    tc?.isSample !== false
+  ]);
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ normLang, entryFile: String(entryFile || ''), orderedFiles, compactCases, timeLimitMs: Number(timeLimitMs) || 5000 }))
+    .digest('hex');
+};
+
+/**
+ * Seals an authenticated, AES-256-GCM encrypted verification receipt so a subsequent Submit
+ * request landing on ANY backend server in the cluster can reuse verified Run results instantly.
+ */
+const sealExecutionProofToken = ({ userId, taskId, execDigest, execRes, ttlMs = 180000 }) => {
+  if (!userId || !taskId || !execDigest || !execRes?.compiled || !Array.isArray(execRes.results) || execRes.results.length === 0) {
+    return null;
+  }
+  try {
+    const payload = {
+      u: String(userId),
+      t: String(taskId),
+      d: String(execDigest),
+      exp: Date.now() + ttlMs,
+      r: {
+        compiled: true,
+        engine: execRes.engine || 'wandbox',
+        passedCount: Number(execRes.passedCount) || 0,
+        totalCount: Number(execRes.totalCount) || execRes.results.length,
+        totalRuntimeMs: Number(execRes.totalRuntimeMs) || 0,
+        peakMemoryKb: Number(execRes.peakMemoryKb) || 0,
+        results: execRes.results.map((r, i) => ({
+          index: Number(r?.index) || i + 1,
+          isSample: r?.isSample !== false,
+          passed: Boolean(r?.passed),
+          runtimeMs: Number(r?.runtimeMs) || 0,
+          status: String(r?.status || (r?.passed ? 'Accepted' : 'Wrong Answer')),
+          actualOutput: String(r?.actualOutput || '').slice(0, 1024),
+          stderr: String(r?.stderr || '').slice(0, 512)
+        }))
+      }
+    };
+    const compressed = zlib.deflateRawSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+    if (compressed.length > 24 * 1024) return null;
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', getExecutionProofKey(), iv);
+    const enc = Buffer.concat([cipher.update(compressed), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString('base64url')}.${tag.toString('base64url')}.${enc.toString('base64url')}`;
+  } catch {
+    return null;
+  }
+};
+
+const verifyExecutionProofToken = (token, { userId, taskId, execDigest }) => {
+  if (!token || typeof token !== 'string' || !userId || !taskId || !execDigest) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const enc = Buffer.from(parts[2], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getExecutionProofKey(), iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(enc), decipher.final()]);
+    const parsed = JSON.parse(zlib.inflateRawSync(decrypted).toString('utf8'));
+    if (!parsed || Number(parsed.exp) < Date.now()) return null;
+    if (String(parsed.u) !== String(userId) || String(parsed.t) !== String(taskId) || String(parsed.d) !== String(execDigest)) {
+      return null;
+    }
+    return parsed.r || null;
+  } catch {
+    return null;
+  }
+};
+
 const buildCompilerInfraResponsePayload = (err) => ({
   errorCategory: 'COMPILER_SERVICE_UNAVAILABLE',
   isNetworkOrCompilerInfra: true,
@@ -1735,6 +1825,9 @@ module.exports = {
   getLocalExecutionCapacity,
   createExecutionQueue,
   getCompilerQueueStats: () => compilerDispatchQueue.getStats(),
+  computeExecutionDigest,
+  sealExecutionProofToken,
+  verifyExecutionProofToken,
   prepareWandboxJavaMain,
   isCloudSandboxInfraError,
   isCompilerInfraError,

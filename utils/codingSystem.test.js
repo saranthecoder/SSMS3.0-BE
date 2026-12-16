@@ -18,7 +18,10 @@ const {
   executeViaCloudFallback,
   executeCloudWithStreamingWaves,
   createExecutionQueue,
-  getCompilerQueueStats
+  getCompilerQueueStats,
+  computeExecutionDigest,
+  sealExecutionProofToken,
+  verifyExecutionProofToken
 } = require('./codeExecutionService');
 const { analyzeStudentCodeComplexity } = require('./saruCodeAnalyzer');
 const {
@@ -707,4 +710,61 @@ test('runAgainstTestCases deduplicates 50 simultaneous classroom runs and replay
     assert.equal(settled[i].totalCount, 30);
     assert.equal(eventCounts[i], 30, `Caller ${i} should receive all 30 case_result events`);
   }
+});
+
+test('sealExecutionProofToken & verifyExecutionProofToken allow fast cross-server submit reuse while blocking tampering and edits', () => {
+  const files = [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] a){ System.out.println(42); } }' }];
+  const cases = Array.from({ length: 30 }, (_, i) => ({
+    input: `${i}`,
+    expectedOutput: '42',
+    isSample: i < 2
+  }));
+  const execRes = {
+    compiled: true,
+    engine: 'wandbox',
+    passedCount: 30,
+    totalCount: 30,
+    totalRuntimeMs: 90,
+    peakMemoryKb: 0,
+    results: cases.map((c, idx) => ({
+      index: idx + 1,
+      isSample: c.isSample,
+      passed: true,
+      runtimeMs: 3,
+      status: 'Accepted',
+      actualOutput: '42',
+      stderr: ''
+    }))
+  };
+
+  const digest = computeExecutionDigest({ language: 'java', entryFile: 'Main.java', files, testCases: cases, timeLimitMs: 5000 });
+  const token = sealExecutionProofToken({ userId: 'stu_1', taskId: 'task_99', execDigest: digest, execRes, ttlMs: 60000 });
+  assert.ok(token && token.split('.').length === 3);
+
+  // Encrypted token must not leak plaintext expected output or source details
+  assert.equal(token.includes('42'), false);
+
+  // Exact match succeeds cleanly
+  const verified = verifyExecutionProofToken(token, { userId: 'stu_1', taskId: 'task_99', execDigest: digest });
+  assert.ok(verified);
+  assert.equal(verified.passedCount, 30);
+  assert.equal(verified.results.length, 30);
+
+  // Reject different student or task
+  assert.equal(verifyExecutionProofToken(token, { userId: 'stu_other', taskId: 'task_99', execDigest: digest }), null);
+  assert.equal(verifyExecutionProofToken(token, { userId: 'stu_1', taskId: 'task_other', execDigest: digest }), null);
+
+  // Reject if student edited code after clicking Run
+  const modifiedDigest = computeExecutionDigest({
+    language: 'java',
+    entryFile: 'Main.java',
+    files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] a){ System.out.println(99); } }' }],
+    testCases: cases,
+    timeLimitMs: 5000
+  });
+  assert.equal(verifyExecutionProofToken(token, { userId: 'stu_1', taskId: 'task_99', execDigest: modifiedDigest }), null);
+
+  // Reject expired token
+  const expiredToken = sealExecutionProofToken({ userId: 'stu_1', taskId: 'task_99', execDigest: digest, execRes, ttlMs: -100 });
+  assert.equal(verifyExecutionProofToken(expiredToken, { userId: 'stu_1', taskId: 'task_99', execDigest: digest }), null);
 });
