@@ -89,6 +89,11 @@ const compilerDispatchQueue = createExecutionQueue({
   maxQueued: MAX_QUEUED_EXEC_JOBS
 });
 
+const localExecQueue = createExecutionQueue({
+  concurrency: MAX_CONCURRENT_LOCAL_RUNS,
+  maxQueued: Number(process.env.MAX_QUEUED_LOCAL_RUNS) || 6
+});
+
 const getLocalExecutionCapacity = (rssMbOverride = null) => {
   const rssMb = rssMbOverride !== null ? Number(rssMbOverride) : Math.round(process.memoryUsage().rss / (1024 * 1024));
   const memoryTight = rssMb >= MAX_LOCAL_EXEC_RSS_MB;
@@ -173,7 +178,7 @@ const codeUsesRawBracketOrCommaParsing = (files = []) => {
   const codeText = (Array.isArray(files) ? files : [])
     .map((f) => String(f?.content || ''))
     .join('\n');
-  return /\.split\s*\(\s*["'][^"']*[,[\]]|replace(?:All|First)?\s*\(\s*["'][^"']*[\[\]]/.test(codeText);
+  return /\.split\s*\(\s*["'][^"']*[,[\]]|replace(?:All|First)?\s*\(\s*["'][^"']*[\[\]]|new\s+StringTokenizer\s*\([^)]*[,[\]]/.test(codeText);
 };
 
 const stripVariablePrefix = (text = '') =>
@@ -600,8 +605,201 @@ const executeSingleCaseViaWandbox = async ({ language, files, entryFile, stdin =
   throw new Error('Wandbox compiler unavailable');
 };
 
+/**
+ * Replaces an identifier outside string/char literals and comments so renaming `Main`
+ * in merged Java compilation units never corrupts string output like "Main".
+ */
+const replaceIdentifierOutsideLiterals = (source = '', targetIdent = 'Main', replacement = '__SSMSStudentMain') =>
+  String(source || '').replace(
+    new RegExp(`"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|//[^\\n]*|/\\*[\\s\\S]*?\\*/|\\b${targetIdent}\\b`, 'g'),
+    (token) => (token === targetIdent ? replacement : token)
+  );
+
+/**
+ * Merges the Java batch driver and all workspace `.java` files into one single-unit Java source
+ * so cloud sandboxes (Judge0 & Wandbox) compile student code + driver together in one pass.
+ */
+const buildMergedJavaBatchSource = ({ files = [], entryFile = '', publicDriverClass = true } = {}) => {
+  const originalClass = resolveJavaMainClassName(files, entryFile);
+  const rewritesMain = originalClass === 'Main' || files.some((f) => /\bclass\s+Main\b/.test(String(f?.content || '')));
+  const targetClass = originalClass === 'Main' ? '__SSMSStudentMain' : originalClass;
+
+  const driverLines = JAVA_BATCH_DRIVER_SOURCE
+    .replace('class __SSMSBatchDriver {', publicDriverClass ? 'public class Main {' : 'class Main {')
+    .replace('cls = Class.forName(entryClass, true, isolatedLoader);', 'cls = Class.forName(entryClass);')
+    .split('\n');
+
+  const importSet = new Set();
+  const driverBodyLines = [];
+  for (const line of driverLines) {
+    if (/^\s*import\s+[^;]+;\s*$/.test(line)) {
+      importSet.add(line.trim());
+    } else {
+      driverBodyLines.push(line);
+    }
+  }
+
+  const studentBodyBlocks = [];
+  for (const f of files) {
+    if (!/\.java$/i.test(String(f?.filename || ''))) continue;
+    let body = String(f.content || '').replace(/^\s*package\s+[a-zA-Z0-9_.]+\s*;\s*/gm, '');
+    body = body
+      .split('\n')
+      .filter((line) => {
+        if (/^\s*import\s+[^;]+;\s*$/.test(line)) {
+          importSet.add(line.trim());
+          return false;
+        }
+        return true;
+      })
+      .join('\n');
+    body = body.replace(/\bpublic\s+((?:(?:final|abstract)\s+)?class\s+)/g, '$1');
+    if (rewritesMain) {
+      body = replaceIdentifierOutsideLiterals(body, 'Main', '__SSMSStudentMain');
+    }
+    studentBodyBlocks.push(body);
+  }
+
+  const mergedSource = [
+    Array.from(importSet).join('\n'),
+    driverBodyLines.join('\n'),
+    ...studentBodyBlocks
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return { mergedSource, targetClass, originalClass };
+};
+
+const sanitizeBatchCompileError = (rawErr = '', targetClass = 'Main', originalClass = 'Main') => {
+  let cleaned = String(rawErr || '')
+    .replace(/\bprog\.java\b/g, 'Main.java')
+    .replace(/Main\.java:.*__SSMSBatchDriver[^\n]*\n?/g, '')
+    .replace(/\b__SSMSBatchDriver\b/g, originalClass);
+  if (targetClass && originalClass && targetClass !== originalClass) {
+    cleaned = cleaned.replace(new RegExp(`\\b${targetClass}\\b`, 'g'), originalClass);
+  }
+  return cleaned.trim();
+};
+
+const executeBatchViaJudge0JavaDriver = async ({
+  files,
+  entryFile,
+  testCases = [],
+  timeLimitMs = 5000,
+  baseUrl
+}) => {
+  const { mergedSource, targetClass, originalClass } = buildMergedJavaBatchSource({
+    files,
+    entryFile,
+    publicDriverClass: true
+  });
+  const chunkSize = Math.min(40, MAX_CASES_PER_CLOUD_BATCH);
+  const results = [];
+  let passedCount = 0;
+  let totalRuntimeMs = 0;
+
+  for (let startOffset = 0; startOffset < testCases.length; startOffset += chunkSize) {
+    const slice = testCases.slice(startOffset, startOffset + chunkSize);
+    const stdinPayload = buildJavaBatchStdinPayload(targetClass, timeLimitMs, slice);
+    const cpuLimit = Math.min(15, Math.max(5, Math.ceil(slice.length * 0.25 + 4)));
+    const t0 = Date.now();
+
+    const createResp = await fetch(`${baseUrl}/submissions?base64_encoded=false`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_code: mergedSource,
+        language_id: 91,
+        stdin: stdinPayload,
+        cpu_time_limit: cpuLimit,
+        wall_time_limit: Math.min(20, cpuLimit + 5)
+      }),
+      signal: AbortSignal.timeout(Math.max(CLOUD_TIMEOUT_MS, timeLimitMs + 10000))
+    });
+    if (!createResp.ok) {
+      throw new Error(`Judge0 driver create HTTP ${createResp.status}`);
+    }
+    const created = await createResp.json();
+    const token = created?.token;
+    if (!token) {
+      throw new Error('Judge0 did not return submission token.');
+    }
+
+    let data = null;
+    for (let poll = 0; poll < 36; poll += 1) {
+      await new Promise((r) => setTimeout(r, poll === 0 ? 700 : 550));
+      const pollResp = await fetch(
+        `${baseUrl}/submissions/${encodeURIComponent(token)}?base64_encoded=false`,
+        { signal: AbortSignal.timeout(CLOUD_TIMEOUT_MS) }
+      );
+      if (!pollResp.ok) {
+        throw new Error(`Judge0 driver poll HTTP ${pollResp.status}`);
+      }
+      const item = await pollResp.json();
+      if (Number(item?.status?.id || 0) > 2) {
+        data = item;
+        break;
+      }
+    }
+
+    if (!data) {
+      throw new Error('Judge0 batch execution timed out.');
+    }
+
+    const statusId = Number(data?.status?.id || 0);
+    const compileOut = String(data.compile_output || data.message || '');
+    if (statusId >= 13 || isCloudSandboxInfraError(compileOut) || isCloudSandboxInfraError(data.stderr)) {
+      throw new Error(compileOut || data?.status?.description || 'Judge0 internal sandbox error');
+    }
+
+    if (statusId === 6) {
+      return {
+        compiled: false,
+        compileError: sanitizeBatchCompileError(compileOut, targetClass, originalClass) || 'Compilation failed',
+        engine: 'judge0',
+        passedCount: 0,
+        totalCount: testCases.length,
+        totalRuntimeMs: Date.now() - t0,
+        peakMemoryKb: 0,
+        results: []
+      };
+    }
+
+    const parsedMap = parseJavaBatchOutput(data.stdout || '', slice, startOffset, timeLimitMs);
+    if (parsedMap.size < slice.length) {
+      throw new Error('Judge0 driver returned partial output; falling back.');
+    }
+    for (let i = 0; i < slice.length; i += 1) {
+      const row = parsedMap.get(i);
+      if (row.passed) passedCount += 1;
+      totalRuntimeMs += row.runtimeMs || 0;
+      results.push(row);
+    }
+  }
+
+  return {
+    compiled: true,
+    compileError: '',
+    engine: 'judge0',
+    passedCount,
+    totalCount: testCases.length,
+    totalRuntimeMs,
+    peakMemoryKb: 0,
+    results
+  };
+};
+
 const executeBatchViaJudge0 = async ({ language, files, entryFile, testCases = [], timeLimitMs = 5000 }) => {
-  if (!Array.isArray(files) || files.length !== 1) return null;
+  if (!Array.isArray(files) || files.length === 0) return null;
+  const baseUrl = String(process.env.JUDGE0_API_URL || 'https://ce.judge0.com').trim().replace(/\/$/, '');
+
+  // Compile & execute multi-case Java in ONE Judge0 submission instead of N separate compiles
+  if (language === 'java' && testCases.length > 1) {
+    return executeBatchViaJudge0JavaDriver({ files, entryFile, testCases, timeLimitMs, baseUrl });
+  }
+
+  if (files.length !== 1) return null;
   const langIdMap = {
     java: 91,       // Java (JDK 17.0.6)
     python: 71,     // Python (3.8.1)
@@ -614,7 +812,6 @@ const executeBatchViaJudge0 = async ({ language, files, entryFile, testCases = [
 
   const entryObj = files.find((f) => f.filename === entryFile) || files[0];
   const cpuLimit = Math.min(10, Math.max(2, Math.ceil((Number(timeoutMsOrDefault(timeLimitMs)) || 5000) / 1000)));
-  const baseUrl = String(process.env.JUDGE0_API_URL || 'https://ce.judge0.com').trim().replace(/\/$/, '');
 
   const results = [];
   let passedCount = 0;
@@ -648,8 +845,8 @@ const executeBatchViaJudge0 = async ({ language, files, entryFile, testCases = [
     }
 
     let finalItems = null;
-    for (let poll = 0; poll < 25; poll += 1) {
-      await new Promise((r) => setTimeout(r, poll === 0 ? 600 : 500));
+    for (let poll = 0; poll < 34; poll += 1) {
+      await new Promise((r) => setTimeout(r, poll === 0 ? 600 : 550));
       const pollResp = await fetch(
         `${baseUrl}/submissions/batch?tokens=${encodeURIComponent(tokens.join(','))}&base64_encoded=false`,
         { signal: AbortSignal.timeout(CLOUD_TIMEOUT_MS) }
@@ -955,24 +1152,23 @@ const parseJavaBatchOutput = (stdoutText = '', testCases = [], startOffset = 0, 
 };
 
 const executeBatchViaWandboxJava = async ({ files, entryFile, testCases = [], timeLimitMs = 5000 }) => {
-  const entryClass = resolveJavaMainClassName(files, entryFile);
-  const cleanedFiles = files.map((f) => ({
-    file: f.filename,
-    code: String(f.content || '').replace(/^\s*package\s+[a-zA-Z0-9_.]+\s*;\s*/gm, '')
-  }));
+  const { mergedSource, targetClass, originalClass } = buildMergedJavaBatchSource({
+    files,
+    entryFile,
+    publicDriverClass: false
+  });
 
   const results = [];
   let passedCount = 0;
   let totalRuntimeMs = 0;
-  const chunkSize = MAX_CASES_PER_CLOUD_BATCH;
+  const chunkSize = Math.min(40, MAX_CASES_PER_CLOUD_BATCH);
 
   for (let startOffset = 0; startOffset < testCases.length; startOffset += chunkSize) {
     const slice = testCases.slice(startOffset, startOffset + chunkSize);
     const payload = {
       compiler: 'openjdk-jdk-21+35',
-      code: JAVA_BATCH_DRIVER_SOURCE,
-      stdin: buildJavaBatchStdinPayload(entryClass, timeLimitMs, slice),
-      codes: cleanedFiles
+      code: mergedSource,
+      stdin: buildJavaBatchStdinPayload(targetClass, timeLimitMs, slice)
     };
 
     let data = null;
@@ -1001,10 +1197,7 @@ const executeBatchViaWandboxJava = async ({ files, entryFile, testCases = [], ti
     }
 
     const rawCompilerErr = String(data?.compiler_error || data?.compiler_message || '').trim();
-    const cleanedErr = rawCompilerErr
-      .replace(/prog\.java:.*__SSMSBatchDriver[^\n]*\n?/g, '')
-      .replace(/\b__SSMSBatchDriver\b/g, entryClass)
-      .trim();
+    const cleanedErr = sanitizeBatchCompileError(rawCompilerErr, targetClass, originalClass);
     const parsedMap = parseJavaBatchOutput(data?.program_output || '', slice, startOffset, timeLimitMs);
 
     if (cleanedErr && parsedMap.size === 0 && Number(data?.status ?? 0) !== 0) {
@@ -1047,8 +1240,8 @@ const executeBatchViaWandboxJava = async ({ files, entryFile, testCases = [], ti
 const executeViaCloudFallback = async ({ language, files, entryFile, testCases = [], timeLimitMs = 5000 }) => {
   let lastErr = null;
 
-  // 1. Primary cloud engine for single-file workspaces: Judge0 CE Batch (when available & responsive)
-  if (Array.isArray(files) && files.length === 1) {
+  // 1. Primary cloud engine: Judge0 CE Batch (supports single-file all langs + multi-file merged Java batch)
+  if (Array.isArray(files) && (files.length === 1 || language === 'java')) {
     try {
       const j0Res = await executeBatchViaJudge0({ language, files, entryFile, testCases, timeLimitMs });
       if (j0Res) return j0Res;
@@ -1300,7 +1493,9 @@ const executeCloudWithStreamingWaves = async ({
 
   const waveSlices = [];
   if (sampleIndices.length > 0) waveSlices.push(sampleIndices);
-  const waveSize = Math.max(6, MAX_CASES_PER_STREAM_WAVE);
+  const waveSize = language === 'java'
+    ? Math.min(40, Math.max(10, MAX_CASES_PER_CLOUD_BATCH))
+    : Math.max(6, MAX_CASES_PER_STREAM_WAVE);
   for (let i = 0; i < otherIndices.length; i += waveSize) {
     waveSlices.push(otherIndices.slice(i, i + waveSize));
   }
@@ -1441,10 +1636,14 @@ const runAgainstTestCasesCore = async ({
     };
   }
 
-  // If local compiler binary is missing OR web container is under memory/concurrency load, queue and offload cleanly
+  // Prefer local sandbox queue when runtime exists & RSS headroom allows (avoids external rate limits);
+  // offload cleanly to cloud only when runtime is absent, RSS is tight, or local queue is saturated.
   const localAvailable = await hasLocalRuntime(normLang);
   const localCapacity = getLocalExecutionCapacity();
-  if (!localAvailable || !localCapacity.allowed) {
+  const localStats = localExecQueue.getStats();
+  const canQueueLocally = localAvailable && localCapacity.rssMb < MAX_LOCAL_EXEC_RSS_MB && localStats.queued < localStats.maxQueued;
+
+  if (!canQueueLocally) {
     return compilerDispatchQueue.enqueue(
       () => executeCloudWithStreamingWaves({
         language: normLang,
@@ -1461,193 +1660,201 @@ const runAgainstTestCasesCore = async ({
     );
   }
 
-  emit({ type: 'compiling', engine: 'local-sandbox', totalCount: testCases.length });
-  activeLocalRuns += 1;
-  let tmpDir = null;
-  try {
-    tmpDir = await writeWorkspaceToTempDir(orderedFiles);
-    const prep = await prepareLocalExecution({
-      tmpDir,
-      files: orderedFiles,
-      language: normLang,
-      entryFile,
-      timeoutMs: timeLimitMs
-    });
-    if (!prep.compiled) {
-      if (/is not installed on this server/i.test(prep.compileError || '') || isCloudSandboxInfraError(prep.compileError)) {
-        localCompilerCache.set(normLang, false);
-        return compilerDispatchQueue.enqueue(
-          () => executeCloudWithStreamingWaves({
-            language: normLang,
-            files: orderedFiles,
-            entryFile,
-            testCases,
-            timeLimitMs,
-            onEvent
-          }),
-          {
-            onQueueUpdate: ({ position, totalWaiting }) =>
-              emit({ type: 'queued', position, totalWaiting })
-          }
-        );
-      }
-      return {
-        compiled: false,
-        compileError: prep.compileError,
-        engine: 'local-sandbox',
-        passedCount: 0,
-        totalCount: testCases.length,
-        totalRuntimeMs: 0,
-        peakMemoryKb: 0,
-        results: []
-      };
-    }
-
-    const results = [];
-    let passedCount = 0;
-    let totalRuntimeMs = 0;
-
-    // Fast path for Java multi-case suites: compile batch driver once and stream stdout line-by-line from 1 JVM
-    if (normLang === 'java' && testCases.length > 1) {
+  return localExecQueue.enqueue(
+    async () => {
+      emit({ type: 'compiling', engine: 'local-sandbox', totalCount: testCases.length });
+      activeLocalRuns += 1;
+      let tmpDir = null;
       try {
-        const entryClass = resolveJavaMainClassName(orderedFiles, entryFile);
-        await fs.writeFile(path.join(tmpDir, '__SSMSBatchDriver.java'), JAVA_BATCH_DRIVER_SOURCE, 'utf8');
-        const driverComp = await runSpawnCommand(
-          'javac',
-          ['-encoding', 'UTF-8', '__SSMSBatchDriver.java'],
-          { cwd: tmpDir, timeoutMs: 7000 }
-        );
-        if (driverComp.exitCode === 0) {
-          const streamedMap = new Map();
-          const batchRun = await runSpawnCommand(
-            'java',
-            ['-Xms16m', '-Xmx96m', '-XX:+UseSerialGC', '-cp', '.', '__SSMSBatchDriver'],
-            {
-              cwd: tmpDir,
-              stdin: buildJavaBatchStdinPayload(entryClass, timeLimitMs, testCases),
-              timeoutMs: Math.min(60000, Math.max(8000, testCases.length * 1500)),
-              maxTimeoutCapMs: 60000,
-              maxOutputBytes: BATCH_OUTPUT_BYTES,
-              onStdoutLine: (line) => {
-                const parsed = parseJavaBatchLine(line, testCases, 0, timeLimitMs);
-                if (parsed && !streamedMap.has(parsed.localIdx)) {
-                  streamedMap.set(parsed.localIdx, parsed.row);
-                  emit({
-                    type: 'case_result',
-                    completed: streamedMap.size,
-                    total: testCases.length,
-                    result: parsed.row
-                  });
-                }
+        tmpDir = await writeWorkspaceToTempDir(orderedFiles);
+        const prep = await prepareLocalExecution({
+          tmpDir,
+          files: orderedFiles,
+          language: normLang,
+          entryFile,
+          timeoutMs: timeLimitMs
+        });
+        if (!prep.compiled) {
+          if (/is not installed on this server/i.test(prep.compileError || '') || isCloudSandboxInfraError(prep.compileError)) {
+            localCompilerCache.set(normLang, false);
+            return compilerDispatchQueue.enqueue(
+              () => executeCloudWithStreamingWaves({
+                language: normLang,
+                files: orderedFiles,
+                entryFile,
+                testCases,
+                timeLimitMs,
+                onEvent
+              }),
+              {
+                onQueueUpdate: ({ position, totalWaiting }) =>
+                  emit({ type: 'queued', position, totalWaiting })
               }
-            }
-          );
-          const parsedMap = streamedMap.size > 0 ? streamedMap : parseJavaBatchOutput(batchRun.stdout, testCases, 0, timeLimitMs);
-          if (parsedMap.size > 0) {
-            for (let i = 0; i < testCases.length; i += 1) {
-              let row = parsedMap.get(i);
-              if (!row) {
-                const tc = testCases[i];
-                const singleExec = await runSpawnCommand(prep.cmd, prep.args, {
+            );
+          }
+          return {
+            compiled: false,
+            compileError: prep.compileError,
+            engine: 'local-sandbox',
+            passedCount: 0,
+            totalCount: testCases.length,
+            totalRuntimeMs: 0,
+            peakMemoryKb: 0,
+            results: []
+          };
+        }
+
+        const results = [];
+        let passedCount = 0;
+        let totalRuntimeMs = 0;
+
+        // Fast path for Java multi-case suites: compile batch driver once and stream stdout line-by-line from 1 JVM
+        if (normLang === 'java' && testCases.length > 1) {
+          try {
+            const entryClass = resolveJavaMainClassName(orderedFiles, entryFile);
+            await fs.writeFile(path.join(tmpDir, '__SSMSBatchDriver.java'), JAVA_BATCH_DRIVER_SOURCE, 'utf8');
+            const driverComp = await runSpawnCommand(
+              'javac',
+              ['-encoding', 'UTF-8', '__SSMSBatchDriver.java'],
+              { cwd: tmpDir, timeoutMs: 7000 }
+            );
+            if (driverComp.exitCode === 0) {
+              const streamedMap = new Map();
+              const batchRun = await runSpawnCommand(
+                'java',
+                ['-Xms16m', '-Xmx96m', '-XX:+UseSerialGC', '-cp', '.', '__SSMSBatchDriver'],
+                {
                   cwd: tmpDir,
-                  stdin: tc._execStdin !== undefined ? tc._execStdin : (tc.input || ''),
-                  timeoutMs: timeLimitMs
-                });
-                const actualNorm = normalizeOutput(singleExec.stdout);
-                const expectedNorm = normalizeOutput(tc.expectedOutput);
-                const passed = singleExec.exitCode === 0 && actualNorm === expectedNorm;
-                row = {
-                  index: i + 1,
-                  isSample: tc.isSample !== false,
-                  input: tc.input || '',
-                  expectedOutput: tc.expectedOutput || '',
-                  actualOutput: singleExec.stdout || '',
-                  stderr: singleExec.stderr || '',
-                  exitCode: singleExec.exitCode,
-                  runtimeMs: singleExec.runtimeMs || 0,
-                  passed,
-                  status: singleExec.timedOut ? 'Time Limit Exceeded' : singleExec.exitCode !== 0 ? 'Runtime Error' : passed ? 'Accepted' : 'Wrong Answer'
+                  stdin: buildJavaBatchStdinPayload(entryClass, timeLimitMs, testCases),
+                  timeoutMs: Math.min(60000, Math.max(8000, testCases.length * 1500)),
+                  maxTimeoutCapMs: 60000,
+                  maxOutputBytes: BATCH_OUTPUT_BYTES,
+                  onStdoutLine: (line) => {
+                    const parsed = parseJavaBatchLine(line, testCases, 0, timeLimitMs);
+                    if (parsed && !streamedMap.has(parsed.localIdx)) {
+                      streamedMap.set(parsed.localIdx, parsed.row);
+                      emit({
+                        type: 'case_result',
+                        completed: streamedMap.size,
+                        total: testCases.length,
+                        result: parsed.row
+                      });
+                    }
+                  }
+                }
+              );
+              const parsedMap = streamedMap.size > 0 ? streamedMap : parseJavaBatchOutput(batchRun.stdout, testCases, 0, timeLimitMs);
+              if (parsedMap.size > 0) {
+                for (let i = 0; i < testCases.length; i += 1) {
+                  let row = parsedMap.get(i);
+                  if (!row) {
+                    const tc = testCases[i];
+                    const singleExec = await runSpawnCommand(prep.cmd, prep.args, {
+                      cwd: tmpDir,
+                      stdin: tc._execStdin !== undefined ? tc._execStdin : (tc.input || ''),
+                      timeoutMs: timeLimitMs
+                    });
+                    const actualNorm = normalizeOutput(singleExec.stdout);
+                    const expectedNorm = normalizeOutput(tc.expectedOutput);
+                    const passed = singleExec.exitCode === 0 && actualNorm === expectedNorm;
+                    row = {
+                      index: i + 1,
+                      isSample: tc.isSample !== false,
+                      input: tc.input || '',
+                      expectedOutput: tc.expectedOutput || '',
+                      actualOutput: singleExec.stdout || '',
+                      stderr: singleExec.stderr || '',
+                      exitCode: singleExec.exitCode,
+                      runtimeMs: singleExec.runtimeMs || 0,
+                      passed,
+                      status: singleExec.timedOut ? 'Time Limit Exceeded' : singleExec.exitCode !== 0 ? 'Runtime Error' : passed ? 'Accepted' : 'Wrong Answer'
+                    };
+                    emit({
+                      type: 'case_result',
+                      completed: i + 1,
+                      total: testCases.length,
+                      result: row
+                    });
+                  }
+                  if (row.passed) passedCount += 1;
+                  totalRuntimeMs += row.runtimeMs || 0;
+                  results.push(row);
+                }
+                return {
+                  compiled: true,
+                  compileError: '',
+                  engine: 'local-sandbox',
+                  passedCount,
+                  totalCount: testCases.length,
+                  totalRuntimeMs,
+                  peakMemoryKb: 0,
+                  results
                 };
-                emit({
-                  type: 'case_result',
-                  completed: i + 1,
-                  total: testCases.length,
-                  result: row
-                });
               }
-              if (row.passed) passedCount += 1;
-              totalRuntimeMs += row.runtimeMs || 0;
-              results.push(row);
             }
-            return {
-              compiled: true,
-              compileError: '',
-              engine: 'local-sandbox',
-              passedCount,
-              totalCount: testCases.length,
-              totalRuntimeMs,
-              peakMemoryKb: 0,
-              results
-            };
+          } catch {
+            // Fall back safely to sequential case execution below
           }
         }
-      } catch {
-        // Fall back safely to sequential case execution below
+
+        for (let i = 0; i < testCases.length; i++) {
+          emit({ type: 'case_start', index: i + 1, total: testCases.length });
+          const tc = testCases[i];
+          const execRes = await runSpawnCommand(prep.cmd, prep.args, {
+            cwd: tmpDir,
+            stdin: tc._execStdin !== undefined ? tc._execStdin : (tc.input || ''),
+            timeoutMs: timeLimitMs
+          });
+          const actualNorm = normalizeOutput(execRes.stdout);
+          const expectedNorm = normalizeOutput(tc.expectedOutput);
+          const passed = execRes.exitCode === 0 && actualNorm === expectedNorm;
+          if (passed) passedCount += 1;
+          totalRuntimeMs += execRes.runtimeMs || 0;
+
+          const row = {
+            index: i + 1,
+            isSample: tc.isSample !== false,
+            input: tc.input || '',
+            expectedOutput: tc.expectedOutput || '',
+            actualOutput: execRes.stdout || '',
+            stderr: execRes.stderr || '',
+            exitCode: execRes.exitCode,
+            runtimeMs: execRes.runtimeMs || 0,
+            passed,
+            status: execRes.timedOut
+              ? 'Time Limit Exceeded'
+              : execRes.exitCode !== 0
+                ? 'Runtime Error'
+                : passed
+                  ? 'Accepted'
+                  : 'Wrong Answer'
+          };
+          results.push(row);
+          emit({ type: 'case_result', completed: i + 1, total: testCases.length, result: row });
+        }
+
+        return {
+          compiled: true,
+          compileError: '',
+          engine: 'local-sandbox',
+          passedCount,
+          totalCount: testCases.length,
+          totalRuntimeMs,
+          peakMemoryKb: 0,
+          results
+        };
+      } finally {
+        activeLocalRuns = Math.max(0, activeLocalRuns - 1);
+        if (tmpDir) {
+          await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
+    },
+    {
+      onQueueUpdate: ({ position, totalWaiting }) =>
+        emit({ type: 'queued', position, totalWaiting })
     }
-
-    for (let i = 0; i < testCases.length; i++) {
-      emit({ type: 'case_start', index: i + 1, total: testCases.length });
-      const tc = testCases[i];
-      const execRes = await runSpawnCommand(prep.cmd, prep.args, {
-        cwd: tmpDir,
-        stdin: tc._execStdin !== undefined ? tc._execStdin : (tc.input || ''),
-        timeoutMs: timeLimitMs
-      });
-      const actualNorm = normalizeOutput(execRes.stdout);
-      const expectedNorm = normalizeOutput(tc.expectedOutput);
-      const passed = execRes.exitCode === 0 && actualNorm === expectedNorm;
-      if (passed) passedCount += 1;
-      totalRuntimeMs += execRes.runtimeMs || 0;
-
-      const row = {
-        index: i + 1,
-        isSample: tc.isSample !== false,
-        input: tc.input || '',
-        expectedOutput: tc.expectedOutput || '',
-        actualOutput: execRes.stdout || '',
-        stderr: execRes.stderr || '',
-        exitCode: execRes.exitCode,
-        runtimeMs: execRes.runtimeMs || 0,
-        passed,
-        status: execRes.timedOut
-          ? 'Time Limit Exceeded'
-          : execRes.exitCode !== 0
-            ? 'Runtime Error'
-            : passed
-              ? 'Accepted'
-              : 'Wrong Answer'
-      };
-      results.push(row);
-      emit({ type: 'case_result', completed: i + 1, total: testCases.length, result: row });
-    }
-
-    return {
-      compiled: true,
-      compileError: '',
-      engine: 'local-sandbox',
-      passedCount,
-      totalCount: testCases.length,
-      totalRuntimeMs,
-      peakMemoryKb: 0,
-      results
-    };
-  } finally {
-    activeLocalRuns = Math.max(0, activeLocalRuns - 1);
-    if (tmpDir) {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    }
-  }
+  );
 };
 
 /**
@@ -1977,6 +2184,8 @@ module.exports = {
   sealExecutionProofToken,
   verifyExecutionProofToken,
   prepareWandboxJavaMain,
+  buildMergedJavaBatchSource,
+  sanitizeBatchCompileError,
   isCloudSandboxInfraError,
   isCompilerInfraError,
   buildCompilerInfraResponsePayload,

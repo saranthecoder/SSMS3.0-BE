@@ -13,6 +13,8 @@ const {
   runTerminalCommand,
   sanitizeWorkspaceFiles,
   prepareWandboxJavaMain,
+  buildMergedJavaBatchSource,
+  sanitizeBatchCompileError,
   isCloudSandboxInfraError,
   isCompilerInfraError,
   buildCompilerInfraResponsePayload,
@@ -325,10 +327,31 @@ test('isCloudSandboxInfraError detects crun/OCI errors and executeViaCloudFallba
 
   const originalFetch = global.fetch;
   try {
-    // Mock Judge0 batch returning Accepted for 2 cases so failover/batch never hits live internet during unit test
+    // Mock Judge0 single-compile batch driver returning Accepted for 2 cases so test never hits live internet
     let pollCalls = 0;
     global.fetch = async (url) => {
       const target = String(url);
+      if (target.includes('/submissions?base64_encoded=false')) {
+        return {
+          ok: true,
+          json: async () => ({ token: 'tok-driver-1' })
+        };
+      }
+      if (target.includes('/submissions/tok-driver-1?base64_encoded=false')) {
+        pollCalls += 1;
+        const b1 = Buffer.from('12\n').toString('base64');
+        const b2 = Buffer.from('-50\n').toString('base64');
+        return {
+          ok: true,
+          json: async () => ({
+            token: 'tok-driver-1',
+            status: { id: 3, description: 'Accepted' },
+            stdout: `__SSMS_CASE__|0|0|0|45|${b1}|\n__SSMS_CASE__|1|0|0|42|${b2}|\n`,
+            time: '0.090',
+            memory: 31000
+          })
+        };
+      }
       if (target.includes('/submissions/batch') && !target.includes('tokens=')) {
         return {
           ok: true,
@@ -663,7 +686,7 @@ test('executeCloudWithStreamingWaves emits 1..30 case_result events across progr
     assert.equal(res.compiled, true);
     assert.equal(res.passedCount, 30);
     assert.equal(res.totalCount, 30);
-    assert.deepEqual(waveSizes, [2, 10, 10, 8], 'Expected sample-first wave (2) followed by waves of 10, 10, 8');
+    assert.deepEqual(waveSizes, [2, 28], 'Expected sample-first wave (2) followed by single high-throughput Java batch wave (28)');
 
     const caseEvents = streamedEvents.filter((ev) => ev.type === 'case_result');
     assert.equal(caseEvents.length, 30);
@@ -934,4 +957,36 @@ public class Main {
   assert.equal(tasks[0].codingSpec.testCases.length, 1);
   assert.equal(tasks[0].codingSpec.testCases[0].input, '5\n1 2 3 4 5');
   assert.equal(tasks[0].codingSpec.testCases[0].expectedOutput, '15');
+});
+
+test('buildMergedJavaBatchSource & sanitizeBatchCompileError produce valid single-unit Java batch drivers for Judge0 and Wandbox', () => {
+  const multiFiles = [
+    {
+      filename: 'Helper.java',
+      content: 'package demo;\nimport java.util.*;\npublic class Helper { static String label() { return "Main"; } }'
+    },
+    {
+      filename: 'Main.java',
+      content: 'import java.util.*;\npublic class Main { public static void main(String[] args) { System.out.println(Helper.label()); } }'
+    }
+  ];
+
+  const j0Unit = buildMergedJavaBatchSource({ files: multiFiles, entryFile: 'Main.java', publicDriverClass: true });
+  assert.equal(j0Unit.targetClass, '__SSMSStudentMain');
+  assert.equal(j0Unit.originalClass, 'Main');
+  assert.match(j0Unit.mergedSource, /public class Main \{/);
+  assert.match(j0Unit.mergedSource, /class __SSMSStudentMain \{/);
+  assert.match(j0Unit.mergedSource, /return "Main";/, 'Must not corrupt string literal "Main"');
+  assert.equal(/\bpackage demo;/.test(j0Unit.mergedSource), false);
+  // All imports appear only before first class declaration
+  const firstClassIdx = j0Unit.mergedSource.search(/\bclass\s+(?:Main|BoundedByteArrayOutputStream)/);
+  const lastImportIdx = j0Unit.mergedSource.lastIndexOf('import ');
+  assert.ok(lastImportIdx < firstClassIdx, 'All imports must be hoisted above class definitions');
+
+  const wandboxUnit = buildMergedJavaBatchSource({ files: multiFiles, entryFile: 'Main.java', publicDriverClass: false });
+  assert.match(wandboxUnit.mergedSource, /^class Main \{/m);
+  assert.equal(/public class Main \{/.test(wandboxUnit.mergedSource), false);
+
+  const cleanedErr = sanitizeBatchCompileError('prog.java:200: error: cannot find symbol in class __SSMSStudentMain', '__SSMSStudentMain', 'Main');
+  assert.equal(cleanedErr, 'Main.java:200: error: cannot find symbol in class Main');
 });
