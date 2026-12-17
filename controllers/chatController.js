@@ -385,7 +385,10 @@ const getBatchMessages = async (req, res) => {
       return res.status(403).json({ message: 'Not authorized to access this batch chat' });
     }
 
-    const query = { batchId };
+    const commonGroup = await ChatGroup.findOne({ batchId, isBatchCommon: true }).select('_id').lean();
+    const query = commonGroup
+      ? { $or: [{ batchId }, { groupId: commonGroup._id }] }
+      : { batchId };
     if (before) {
       query.createdAt = { $lt: new Date(before) };
     }
@@ -397,8 +400,11 @@ const getBatchMessages = async (req, res) => {
       .lean();
 
     // Mark messages as read by current user asynchronously in background
+    const readFilter = commonGroup
+      ? { $or: [{ batchId }, { groupId: commonGroup._id }], readBy: { $ne: userId } }
+      : { batchId, readBy: { $ne: userId } };
     Message.updateMany(
-      { batchId, readBy: { $ne: userId } },
+      readFilter,
       { $addToSet: { readBy: userId } }
     ).catch(err => console.warn('Background batch read error:', err.message));
 
@@ -689,36 +695,46 @@ const getChatGroups = async (req, res) => {
     const role = req.user.role;
     const { batchId } = req.query;
 
+    let effectiveBatchId = (batchId && batchId !== 'all' && mongoose.Types.ObjectId.isValid(batchId))
+      ? batchId.toString()
+      : '';
+
     // Ensure relevant batch common groups exist and are synced
-    if (batchId && batchId !== 'all' && mongoose.Types.ObjectId.isValid(batchId)) {
-      await ensureBatchCommonGroup(batchId);
-    } else {
-      if (role === 'mentor') {
-        const mentorBatches = await Batch.find({
-          $or: [{ mentorId: userId }, { mentors: userId }]
-        }).select('_id').lean();
-        for (const b of mentorBatches) {
-          await ensureBatchCommonGroup(b._id);
-        }
-      } else if (role === 'student') {
-        const enrollments = await Enrollment.find({ studentId: userId, status: 'approved' }).select('batchId').lean();
-        for (const e of enrollments) {
-          if (e.batchId) await ensureBatchCommonGroup(e.batchId);
-        }
-      } else if (role === 'admin') {
-        const activeBatches = await Batch.find({ status: 'Active' }).select('_id').lean();
-        for (const b of activeBatches) {
-          await ensureBatchCommonGroup(b._id);
-        }
+    if (role === 'student') {
+      const enrollments = await Enrollment.find({ studentId: userId, status: 'approved' }).select('batchId').lean();
+      const studentBatchIds = [...new Set([
+        ...enrollments.map(e => e.batchId?.toString()).filter(Boolean),
+        ...(req.user.batchId ? [req.user.batchId.toString()] : [])
+      ])];
+      for (const bId of studentBatchIds) {
+        await ensureBatchCommonGroup(bId);
+      }
+      // If a stale/un-enrolled batchId was supplied by client localStorage, fall back to all student groups
+      if (effectiveBatchId && !studentBatchIds.includes(effectiveBatchId)) {
+        effectiveBatchId = '';
+      }
+    } else if (effectiveBatchId) {
+      await ensureBatchCommonGroup(effectiveBatchId);
+    } else if (role === 'mentor') {
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: userId }, { mentors: userId }]
+      }).select('_id').lean();
+      for (const b of mentorBatches) {
+        await ensureBatchCommonGroup(b._id);
+      }
+    } else if (role === 'admin') {
+      const activeBatches = await Batch.find({ status: 'Active' }).select('_id').lean();
+      for (const b of activeBatches) {
+        await ensureBatchCommonGroup(b._id);
       }
     }
 
     let query = {};
-    if (batchId && batchId !== 'all' && mongoose.Types.ObjectId.isValid(batchId)) {
+    if (effectiveBatchId) {
       if (role === 'admin') {
         query = {
           $or: [
-            { batchId },
+            { batchId: effectiveBatchId },
             { batchId: null }
           ],
           isArchived: false
@@ -726,7 +742,7 @@ const getChatGroups = async (req, res) => {
       } else {
         query = {
           $or: [
-            { batchId, 'members.user': userId },
+            { batchId: effectiveBatchId, 'members.user': userId },
             { batchId: null, 'members.user': userId }
           ],
           isArchived: false
@@ -832,12 +848,15 @@ const getChatGroupDetails = async (req, res) => {
       return res.status(404).json({ message: 'Chat group not found' });
     }
 
-    const isMember = group.members.some(m => m.user._id.toString() === userId.toString());
+    const validMembers = (group.members || []).filter(m => m && m.user && m.user._id);
+    const isMember = validMembers.some(m => m.user._id.toString() === userId.toString());
     if (!isMember && req.user.role !== 'admin') {
       return res.status(403).json({ message: 'Access denied: You are not a member of this group' });
     }
 
-    res.json(group);
+    const groupObj = group.toObject();
+    groupObj.members = validMembers;
+    res.json(groupObj);
   } catch (error) {
     res.status(500).json({ message: error.message });
   }

@@ -60,6 +60,20 @@ const enrollmentSchema = new mongoose.Schema({
       ref: 'User',
       default: null
     }
+  },
+  focusModeOverride: {
+    type: String,
+    enum: ['', 'included', 'released'],
+    default: ''
+  },
+  focusModeOverrideAt: {
+    type: Date,
+    default: null
+  },
+  focusModeOverrideBy: {
+    type: mongoose.Schema.ObjectId,
+    ref: 'User',
+    default: null
   }
 }, {
   timestamps: true

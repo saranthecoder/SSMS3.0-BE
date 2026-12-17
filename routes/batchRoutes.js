@@ -13,7 +13,9 @@ const {
   bulkUploadStudents,
   toggleBatchFocusMode,
   getBatchFocusModeLogs,
-  recordFocusModePenalty
+  recordFocusModePenalty,
+  updateFocusModeHeartbeat,
+  updateStudentFocusModeOverrides
 } = require('../controllers/batchController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
@@ -49,5 +51,11 @@ router.route('/:id/focus-mode/logs')
 
 router.route('/:id/focus-mode/penalty')
   .post(protect, recordFocusModePenalty);
+
+router.route('/:id/focus-mode/heartbeat')
+  .post(protect, updateFocusModeHeartbeat);
+
+router.route('/:id/focus-mode/students')
+  .put(protect, mentorOrAdmin, updateStudentFocusModeOverrides);
 
 module.exports = router;

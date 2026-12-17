@@ -15,6 +15,7 @@ const {
   prepareWandboxJavaMain,
   ensureStandardJavaImports,
   buildMergedJavaBatchSource,
+  fillIncompleteJavaBatchSlice,
   sanitizeBatchCompileError,
   buildJavaStdinHint,
   isCloudSandboxInfraError,
@@ -1263,4 +1264,39 @@ test('submitCodingTask asyncQueue returns 202 queued & runPendingSaruAutoEvaluat
     Submission.find = origSubFind;
     User.findById = origUserFindById;
   }
+});
+
+test('fillIncompleteJavaBatchSlice synthesizes trailing TLE/Runtime rows without masking infra errors', () => {
+  const slice = [
+    { input: '1', expectedOutput: '1', isSample: true },
+    { input: '2', expectedOutput: '2', isSample: false },
+    { input: '3', expectedOutput: '3', isSample: false }
+  ];
+  const parsedMap = new Map([
+    [0, { index: 1, isSample: true, passed: false, status: 'Time Limit Exceeded', exitCode: 124, runtimeMs: 5000 }]
+  ]);
+  const filled = fillIncompleteJavaBatchSlice({
+    parsedMap,
+    slice,
+    startOffset: 0,
+    timeLimitMs: 5000,
+    rawErr: ''
+  });
+  assert.equal(filled, true);
+  assert.equal(parsedMap.size, 3);
+  assert.equal(parsedMap.get(2).status, 'Time Limit Exceeded');
+  assert.equal(parsedMap.get(2).passed, false);
+
+  const infraMap = new Map([
+    [0, { index: 1, isSample: true, passed: false, status: 'Runtime Error', exitCode: 1, runtimeMs: 10 }]
+  ]);
+  const blockedInfra = fillIncompleteJavaBatchSlice({
+    parsedMap: infraMap,
+    slice,
+    startOffset: 0,
+    timeLimitMs: 5000,
+    rawErr: 'crun: cannot open cgroups'
+  });
+  assert.equal(blockedInfra, false);
+  assert.equal(infraMap.size, 1);
 });

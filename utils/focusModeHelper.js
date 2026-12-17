@@ -1,6 +1,7 @@
 const User = require('../models/User');
 const Batch = require('../models/Batch');
 const Enrollment = require('../models/Enrollment');
+const Attendance = require('../models/Attendance');
 const FocusModePenaltyLog = require('../models/FocusModePenaltyLog');
 const { getISTDateStr } = require('./checkinEligibility');
 const { calculateWarningCoinPenalty } = require('./disciplinaryPolicy');
@@ -13,6 +14,28 @@ const FOCUS_MODE_WARNING_THRESHOLD = 5;
 const FOCUS_MODE_WARNING_PENALTY_PERCENT = 50;
 const EXIT_COOLDOWN_MS = 1500;
 const INTERVAL_COOLDOWN_MS = 8500;
+const FOCUS_ACTIVE_HEARTBEAT_TTL_MS = 3 * 60 * 1000;
+const FOCUS_EXIT_VIOLATION_TYPES = ['exit', 'app_switch', 'tab_switch', 'window_blur'];
+const ALL_FOCUS_VIOLATION_TYPES = [...FOCUS_EXIT_VIOLATION_TYPES, 'interval_10s', 'initial_grace_expired'];
+
+/**
+ * Formats a clear, user-visible Focus Mode violation description.
+ */
+const formatFocusViolationReason = (violationType = 'exit', dailyExitCount = 1) => {
+  if (violationType === 'interval_10s') {
+    return 'SaRu AI Focus Mode Penalty (10%): Remained outside Focus Mode > 10s';
+  }
+  if (violationType === 'app_switch' || violationType === 'window_blur') {
+    return `SaRu AI Focus Mode Penalty (10%): Switched app / pressed Windows key / left window (Violation #${dailyExitCount} today)`;
+  }
+  if (violationType === 'tab_switch') {
+    return `SaRu AI Focus Mode Penalty (10%): Switched browser tab or shifted desktop (Violation #${dailyExitCount} today)`;
+  }
+  if (violationType === 'initial_grace_expired') {
+    return 'SaRu AI Focus Mode Penalty (10%): Failed to stay in Focus Mode full-screen';
+  }
+  return `SaRu AI Focus Mode Penalty (10%): Exited Focus Mode full-screen (Violation #${dailyExitCount} today)`;
+};
 
 /**
  * Calculates 10% coin deduction (minimum 1 coin when balance > 0) for Focus Mode violations.
@@ -49,6 +72,55 @@ const shouldCooldownSkipFocusPenalty = ({ lastPenaltyAt, violationType = 'exit',
 };
 
 /**
+ * Resolves whether Focus Mode effectively applies to an enrolled student based on:
+ * - active check-in requirement
+ * - batch-wide focusModeEnabled flag
+ * - mentor individual override ('included' | 'released' | '')
+ */
+const resolveEffectiveFocusForStudent = ({
+  batchFocusEnabled = false,
+  enrollmentFocusOverride = '',
+  isCheckedIn = false
+} = {}) => {
+  if (!isCheckedIn) {
+    return { active: false, reason: 'not_checked_in', override: String(enrollmentFocusOverride || '') };
+  }
+  const override = String(enrollmentFocusOverride || '');
+  if (batchFocusEnabled) {
+    if (override === 'released') {
+      return { active: false, reason: 'individually_released', override };
+    }
+    return { active: true, reason: 'batch_focus', override };
+  }
+  if (override === 'included') {
+    return { active: true, reason: 'individually_included', override };
+  }
+  return { active: false, reason: 'focus_mode_inactive', override };
+};
+
+/**
+ * Verifies whether a student currently has an active Attendance check-in session today.
+ * Focus Mode must NEVER lock or penalize students who have not checked in to class.
+ */
+const hasActiveStudentCheckIn = async ({
+  studentId,
+  dateStr = getISTDateStr(),
+  AttendanceModel = Attendance
+} = {}) => {
+  if (!studentId || !AttendanceModel || typeof AttendanceModel.findOne !== 'function') {
+    return false;
+  }
+  const activeSession = await AttendanceModel.findOne({
+    studentId,
+    dateStr,
+    isActive: true
+  })
+    .select('_id accessType')
+    .lean();
+  return Boolean(activeSession);
+};
+
+/**
  * Applies immediate/recurring 10% SaRu AI Focus Mode coin penalty and automatically raises
  * a 50% SaRu AI Warning Card every 5th daily full-screen exit.
  */
@@ -62,20 +134,22 @@ const processFocusModeViolation = async ({
   const UserModel = deps.User || User;
   const BatchModel = deps.Batch || Batch;
   const EnrollmentModel = deps.Enrollment || Enrollment;
+  const AttendanceModel = deps.Attendance || Attendance;
   const LogModel = deps.FocusModePenaltyLog || FocusModePenaltyLog;
   const depositFn = deps.depositCoinsToMentorAccount || depositCoinsToMentorAccount;
   const warningFn = deps.applyWarningCardToStudent || applyWarningCardToStudent;
   const invalidateUserFn = deps.invalidateUserCache || invalidateUserCache;
   const socketEmitter = deps.socketHandlers || require('../sockets/socketHandlers');
 
-  const safeType = ['exit', 'interval_10s', 'initial_grace_expired'].includes(violationType)
+  const safeType = ALL_FOCUS_VIOLATION_TYPES.includes(violationType)
     ? violationType
     : 'exit';
+  const isActiveViolation = FOCUS_EXIT_VIOLATION_TYPES.includes(safeType);
 
   const [student, batch, enrollment] = await Promise.all([
     UserModel.findById(studentId),
     BatchModel.findById(batchId).select('_id batchName mentorId focusModeEnabled focusModeUpdatedBy').lean(),
-    EnrollmentModel.findOne({ studentId, batchId, status: 'approved' }).select('_id').lean()
+    EnrollmentModel.findOne({ studentId, batchId, status: 'approved' }).select('_id focusModeOverride').lean()
   ]);
 
   if (!student || student.role !== 'student') {
@@ -93,12 +167,35 @@ const processFocusModeViolation = async ({
     err.statusCode = 403;
     throw err;
   }
-  if (!batch.focusModeEnabled) {
+
+  const effectiveRule = resolveEffectiveFocusForStudent({
+    batchFocusEnabled: Boolean(batch.focusModeEnabled),
+    enrollmentFocusOverride: enrollment.focusModeOverride || '',
+    isCheckedIn: true
+  });
+  if (!effectiveRule.active) {
     return {
       applied: false,
-      reason: 'focus_mode_inactive',
+      reason: effectiveRule.reason,
       remainingCoins: Math.max(0, Number(student.coins) || 0),
-      focusModeEnabled: false
+      focusModeEnabled: false,
+      individuallyReleased: effectiveRule.reason === 'individually_released'
+    };
+  }
+
+  const dateStr = getISTDateStr(now);
+  const checkedIn = await hasActiveStudentCheckIn({
+    studentId: student._id,
+    dateStr,
+    AttendanceModel
+  });
+  if (!checkedIn) {
+    return {
+      applied: false,
+      reason: 'student_not_checked_in',
+      remainingCoins: Math.max(0, Number(student.coins) || 0),
+      focusModeEnabled: true,
+      checkedIn: false
     };
   }
 
@@ -111,25 +208,23 @@ const processFocusModeViolation = async ({
     };
   }
 
-  const dateStr = getISTDateStr(now);
   const priorExitsToday = await LogModel.countDocuments({
     studentId: student._id,
     dateStr,
-    violationType: 'exit'
+    violationType: { $in: FOCUS_EXIT_VIOLATION_TYPES }
   });
-  const dailyExitCount = safeType === 'exit' ? priorExitsToday + 1 : priorExitsToday;
+  const dailyExitCount = isActiveViolation ? priorExitsToday + 1 : priorExitsToday;
 
   const penalty = calculateFocusModeCoinPenalty(student.coins);
-  const reasonLabel =
-    safeType === 'interval_10s'
-      ? `SaRu AI Focus Mode Penalty (10%): Remained outside full-screen > 10s`
-      : safeType === 'initial_grace_expired'
-        ? `SaRu AI Focus Mode Penalty (10%): Failed to enter full-screen within grace period`
-        : `SaRu AI Focus Mode Penalty (10%): Exited Focus Mode full-screen (Exit #${dailyExitCount} today)`;
+  const reasonLabel = formatFocusViolationReason(safeType, dailyExitCount);
 
   student.coins = penalty.coinsAfter;
   student.lastFocusPenaltyAt = now;
   student.lastFocusPenaltyType = safeType;
+  student.focusState = 'violated';
+  student.focusBatchId = batch._id;
+  student.focusStateUpdatedAt = now;
+  student.focusLastViolationType = safeType;
   if (!Array.isArray(student.rewardHistory)) {
     student.rewardHistory = [];
   }
@@ -164,7 +259,7 @@ const processFocusModeViolation = async ({
 
   let warningCardResult = null;
   const shouldIssueWarning =
-    safeType === 'exit' &&
+    isActiveViolation &&
     dailyExitCount >= FOCUS_MODE_WARNING_THRESHOLD &&
     dailyExitCount % FOCUS_MODE_WARNING_THRESHOLD === 0;
 
@@ -181,7 +276,7 @@ const processFocusModeViolation = async ({
       actorName: 'SaRu AI',
       actorRole: 'admin',
       category: 'Focus Mode Violation',
-      reason: `Automatic SaRu AI Warning Card: Exited Focus Mode full-screen ${dailyExitCount} times on ${dateStr}`,
+      reason: `Automatic SaRu AI Warning Card: Exited/left Focus Mode ${dailyExitCount} times on ${dateStr}`,
       penaltyPercentOverride: FOCUS_MODE_WARNING_PENALTY_PERCENT
     });
   }
@@ -226,6 +321,7 @@ const processFocusModeViolation = async ({
     studentId: student._id,
     studentName: student.name,
     violationType: safeType,
+    reason: reasonLabel,
     dailyExitCount,
     warningThreshold: FOCUS_MODE_WARNING_THRESHOLD,
     deductedCoins: penalty.coinsDeducted,
@@ -260,6 +356,7 @@ const processFocusModeViolation = async ({
     applied: true,
     focusModeEnabled: true,
     violationType: safeType,
+    reason: reasonLabel,
     dateStr,
     dailyExitCount,
     warningThreshold: FOCUS_MODE_WARNING_THRESHOLD,
@@ -276,11 +373,159 @@ const processFocusModeViolation = async ({
   };
 };
 
+/**
+ * Builds the per-student Focus Mode Monitor roster and summary counters for a batch.
+ */
+const buildBatchFocusMonitorRoster = ({
+  batchId,
+  enrollments = [],
+  logs = [],
+  activeCheckInStudentIds = null,
+  focusModeEnabled = false,
+  now = new Date()
+} = {}) => {
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  const batchIdStr = batchId ? String(batchId) : '';
+  const checkedInSet = activeCheckInStudentIds instanceof Set
+    ? activeCheckInStudentIds
+    : (Array.isArray(activeCheckInStudentIds) ? new Set(activeCheckInStudentIds.map(String)) : null);
+  const statsByStudent = new Map();
+
+  for (const log of logs || []) {
+    const sIdStr = log?.studentId ? String(log.studentId) : '';
+    if (!sIdStr) continue;
+    const prev = statsByStudent.get(sIdStr) || {
+      todayViolations: 0,
+      todayIntervals: 0,
+      todayCoinsDeducted: 0,
+      todayWarningCards: 0,
+      lastLog: null
+    };
+    if (FOCUS_EXIT_VIOLATION_TYPES.includes(log.violationType)) {
+      prev.todayViolations += 1;
+    } else if (log.violationType === 'interval_10s') {
+      prev.todayIntervals += 1;
+    }
+    prev.todayCoinsDeducted += Number(log.coinsDeducted) || 0;
+    if (log.warningCardTriggered) prev.todayWarningCards += 1;
+    if (!prev.lastLog || new Date(log.createdAt) > new Date(prev.lastLog.createdAt)) {
+      prev.lastLog = log;
+    }
+    statsByStudent.set(sIdStr, prev);
+  }
+
+  const students = [];
+  const counts = {
+    totalEnrolled: 0,
+    checkedInCount: 0,
+    targetedFocusCount: 0,
+    releasedCount: 0,
+    inFocusCount: 0,
+    violatedCount: 0,
+    awaitingCount: 0,
+    offlineCount: 0,
+    notCheckedInCount: 0
+  };
+
+  const statusOrder = { violated: 0, awaiting_entry: 1, in_focus: 2, offline: 3, released: 4, not_checked_in: 5 };
+
+  for (const enr of enrollments || []) {
+    const u = enr?.studentId && typeof enr.studentId === 'object' ? enr.studentId : null;
+    if (!u || u.role !== 'student') continue;
+    const sIdStr = String(u._id);
+    const stat = statsByStudent.get(sIdStr) || {
+      todayViolations: 0,
+      todayIntervals: 0,
+      todayCoinsDeducted: 0,
+      todayWarningCards: 0,
+      lastLog: null
+    };
+
+    const isCheckedIn = checkedInSet ? checkedInSet.has(sIdStr) : true;
+    const focusOverride = String(enr.focusModeOverride || '');
+    const effective = resolveEffectiveFocusForStudent({
+      batchFocusEnabled: Boolean(focusModeEnabled),
+      enrollmentFocusOverride: focusOverride,
+      isCheckedIn
+    });
+    const focusMatch = !u.focusBatchId || String(u.focusBatchId) === batchIdStr;
+    const updatedMs = u.focusStateUpdatedAt ? new Date(u.focusStateUpdatedAt).getTime() : 0;
+    const isFresh = Boolean(updatedMs && nowMs - updatedMs <= FOCUS_ACTIVE_HEARTBEAT_TTL_MS);
+
+    let liveStatus = !isCheckedIn
+      ? 'not_checked_in'
+      : effective.reason === 'individually_released'
+        ? 'released'
+        : 'offline';
+
+    if (effective.active && isCheckedIn && focusMatch) {
+      if (u.focusState === 'violated' && updatedMs && nowMs - updatedMs <= 15 * 60 * 1000) {
+        liveStatus = 'violated';
+      } else if (u.focusState === 'in_focus' && isFresh) {
+        liveStatus = 'in_focus';
+      } else if (u.focusState === 'awaiting_entry' && isFresh) {
+        liveStatus = 'awaiting_entry';
+      }
+    }
+
+    counts.totalEnrolled += 1;
+    if (isCheckedIn) counts.checkedInCount += 1;
+    else counts.notCheckedInCount += 1;
+    if (effective.active) counts.targetedFocusCount += 1;
+    if (effective.reason === 'individually_released') counts.releasedCount += 1;
+
+    if (liveStatus === 'in_focus') counts.inFocusCount += 1;
+    else if (liveStatus === 'violated') counts.violatedCount += 1;
+    else if (liveStatus === 'awaiting_entry') counts.awaitingCount += 1;
+    else if (liveStatus === 'offline') counts.offlineCount += 1;
+
+    students.push({
+      studentId: u._id,
+      name: u.name || 'Student',
+      rollNumber: u.rollNumber || '',
+      email: u.email || '',
+      clusterName: enr.clusterNameSnapshot || '',
+      coins: Math.max(0, Number(u.coins) || 0),
+      activeWarningCount: Number(u.activeWarningCount) || 0,
+      isBlocked: Boolean(u.isBlocked),
+      isTestStudent: Boolean(u.isTestStudent),
+      isCheckedIn,
+      focusModeOverride: focusOverride,
+      effectiveFocusActive: effective.active,
+      effectiveFocusReason: effective.reason,
+      liveStatus,
+      focusStateUpdatedAt: u.focusStateUpdatedAt || null,
+      focusLastViolationType: u.focusLastViolationType || stat.lastLog?.violationType || '',
+      todayViolations: stat.todayViolations,
+      todayIntervals: stat.todayIntervals,
+      todayCoinsDeducted: stat.todayCoinsDeducted,
+      todayWarningCards: stat.todayWarningCards,
+      lastLogAt: stat.lastLog?.createdAt || null,
+      lastLogReason: stat.lastLog?.reason || ''
+    });
+  }
+
+  students.sort((a, b) => {
+    const orderDiff = (statusOrder[a.liveStatus] ?? 9) - (statusOrder[b.liveStatus] ?? 9);
+    if (orderDiff !== 0) return orderDiff;
+    if (b.todayCoinsDeducted !== a.todayCoinsDeducted) return b.todayCoinsDeducted - a.todayCoinsDeducted;
+    return String(a.name).localeCompare(String(b.name));
+  });
+
+  return { students, counts };
+};
+
 module.exports = {
   FOCUS_MODE_COIN_PERCENT,
   FOCUS_MODE_WARNING_THRESHOLD,
   FOCUS_MODE_WARNING_PENALTY_PERCENT,
+  FOCUS_EXIT_VIOLATION_TYPES,
+  ALL_FOCUS_VIOLATION_TYPES,
+  formatFocusViolationReason,
   calculateFocusModeCoinPenalty,
   shouldCooldownSkipFocusPenalty,
-  processFocusModeViolation
+  hasActiveStudentCheckIn,
+  resolveEffectiveFocusForStudent,
+  processFocusModeViolation,
+  buildBatchFocusMonitorRoster
 };

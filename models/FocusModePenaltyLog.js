@@ -30,7 +30,7 @@ const focusModePenaltyLogSchema = new mongoose.Schema({
   },
   violationType: {
     type: String,
-    enum: ['exit', 'interval_10s', 'initial_grace_expired'],
+    enum: ['exit', 'app_switch', 'tab_switch', 'window_blur', 'interval_10s', 'initial_grace_expired'],
     default: 'exit'
   },
   dailyExitCount: {

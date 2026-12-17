@@ -9,7 +9,13 @@ const User = require('../models/User');
 const { ensureBatchCommonGroup } = require('../utils/batchCommonGroup');
 const { ensureSaruTestStudentForBatch } = require('../utils/saruTestStudent');
 const { isBatchMentorOrAdmin } = require('../utils/clusterHelper');
-const { processFocusModeViolation } = require('../utils/focusModeHelper');
+const {
+  processFocusModeViolation,
+  buildBatchFocusMonitorRoster,
+  hasActiveStudentCheckIn,
+  resolveEffectiveFocusForStudent,
+  FOCUS_EXIT_VIOLATION_TYPES
+} = require('../utils/focusModeHelper');
 const { getISTDateStr } = require('../utils/checkinEligibility');
 const FocusModePenaltyLog = require('../models/FocusModePenaltyLog');
 const socketHandlers = require('../sockets/socketHandlers');
@@ -802,11 +808,24 @@ const toggleBatchFocusMode = async (req, res) => {
     batch.focusModeUpdatedBy = req.user?._id || null;
     await batch.save();
 
+    // Reset per-student Focus Mode overrides when toggling batch-wide Focus Mode
+    await Enrollment.updateMany(
+      { batchId: batch._id, status: 'approved' },
+      {
+        $set: {
+          focusModeOverride: '',
+          focusModeOverrideAt: new Date(),
+          focusModeOverrideBy: req.user?._id || null
+        }
+      }
+    );
+
     const eventPayload = {
       batchId: batch._id,
       batchName: batch.batchName,
       focusModeEnabled: batch.focusModeEnabled,
       focusModeStartedAt: batch.focusModeStartedAt,
+      clearStudentOverrides: true,
       updatedByName: req.user?.name || 'Mentor',
       updatedByRole: req.user?.role || 'mentor'
     };
@@ -815,6 +834,65 @@ const toggleBatchFocusMode = async (req, res) => {
       const enrolledStudents = await Enrollment.find({ batchId: batch._id, status: 'approved' })
         .select('studentId')
         .lean();
+      const studentObjectIds = enrolledStudents
+        .map((e) => e.studentId)
+        .filter(Boolean);
+
+      if (studentObjectIds.length > 0) {
+        if (enabled) {
+          const todayStr = getISTDateStr();
+          const activeAttendances = await Attendance.find({
+            studentId: { $in: studentObjectIds },
+            dateStr: todayStr,
+            isActive: true
+          })
+            .select('studentId')
+            .lean();
+          const checkedInIdSet = new Set(activeAttendances.map((a) => String(a.studentId)));
+          const checkedInIds = studentObjectIds.filter((id) => checkedInIdSet.has(String(id)));
+          const notCheckedInIds = studentObjectIds.filter((id) => !checkedInIdSet.has(String(id)));
+
+          if (checkedInIds.length > 0) {
+            await User.updateMany(
+              { _id: { $in: checkedInIds }, role: 'student' },
+              {
+                $set: {
+                  focusState: 'awaiting_entry',
+                  focusBatchId: batch._id,
+                  focusStateUpdatedAt: new Date(),
+                  focusLastViolationType: ''
+                }
+              }
+            );
+          }
+          if (notCheckedInIds.length > 0) {
+            await User.updateMany(
+              { _id: { $in: notCheckedInIds }, role: 'student' },
+              {
+                $set: {
+                  focusState: '',
+                  focusBatchId: null,
+                  focusStateUpdatedAt: null,
+                  focusLastViolationType: ''
+                }
+              }
+            );
+          }
+        } else {
+          await User.updateMany(
+            { _id: { $in: studentObjectIds }, role: 'student' },
+            {
+              $set: {
+                focusState: '',
+                focusBatchId: null,
+                focusStateUpdatedAt: null,
+                focusLastViolationType: ''
+              }
+            }
+          );
+        }
+      }
+
       const targetUserIds = enrolledStudents
         .map((e) => e.studentId?.toString())
         .filter(Boolean);
@@ -842,7 +920,7 @@ const toggleBatchFocusMode = async (req, res) => {
   }
 };
 
-// @desc    Fetch Focus Mode status & today's SaRu AI penalty logs for a batch
+// @desc    Fetch Focus Mode status, live student roster & today's SaRu AI penalty logs for a batch
 // @route   GET /api/batches/:id/focus-mode/logs
 // @access  Private (Mentor / Admin)
 const getBatchFocusModeLogs = async (req, res) => {
@@ -856,15 +934,35 @@ const getBatchFocusModeLogs = async (req, res) => {
     }
 
     const dateStr = String(req.query?.dateStr || getISTDateStr()).slice(0, 10);
-    const logs = await FocusModePenaltyLog.find({ batchId: batch._id, dateStr })
-      .sort({ createdAt: -1 })
-      .limit(150)
-      .lean();
+    const [logs, enrollments] = await Promise.all([
+      FocusModePenaltyLog.find({ batchId: batch._id, dateStr })
+        .sort({ createdAt: -1 })
+        .limit(400)
+        .lean(),
+      Enrollment.find({ batchId: batch._id, status: 'approved' })
+        .select('studentId clusterNameSnapshot focusModeOverride')
+        .populate('studentId', 'name rollNumber email role coins activeWarningCount isBlocked isTestStudent focusState focusBatchId focusStateUpdatedAt focusLastViolationType')
+        .lean()
+    ]);
 
-    const summary = logs.reduce(
+    const enrolledStudentIds = enrollments
+      .map((e) => e.studentId?._id || e.studentId)
+      .filter(Boolean);
+    const activeAttendances = enrolledStudentIds.length > 0
+      ? await Attendance.find({
+          studentId: { $in: enrolledStudentIds },
+          dateStr,
+          isActive: true
+        })
+          .select('studentId')
+          .lean()
+      : [];
+    const activeCheckInStudentIds = new Set(activeAttendances.map((a) => String(a.studentId)));
+
+    const logSummary = logs.reduce(
       (acc, row) => {
         acc.totalPenalties += 1;
-        if (row.violationType === 'exit') acc.totalExits += 1;
+        if (FOCUS_EXIT_VIOLATION_TYPES.includes(row.violationType)) acc.totalExits += 1;
         acc.totalCoinsDeducted += Number(row.coinsDeducted) || 0;
         if (row.warningCardTriggered) acc.warningCardsTriggered += 1;
         return acc;
@@ -872,21 +970,33 @@ const getBatchFocusModeLogs = async (req, res) => {
       { totalPenalties: 0, totalExits: 0, totalCoinsDeducted: 0, warningCardsTriggered: 0 }
     );
 
+    const roster = buildBatchFocusMonitorRoster({
+      batchId: batch._id,
+      enrollments,
+      logs,
+      activeCheckInStudentIds,
+      focusModeEnabled: Boolean(batch.focusModeEnabled)
+    });
+
     res.json({
       batchId: batch._id,
       batchName: batch.batchName,
       focusModeEnabled: Boolean(batch.focusModeEnabled),
       focusModeStartedAt: batch.focusModeStartedAt || null,
       dateStr,
-      summary,
-      logs
+      summary: {
+        ...logSummary,
+        ...roster.counts
+      },
+      students: roster.students,
+      logs: logs.slice(0, 150)
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
 };
 
-// @desc    Apply automatic SaRu AI Focus Mode full-screen exit penalty for current student
+// @desc    Apply automatic SaRu AI Focus Mode full-screen/app-switch violation penalty for current student
 // @route   POST /api/batches/:id/focus-mode/penalty
 // @access  Private (Student)
 const recordFocusModePenalty = async (req, res) => {
@@ -905,6 +1015,205 @@ const recordFocusModePenalty = async (req, res) => {
   }
 };
 
+// @desc    Update live student Focus Mode presence state (in_focus / awaiting_entry / violated)
+// @route   POST /api/batches/:id/focus-mode/heartbeat
+// @access  Private (Student)
+const updateFocusModeHeartbeat = async (req, res) => {
+  try {
+    if (req.user?.role !== 'student') {
+      return res.status(200).json({ ignored: true });
+    }
+    const [batch, enrollment] = await Promise.all([
+      Batch.findById(req.params.id).select('_id mentorId focusModeEnabled').lean(),
+      Enrollment.findOne({ batchId: req.params.id, studentId: req.user._id, status: 'approved' })
+        .select('_id focusModeOverride')
+        .lean()
+    ]);
+    if (!batch || !enrollment) {
+      return res.status(200).json({ focusModeEnabled: false });
+    }
+    const checkedIn = await hasActiveStudentCheckIn({
+      studentId: req.user._id,
+      dateStr: getISTDateStr(),
+      AttendanceModel: Attendance
+    });
+    const effective = resolveEffectiveFocusForStudent({
+      batchFocusEnabled: Boolean(batch.focusModeEnabled),
+      enrollmentFocusOverride: enrollment.focusModeOverride || '',
+      isCheckedIn: checkedIn
+    });
+    if (!effective.active) {
+      await User.updateOne(
+        { _id: req.user._id },
+        { $set: { focusState: '', focusBatchId: null, focusStateUpdatedAt: null, focusLastViolationType: '' } }
+      );
+      return res.status(200).json({
+        focusModeEnabled: false,
+        checkedIn,
+        reason: effective.reason,
+        ignored: true
+      });
+    }
+    const safeState = ['awaiting_entry', 'in_focus', 'violated'].includes(req.body?.state)
+      ? req.body.state
+      : 'in_focus';
+    const now = new Date();
+    const updateDoc = {
+      focusState: safeState,
+      focusBatchId: batch._id,
+      focusStateUpdatedAt: now,
+      lastActive: now
+    };
+    if (req.body?.violationType) {
+      updateDoc.focusLastViolationType = String(req.body.violationType).slice(0, 40);
+    } else if (safeState === 'in_focus') {
+      updateDoc.focusLastViolationType = '';
+    }
+    await User.updateOne({ _id: req.user._id }, { $set: updateDoc });
+
+    if (req.body?.notifyStaff) {
+      try {
+        const staffRecipients = [batch.mentorId?.toString()].filter(Boolean);
+        const presencePayload = {
+          batchId: batch._id,
+          studentId: req.user._id,
+          liveStatus: safeState,
+          timestamp: now
+        };
+        if (staffRecipients.length > 0) {
+          socketHandlers.emitToUsers(staffRecipients, 'focus-mode-presence-updated', presencePayload);
+        }
+        socketHandlers.emitToBatch(batch._id, 'focus-mode-presence-updated', presencePayload);
+      } catch {}
+    }
+
+    res.json({ success: true, focusState: safeState, focusModeEnabled: true });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Individually release students from Focus Mode OR selectively add specific students into Focus Mode
+// @route   PUT /api/batches/:id/focus-mode/students
+// @access  Private (Mentor / Admin)
+const updateStudentFocusModeOverrides = async (req, res) => {
+  try {
+    const batch = await Batch.findById(req.params.id);
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found' });
+    }
+    if (req.user?.role !== 'admin' && !isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to manage Focus Mode for this batch' });
+    }
+
+    const rawIds = Array.isArray(req.body?.studentIds) ? req.body.studentIds : [];
+    const validIds = Array.from(
+      new Set(rawIds.map((id) => String(id || '').trim()).filter((id) => mongoose.Types.ObjectId.isValid(id)))
+    );
+    if (validIds.length === 0) {
+      return res.status(400).json({ message: 'Select at least one valid student.' });
+    }
+
+    const action = String(req.body?.action || '').trim().toLowerCase();
+    if (!['release', 'include', 'default'].includes(action)) {
+      return res.status(400).json({ message: 'Invalid Focus Mode action. Use release, include, or default.' });
+    }
+
+    const nextOverride = action === 'release' ? 'released' : action === 'include' ? 'included' : '';
+    const now = new Date();
+
+    const enrollments = await Enrollment.find({
+      batchId: batch._id,
+      studentId: { $in: validIds },
+      status: 'approved'
+    })
+      .select('_id studentId')
+      .lean();
+
+    const targetIds = enrollments.map((e) => e.studentId);
+    if (targetIds.length === 0) {
+      return res.status(404).json({ message: 'No approved enrollments found for the selected student(s).' });
+    }
+
+    await Enrollment.updateMany(
+      { _id: { $in: enrollments.map((e) => e._id) } },
+      {
+        $set: {
+          focusModeOverride: nextOverride,
+          focusModeOverrideAt: now,
+          focusModeOverrideBy: req.user?._id || null
+        }
+      }
+    );
+
+    if (action === 'release' || (action === 'default' && !batch.focusModeEnabled)) {
+      await User.updateMany(
+        { _id: { $in: targetIds }, role: 'student' },
+        {
+          $set: {
+            focusState: '',
+            focusBatchId: null,
+            focusStateUpdatedAt: null,
+            focusLastViolationType: ''
+          }
+        }
+      );
+    } else if (action === 'include' || (action === 'default' && batch.focusModeEnabled)) {
+      const todayStr = getISTDateStr(now);
+      const activeAttendances = await Attendance.find({
+        studentId: { $in: targetIds },
+        dateStr: todayStr,
+        isActive: true
+      })
+        .select('studentId')
+        .lean();
+      const checkedInIds = activeAttendances.map((a) => a.studentId);
+      if (checkedInIds.length > 0) {
+        await User.updateMany(
+          { _id: { $in: checkedInIds }, role: 'student', focusState: { $ne: 'in_focus' } },
+          {
+            $set: {
+              focusState: 'awaiting_entry',
+              focusBatchId: batch._id,
+              focusStateUpdatedAt: now,
+              focusLastViolationType: ''
+            }
+          }
+        );
+      }
+    }
+
+    try {
+      const targetUserIdStrs = targetIds.map((id) => String(id));
+      socketHandlers.emitToUsers(targetUserIdStrs, 'focus-mode-updated', {
+        batchId: batch._id,
+        batchName: batch.batchName,
+        focusModeEnabled: Boolean(batch.focusModeEnabled),
+        focusModeStartedAt: batch.focusModeStartedAt || null,
+        studentOverride: nextOverride,
+        updatedByName: req.user?.name || 'Mentor',
+        updatedByRole: req.user?.role || 'mentor'
+      });
+      socketHandlers.emitToBatch(batch._id, 'focus-mode-presence-updated', {
+        batchId: batch._id,
+        action,
+        studentIds: targetUserIdStrs,
+        timestamp: now
+      });
+    } catch {}
+
+    res.json({
+      success: true,
+      batchId: batch._id,
+      action,
+      overrideValue: nextOverride,
+      updatedCount: targetIds.length
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   createBatch,
   getBatches,
@@ -919,5 +1228,7 @@ module.exports = {
   bulkUploadStudents,
   toggleBatchFocusMode,
   getBatchFocusModeLogs,
-  recordFocusModePenalty
+  recordFocusModePenalty,
+  updateFocusModeHeartbeat,
+  updateStudentFocusModeOverrides
 };

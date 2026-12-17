@@ -175,9 +175,17 @@ const userSchema = new mongoose.Schema({
   isTestStudent: { type: Boolean, default: false, index: true },
   testBatchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch', default: null, index: true },
 
-  // ─── Focus Mode Penalty Rate Guard ───
+  // ─── Focus Mode Penalty Rate Guard & Live Presence ───
   lastFocusPenaltyAt: { type: Date, default: null },
-  lastFocusPenaltyType: { type: String, default: '' }
+  lastFocusPenaltyType: { type: String, default: '' },
+  focusState: {
+    type: String,
+    enum: ['', 'awaiting_entry', 'in_focus', 'violated'],
+    default: ''
+  },
+  focusBatchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch', default: null },
+  focusStateUpdatedAt: { type: Date, default: null },
+  focusLastViolationType: { type: String, default: '' }
 }, {
   timestamps: true
 });

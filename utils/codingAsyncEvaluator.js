@@ -420,6 +420,7 @@ const sweepQueuedCodingSubmissions = async ({ limit = 12 } = {}) => {
     status: 'submitted',
     $or: [
       { 'codingResult.evaluationStatus': 'queued' },
+      { 'codingResult.evaluationStatus': 'failed', 'codingResult.retryCount': { $lt: MAX_ASYNC_RETRIES } },
       { 'codingResult.evaluationStatus': 'compiling', 'codingResult.evaluationStartedAt': { $lt: staleBefore } }
     ]
   })

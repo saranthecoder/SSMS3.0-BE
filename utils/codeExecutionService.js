@@ -802,7 +802,16 @@ const executeBatchViaJudge0JavaDriver = async ({
 
     const parsedMap = parseJavaBatchOutput(data.stdout || '', slice, startOffset, timeLimitMs);
     if (parsedMap.size < slice.length) {
-      throw new Error('Judge0 driver returned partial output; falling back.');
+      const filled = fillIncompleteJavaBatchSlice({
+        parsedMap,
+        slice,
+        startOffset,
+        timeLimitMs,
+        rawErr: data.stderr || data?.status?.description || ''
+      });
+      if (!filled) {
+        throw new Error('Judge0 driver returned partial output; falling back.');
+      }
     }
     for (let i = 0; i < slice.length; i += 1) {
       const row = parsedMap.get(i);
@@ -1121,8 +1130,16 @@ class __SSMSBatchDriver {
       String b64Err = Base64.getEncoder().encodeToString(errBuf.toByteArray());
       origOut.println("__SSMS_CASE__|" + i + "|" + exitCode + "|" + (timedOut ? 1 : 0) + "|" + elapsedMs + "|" + b64Out + "|" + b64Err);
       origOut.flush();
-      if (stuckTimeouts >= 2) break;
+      if (stuckTimeouts >= 2) {
+        String b64Tle = Base64.getEncoder().encodeToString(("Time Limit Exceeded (" + timeoutMs + "ms)").getBytes(StandardCharsets.UTF_8));
+        for (int rem = i + 1; rem < total; rem++) {
+          origOut.println("__SSMS_CASE__|" + rem + "|124|1|" + timeoutMs + "||" + b64Tle);
+        }
+        origOut.flush();
+        break;
+      }
     }
+    System.exit(0);
   }
 }
 `;
@@ -1191,6 +1208,55 @@ const parseJavaBatchOutput = (stdoutText = '', testCases = [], startOffset = 0, 
   return parsedMap;
 };
 
+/**
+ * When a Java batch run terminates mid-slice because student code looped infinitely,
+ * called System.exit(), or overflowed heap/stack, synthesize the remaining unreached rows
+ * cleanly as Time Limit Exceeded / Runtime Error instead of failing as a server error.
+ */
+const fillIncompleteJavaBatchSlice = ({
+  parsedMap,
+  slice = [],
+  startOffset = 0,
+  timeLimitMs = 5000,
+  rawErr = ''
+}) => {
+  if (!parsedMap || parsedMap.size === 0) return false;
+  if (isCloudSandboxInfraError(rawErr)) return false;
+
+  const parsedRows = Array.from(parsedMap.values());
+  const hasTimedOutRow = parsedRows.some((r) => r && r.status === 'Time Limit Exceeded');
+  const hasRuntimeErrRow = parsedRows.some((r) => r && (r.status === 'Runtime Error' || Number(r.exitCode) !== 0));
+  const studentCrashHint = /OutOfMemoryError|StackOverflowError|Exception in thread/i.test(String(rawErr || ''));
+
+  if (!hasTimedOutRow && !hasRuntimeErrRow && !studentCrashHint && parsedMap.size < slice.length) {
+    return false;
+  }
+
+  const fallbackStatus = hasTimedOutRow ? 'Time Limit Exceeded' : 'Runtime Error';
+  const fallbackErr = hasTimedOutRow
+    ? `Time Limit Exceeded (${timeLimitMs}ms)`
+    : (String(rawErr || '').trim() || 'Execution stopped early due to runtime error or infinite loop');
+
+  for (let i = 0; i < slice.length; i += 1) {
+    if (!parsedMap.has(i)) {
+      const tc = slice[i] || {};
+      parsedMap.set(i, {
+        index: startOffset + i + 1,
+        isSample: tc.isSample !== false,
+        input: tc.input || '',
+        expectedOutput: tc.expectedOutput || '',
+        actualOutput: '',
+        stderr: fallbackErr,
+        exitCode: hasTimedOutRow ? 124 : 1,
+        runtimeMs: hasTimedOutRow ? Number(timeLimitMs) || 5000 : 0,
+        passed: false,
+        status: fallbackStatus
+      });
+    }
+  }
+  return true;
+};
+
 const executeBatchViaWandboxJava = async ({ files, entryFile, testCases = [], timeLimitMs = 5000 }) => {
   const { mergedSource, targetClass, originalClass } = buildMergedJavaBatchSource({
     files,
@@ -1254,7 +1320,16 @@ const executeBatchViaWandboxJava = async ({ files, entryFile, testCases = [], ti
     }
 
     if (parsedMap.size < slice.length) {
-      throw new Error('Batch runner returned partial cloud output; falling back to isolated runner.');
+      const filled = fillIncompleteJavaBatchSlice({
+        parsedMap,
+        slice,
+        startOffset,
+        timeLimitMs,
+        rawErr: String(data?.program_error || data?.compiler_error || '')
+      });
+      if (!filled) {
+        throw new Error('Batch runner returned partial cloud output; falling back to isolated runner.');
+      }
     }
 
     for (let i = 0; i < slice.length; i += 1) {
@@ -2283,6 +2358,7 @@ module.exports = {
   prepareWandboxJavaMain,
   ensureStandardJavaImports,
   buildMergedJavaBatchSource,
+  fillIncompleteJavaBatchSlice,
   sanitizeBatchCompileError,
   buildJavaStdinHint,
   isCloudSandboxInfraError,

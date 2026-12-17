@@ -43,16 +43,21 @@ const ensureBatchCommonGroup = async (batchId) => {
     const admins = await User.find({ role: 'admin' }).select('_id').lean();
     const adminIds = admins.map(a => a._id.toString());
 
-    // Collect all approved enrolled students
+    // Collect all approved enrolled students (filter to existing users so deleted User refs are never added)
     const enrollments = await Enrollment.find({ batchId: batch._id, status: 'approved' }).select('studentId').lean();
-    const enrolledStudentIds = enrollments.map(e => e.studentId?.toString()).filter(Boolean);
+    const rawStudentIds = enrollments.map(e => e.studentId?.toString()).filter(Boolean);
 
     // Also collect students having user.batchId set
     const batchUsers = await User.find({ batchId: batch._id, role: 'student' }).select('_id').lean();
     batchUsers.forEach(u => {
       const idStr = u._id.toString();
-      if (!enrolledStudentIds.includes(idStr)) enrolledStudentIds.push(idStr);
+      if (!rawStudentIds.includes(idStr)) rawStudentIds.push(idStr);
     });
+
+    const existingStudents = rawStudentIds.length > 0
+      ? await User.find({ _id: { $in: rawStudentIds } }).select('_id').lean()
+      : [];
+    const enrolledStudentIds = existingStudents.map(u => u._id.toString());
 
     // Build the desired member list
     const memberMap = new Map();
@@ -113,12 +118,38 @@ const ensureBatchCommonGroup = async (batchId) => {
         members: membersArray
       });
     } else {
-      // Sync members: merge existing members with new ones
-      const existingUserIds = new Set(group.members.map(m => m.user?.toString()));
+      // Sync members: prune deleted/null user refs, merge existing members with new ones, and keep batch name/active state synced
+      const candidateMemberIds = group.members
+        .map(m => m.user?.toString())
+        .filter(id => id && mongoose.Types.ObjectId.isValid(id));
+      const existingValidUsers = candidateMemberIds.length > 0
+        ? await User.find({ _id: { $in: candidateMemberIds } }).select('_id').lean()
+        : [];
+      const validUserSet = new Set(existingValidUsers.map(u => u._id.toString()));
+
       let hasChanges = false;
+      const cleanedMembers = group.members.filter(m => m.user && validUserSet.has(m.user.toString()));
+      if (cleanedMembers.length !== group.members.length) {
+        group.members = cleanedMembers;
+        hasChanges = true;
+      }
+
+      const existingUserIds = new Set(group.members.map(m => m.user?.toString()));
 
       if (!group.isBatchCommon) {
         group.isBatchCommon = true;
+        hasChanges = true;
+      }
+      if (group.isArchived) {
+        group.isArchived = false;
+        hasChanges = true;
+      }
+      if (group.name !== groupName) {
+        group.name = groupName;
+        hasChanges = true;
+      }
+      if (group.description !== description) {
+        group.description = description;
         hasChanges = true;
       }
 
