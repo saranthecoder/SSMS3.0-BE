@@ -9,6 +9,42 @@ const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateUserCache } = require('../middleware/authMiddleware');
 const { getISTDateStr } = require('../utils/checkinEligibility');
 const { hasActiveTemporaryAccess } = require('../utils/disciplinaryPolicy');
+const { isBatchMentorOrAdmin } = require('../utils/clusterHelper');
+const { ensureSaruTestStudentForBatch } = require('../utils/saruTestStudent');
+
+const buildAuthSessionPayload = (user, token = null) => ({
+  _id: user._id,
+  ...(token ? { token } : {}),
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  profileImage: user.profileImage,
+  equippedAvatar: user.equippedAvatar,
+  rollNumber: user.rollNumber,
+  isProfileComplete: user.isProfileComplete,
+  phone: user.phone,
+  github: user.github,
+  linkedin: user.linkedin,
+  portfolio: user.portfolio,
+  leetcode: user.leetcode,
+  hackerrank: user.hackerrank,
+  leetcodeStreak: user.leetcodeStreak,
+  totalLeetcodeSubmissions: user.totalLeetcodeSubmissions,
+  coins: user.coins || 0,
+  isBlocked: Boolean(user.isBlocked),
+  blockType: user.blockType || '',
+  blockReason: user.blockReason || '',
+  blockedForDateStr: user.blockedForDateStr || '',
+  blockedAt: user.blockedAt || null,
+  hasTempAccessToday: hasActiveTemporaryAccess(user, getISTDateStr()),
+  tempAccessDateStr: user.tempAccessDateStr || '',
+  tempAccessWithoutCheckIn: Boolean(user.tempAccessWithoutCheckIn),
+  tempAccessReason: user.tempAccessReason || '',
+  activeWarningCount: user.activeWarningCount || 0,
+  totalWarningCount: user.totalWarningCount || 0,
+  isTestStudent: Boolean(user.isTestStudent),
+  testBatchId: user.testBatchId || null
+});
 
 // @desc    Auth user & get token
 // @route   POST /api/auth/login
@@ -70,37 +106,7 @@ const loginUser = async (req, res) => {
 
       const token = generateToken(res, user._id);
 
-      res.json({
-        _id: user._id,
-        token,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        profileImage: user.profileImage,
-        equippedAvatar: user.equippedAvatar,
-        rollNumber: user.rollNumber,
-        isProfileComplete: user.isProfileComplete,
-        phone: user.phone,
-        github: user.github,
-        linkedin: user.linkedin,
-        portfolio: user.portfolio,
-        leetcode: user.leetcode,
-        hackerrank: user.hackerrank,
-        leetcodeStreak: user.leetcodeStreak,
-        totalLeetcodeSubmissions: user.totalLeetcodeSubmissions,
-        coins: user.coins || 0,
-        isBlocked: Boolean(user.isBlocked),
-        blockType: user.blockType || '',
-        blockReason: user.blockReason || '',
-        blockedForDateStr: user.blockedForDateStr || '',
-        blockedAt: user.blockedAt || null,
-        hasTempAccessToday: hasActiveTemporaryAccess(user, getISTDateStr()),
-        tempAccessDateStr: user.tempAccessDateStr || '',
-        tempAccessWithoutCheckIn: Boolean(user.tempAccessWithoutCheckIn),
-        tempAccessReason: user.tempAccessReason || '',
-        activeWarningCount: user.activeWarningCount || 0,
-        totalWarningCount: user.totalWarningCount || 0,
-      });
+      res.json(buildAuthSessionPayload(user, token));
     } else {
       res.status(401).json({ message: 'Invalid credentials. Please check your Register Number / Email and password.' });
     }
@@ -1029,6 +1035,51 @@ const getStudentAccessLogs = async (req, res) => {
   }
 };
 
+// @desc    Provision (if needed) & launch the isolated per-batch "SaRu AI - student" test account session
+// @route   POST /api/auth/test-student-panel
+// @access  Private (Mentor / Admin)
+const launchTestStudentPanel = async (req, res) => {
+  try {
+    const { batchId } = req.body || {};
+    if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
+      return res.status(400).json({ message: 'Valid batchId is required to open the test student panel.' });
+    }
+
+    const batch = await Batch.findById(batchId).select('_id batchName mentorId mentors').lean();
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found.' });
+    }
+
+    if (req.user?.role !== 'admin' && !isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to test the student panel for this batch.' });
+    }
+
+    const ensured = await ensureSaruTestStudentForBatch(batch);
+    if (!ensured?.user?._id) {
+      return res.status(500).json({ message: 'Could not provision SaRu AI - student for this batch.' });
+    }
+
+    const freshStudent = await User.findById(ensured.user._id).lean();
+    if (!freshStudent) {
+      return res.status(404).json({ message: 'Test student account not found.' });
+    }
+
+    invalidateUserCache(freshStudent._id);
+
+    res.json({
+      ...buildAuthSessionPayload(freshStudent),
+      testBatch: {
+        _id: batch._id,
+        batchName: batch.batchName
+      },
+      credentials: ensured.credentials
+    });
+  } catch (error) {
+    console.error('Error launching SaRu AI test student panel:', error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   loginUser,
   registerUser,
@@ -1039,5 +1090,6 @@ module.exports = {
   adminUpdateStudentPassword,
   adminUpdateStudentProfile,
   updateStudentAccessStatus,
-  getStudentAccessLogs
+  getStudentAccessLogs,
+  launchTestStudentPanel
 };

@@ -44,10 +44,10 @@ const { Server } = require('socket.io');
 const app = express();
 app.set('trust proxy', 1);
 const server = http.createServer(app);
-// Bound HTTP socket lifetimes & headers behind Render load balancer so stalled connections do not leak RAM/FDs
+// Allow long-running streaming IDE compile/submit handlers (90s) while bounding idle sockets behind Render proxy
 server.keepAliveTimeout = 61000;
 server.headersTimeout = 65000;
-server.requestTimeout = 35000;
+server.requestTimeout = 95000;
 
 // Socket.io setup
 const io = new Server(server, {
@@ -675,6 +675,7 @@ if (typeof trafficRoutes.probeRegisteredServers === 'function') {
 const { processBatchAutoCheckouts, autoCloseAllOldSessions } = require('./controllers/attendanceController');
 const { autoCloseExpiredBatches } = require('./controllers/batchController');
 const { evaluatePendingSubmissionsWithSaruAI } = require('./controllers/gradeController');
+const { sweepQueuedCodingSubmissions } = require('./utils/codingAsyncEvaluator');
 setInterval(async () => {
   if (isMemoryTooHighForCron('batch_auto_checkout')) return;
   await runDistributedJob('batch_auto_checkout', 110000, 90000, async () => {
@@ -698,6 +699,20 @@ setInterval(async () => {
   });
 }, 60000);
 
+// Background SaRu IDE Coding Queue Recovery Sweep (handles queued/interrupted async submissions)
+setTimeout(() => {
+  if (isMemoryTooHighForCron('coding_async_eval_sweep_boot')) return;
+  runDistributedJob('coding_async_eval_sweep', 40000, 30000, async () => {
+    await sweepQueuedCodingSubmissions({ limit: 12 });
+  });
+}, 8000);
+setInterval(async () => {
+  if (isMemoryTooHighForCron('coding_async_eval_sweep')) return;
+  await runDistributedJob('coding_async_eval_sweep', 40000, 30000, async () => {
+    await sweepQueuedCodingSubmissions({ limit: 12 });
+  });
+}, 35000);
+
 // Auto Cloudinary Migration Routine (single execution across instances)
 const migrateFilesToCloudinary = require('./scripts/migrateToCloudinary');
 setTimeout(async () => {
@@ -705,6 +720,17 @@ setTimeout(async () => {
     await migrateFilesToCloudinary();
   });
 }, 5000);
+
+// Ensure isolated "SaRu AI - student" test account exists in every batch
+const { ensureSaruTestStudentForAllBatches } = require('./utils/saruTestStudent');
+setTimeout(async () => {
+  await runDistributedJob('ensure_saru_test_students', 90000, 90000, async () => {
+    const res = await ensureSaruTestStudentForAllBatches();
+    if (res?.createdUsers > 0 || res?.createdEnrollments > 0) {
+      console.log(`[SaRuTestStudent] Synced ${res.ensuredCount}/${res.totalBatches} batches (+${res.createdUsers} users, +${res.createdEnrollments} enrollments).`);
+    }
+  });
+}, 6000);
 
 server.listen(PORT, () => {
   console.log(`Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);

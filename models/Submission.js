@@ -49,7 +49,18 @@ const submissionSchema = new mongoose.Schema({
       keystrokeCount: { type: Number, default: 0 },
       pasteBlockedCount: { type: Number, default: 0 },
       runCount: { type: Number, default: 0 }
-    }
+    },
+    evaluationStatus: {
+      type: String,
+      enum: ['none', 'queued', 'compiling', 'completed', 'failed'],
+      default: 'none'
+    },
+    queuedAt: { type: Date, default: null },
+    evaluationStartedAt: { type: Date, default: null },
+    evaluatedAt: { type: Date, default: null },
+    retryCount: { type: Number, default: 0 },
+    evaluationError: { type: String, default: '' },
+    claimToken: { type: String, default: '' }
   },
   textContent: {
     type: String
@@ -113,6 +124,7 @@ submissionSchema.index({ studentId: 1, status: 1 });
 submissionSchema.index({ taskId: 1, status: 1 });
 submissionSchema.index({ taskId: 1, status: 1, createdAt: -1 });
 submissionSchema.index({ status: 1, createdAt: -1 });
+submissionSchema.index({ submissionType: 1, status: 1, 'codingResult.evaluationStatus': 1, updatedAt: 1 });
 submissionSchema.index({ submittedAt: -1 });
 submissionSchema.index({ createdAt: -1 });
 

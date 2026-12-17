@@ -169,7 +169,15 @@ const userSchema = new mongoose.Schema({
   isBankFrozen: { type: Boolean, default: false },
   bankFrozenReason: { type: String, default: '' },
   bankFrozenAt: { type: Date, default: null },
-  bankFrozenBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
+  bankFrozenBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+
+  // ─── Per-Batch SaRu AI Test Student Marker ───
+  isTestStudent: { type: Boolean, default: false, index: true },
+  testBatchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch', default: null, index: true },
+
+  // ─── Focus Mode Penalty Rate Guard ───
+  lastFocusPenaltyAt: { type: Date, default: null },
+  lastFocusPenaltyType: { type: String, default: '' }
 }, {
   timestamps: true
 });

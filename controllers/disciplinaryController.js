@@ -401,6 +401,186 @@ const submitDisciplinaryLetter = async (req, res) => {
   }
 };
 
+/**
+ * Core shared helper that applies a Warning Card (+ coin penalty, mentor deposit,
+ * audit logs, auto-checkout on threshold block, and socket events).
+ */
+const applyWarningCardToStudent = async ({
+  student,
+  batchInfo,
+  actorId,
+  actorName = 'Mentor',
+  actorRole = 'mentor',
+  preferredMentorUser = null,
+  category = 'General Conduct',
+  reason,
+  penaltyPercentOverride = null
+}) => {
+  const resolvedBatchInfo = batchInfo || await resolveStudentBatchInfo(student._id, null);
+  const policy = await resolveDisciplinaryPolicy(resolvedBatchInfo.batchId ? resolvedBatchInfo.batchId.toString() : null);
+  const effectivePenaltyPct =
+    penaltyPercentOverride !== null && penaltyPercentOverride !== undefined
+      ? Number(penaltyPercentOverride)
+      : policy.coinPenaltyPercent;
+  const penalty = calculateWarningCoinPenalty(student.coins, effectivePenaltyPct);
+  const nextActiveWarnings = (student.activeWarningCount || 0) + 1;
+  const nextTotalWarnings = (student.totalWarningCount || 0) + 1;
+  const triggeredBlock = shouldBlockForWarnings(nextActiveWarnings, policy.maxWarningsBeforeBlock);
+
+  student.coins = penalty.coinsAfter;
+  student.activeWarningCount = nextActiveWarnings;
+  student.totalWarningCount = nextTotalWarnings;
+  student.rewardHistory.push({
+    type: 'warning_penalty',
+    amount: -penalty.coinsDeducted,
+    reason: `Warning Card #${nextActiveWarnings} (${penalty.penaltyPercent}% penalty): ${String(reason).trim()}`,
+    date: new Date()
+  });
+  if (student.rewardHistory.length > 100) {
+    student.rewardHistory = student.rewardHistory.slice(-100);
+  }
+
+  if (triggeredBlock) {
+    student.isBlocked = true;
+    student.blockType = 'warning_limit';
+    student.blockReason = `Reached ${policy.maxWarningsBeforeBlock} warning cards (${nextActiveWarnings} active warnings): ${String(reason).trim()}`;
+    student.blockedAt = new Date();
+    student.blockedBy = actorId;
+    student.isSuspended = false;
+    student.suspendedUntil = null;
+    student.suspensionReason = '';
+    student.suspendedAt = null;
+    student.suspendedBy = null;
+  }
+
+  await student.save();
+
+  if (penalty.coinsDeducted > 0) {
+    try {
+      const { depositCoinsToMentorAccount } = require('../utils/bankHelper');
+      await depositCoinsToMentorAccount({
+        studentUser: student,
+        mentorId: resolvedBatchInfo.batchDoc?.mentorId || actorId || null,
+        preferredMentorUser,
+        batchId: resolvedBatchInfo.batchId || null,
+        amount: penalty.coinsDeducted,
+        studentCategory: 'warning_penalty',
+        mentorCategory: 'warning_penalty',
+        studentDescription: `Warning Card #${nextActiveWarnings} (${penalty.penaltyPercent}% penalty by ${actorName}): ${String(reason).trim()}`,
+        mentorDescription: `Warning Card #${nextActiveWarnings} (${actorName}) penalty collected from ${student.name}${student.rollNumber ? ` (${student.rollNumber})` : ''}`,
+        recordStudentDebit: true
+      });
+    } catch (depErr) {
+      console.warn('[Disciplinary] Mentor deposit warning:', depErr.message);
+    }
+  }
+
+  const normalizedRole = actorRole === 'admin' ? 'admin' : 'mentor';
+  const warningCard = await WarningCard.create({
+    studentId: student._id,
+    studentName: student.name,
+    studentRollNumber: student.rollNumber || '',
+    batchId: resolvedBatchInfo.batchId,
+    batchName: resolvedBatchInfo.batchName,
+    issuedBy: actorId,
+    issuedByName: actorName,
+    issuedByRole: normalizedRole,
+    cardNumber: nextActiveWarnings,
+    category: String(category || 'General Conduct').trim(),
+    reason: String(reason).trim(),
+    coinsBefore: penalty.coinsBefore,
+    coinsDeducted: penalty.coinsDeducted,
+    coinsAfter: penalty.coinsAfter,
+    penaltyPercent: penalty.penaltyPercent,
+    triggeredBlock,
+    status: 'active'
+  });
+
+  try {
+    await StudentAccessLog.create({
+      studentId: student._id,
+      studentName: student.name,
+      studentRollNumber: student.rollNumber || '',
+      studentEmail: student.email || '',
+      batchId: resolvedBatchInfo.batchId,
+      batchName: resolvedBatchInfo.batchName,
+      action: 'warning',
+      reason: `Warning #${nextActiveWarnings} [${warningCard.category}] (${actorName}): ${warningCard.reason}`,
+      coinsDeducted: penalty.coinsDeducted,
+      performedBy: actorId,
+      performedByName: actorName,
+      performedByRole: normalizedRole
+    });
+
+    if (triggeredBlock) {
+      await StudentAccessLog.create({
+        studentId: student._id,
+        studentName: student.name,
+        studentRollNumber: student.rollNumber || '',
+        studentEmail: student.email || '',
+        batchId: resolvedBatchInfo.batchId,
+        batchName: resolvedBatchInfo.batchName,
+        action: 'block',
+        reason: student.blockReason,
+        performedBy: actorId,
+        performedByName: actorName,
+        performedByRole: normalizedRole
+      });
+    }
+  } catch (logErr) {
+    console.warn('StudentAccessLog write error on warning:', logErr.message);
+  }
+
+  invalidateUserCache(student._id);
+
+  if (triggeredBlock) {
+    try {
+      const { autoCheckOutStudent } = require('./attendanceController');
+      await autoCheckOutStudent(student._id, student.blockReason);
+    } catch {}
+  }
+
+  try {
+    const socketHandlers = require('../sockets/socketHandlers');
+    if (triggeredBlock) {
+      socketHandlers.emitToUser(student._id.toString(), 'account-access-restricted', {
+        action: 'block',
+        blockType: 'warning_limit',
+        reason: student.blockReason,
+        by: normalizedRole,
+        byName: actorName,
+        coinsAfter: penalty.coinsAfter,
+        coinsDeducted: penalty.coinsDeducted,
+        activeWarningCount: nextActiveWarnings,
+        timestamp: new Date()
+      });
+      socketHandlers.emitToUser(student._id.toString(), 'force-checkout', {
+        reason: student.blockReason
+      });
+    } else {
+      socketHandlers.emitToUser(student._id.toString(), 'warning-card-issued', {
+        warningId: warningCard._id,
+        cardNumber: nextActiveWarnings,
+        maxWarningsBeforeBlock: policy.maxWarningsBeforeBlock,
+        category: warningCard.category,
+        reason: warningCard.reason,
+        coinsDeducted: penalty.coinsDeducted,
+        coinsAfter: penalty.coinsAfter,
+        issuedByName: warningCard.issuedByName,
+        timestamp: new Date()
+      });
+    }
+  } catch {}
+
+  return {
+    warningCard,
+    penalty,
+    policy,
+    nextActiveWarnings,
+    triggeredBlock
+  };
+};
+
 // @desc    Issue a disciplinary Warning Card (deducts 50% coins, blocks if active warnings > threshold)
 // @route   POST /api/disciplinary/warnings
 // @access  Private (Mentor / Admin)
@@ -424,155 +604,22 @@ const issueWarningCard = async (req, res) => {
       }
     }
 
-    const policy = await resolveDisciplinaryPolicy(batchInfo.batchId ? batchInfo.batchId.toString() : null);
-    const penalty = calculateWarningCoinPenalty(student.coins, policy.coinPenaltyPercent);
-    const nextActiveWarnings = (student.activeWarningCount || 0) + 1;
-    const nextTotalWarnings = (student.totalWarningCount || 0) + 1;
-    const triggeredBlock = shouldBlockForWarnings(nextActiveWarnings, policy.maxWarningsBeforeBlock);
-
-    student.coins = penalty.coinsAfter;
-    student.activeWarningCount = nextActiveWarnings;
-    student.totalWarningCount = nextTotalWarnings;
-    student.rewardHistory.push({
-      type: 'warning_penalty',
-      amount: -penalty.coinsDeducted,
-      reason: `Warning Card #${nextActiveWarnings} (${penalty.penaltyPercent}% penalty): ${String(reason).trim()}`,
-      date: new Date()
+    const {
+      warningCard,
+      penalty,
+      policy,
+      nextActiveWarnings,
+      triggeredBlock
+    } = await applyWarningCardToStudent({
+      student,
+      batchInfo,
+      actorId: req.user._id,
+      actorName: req.user.name || 'Mentor',
+      actorRole: req.user.role === 'admin' ? 'admin' : 'mentor',
+      preferredMentorUser: req.user,
+      category,
+      reason
     });
-    if (student.rewardHistory.length > 100) {
-      student.rewardHistory = student.rewardHistory.slice(-100);
-    }
-
-    if (triggeredBlock) {
-      student.isBlocked = true;
-      student.blockType = 'warning_limit';
-      student.blockReason = `Reached ${policy.maxWarningsBeforeBlock} warning cards (${nextActiveWarnings} active warnings): ${String(reason).trim()}`;
-      student.blockedAt = new Date();
-      student.blockedBy = req.user._id;
-      student.isSuspended = false;
-      student.suspendedUntil = null;
-      student.suspensionReason = '';
-      student.suspendedAt = null;
-      student.suspendedBy = null;
-    }
-
-    await student.save();
-
-    if (penalty.coinsDeducted > 0) {
-      try {
-        const { depositCoinsToMentorAccount } = require('../utils/bankHelper');
-        await depositCoinsToMentorAccount({
-          studentUser: student,
-          mentorId: batchInfo.batchDoc?.mentorId || req.user?._id || null,
-          preferredMentorUser: req.user,
-          batchId: batchInfo.batchId || null,
-          amount: penalty.coinsDeducted,
-          studentCategory: 'warning_penalty',
-          mentorCategory: 'warning_penalty',
-          studentDescription: `Warning Card #${nextActiveWarnings} (${penalty.penaltyPercent}% penalty): ${String(reason).trim()}`,
-          mentorDescription: `Warning Card #${nextActiveWarnings} penalty collected from ${student.name}${student.rollNumber ? ` (${student.rollNumber})` : ''}`,
-          recordStudentDebit: true
-        });
-      } catch (depErr) {
-        console.warn('[Disciplinary] Mentor deposit warning:', depErr.message);
-      }
-    }
-
-    const warningCard = await WarningCard.create({
-      studentId: student._id,
-      studentName: student.name,
-      studentRollNumber: student.rollNumber || '',
-      batchId: batchInfo.batchId,
-      batchName: batchInfo.batchName,
-      issuedBy: req.user._id,
-      issuedByName: req.user.name || 'Mentor',
-      issuedByRole: req.user.role === 'admin' ? 'admin' : 'mentor',
-      cardNumber: nextActiveWarnings,
-      category: String(category || 'General Conduct').trim(),
-      reason: String(reason).trim(),
-      coinsBefore: penalty.coinsBefore,
-      coinsDeducted: penalty.coinsDeducted,
-      coinsAfter: penalty.coinsAfter,
-      penaltyPercent: penalty.penaltyPercent,
-      triggeredBlock,
-      status: 'active'
-    });
-
-    try {
-      await StudentAccessLog.create({
-        studentId: student._id,
-        studentName: student.name,
-        studentRollNumber: student.rollNumber || '',
-        studentEmail: student.email || '',
-        batchId: batchInfo.batchId,
-        batchName: batchInfo.batchName,
-        action: 'warning',
-        reason: `Warning #${nextActiveWarnings} [${warningCard.category}]: ${warningCard.reason}`,
-        coinsDeducted: penalty.coinsDeducted,
-        performedBy: req.user._id,
-        performedByName: req.user.name || 'Mentor',
-        performedByRole: req.user.role === 'admin' ? 'admin' : 'mentor'
-      });
-
-      if (triggeredBlock) {
-        await StudentAccessLog.create({
-          studentId: student._id,
-          studentName: student.name,
-          studentRollNumber: student.rollNumber || '',
-          studentEmail: student.email || '',
-          batchId: batchInfo.batchId,
-          batchName: batchInfo.batchName,
-          action: 'block',
-          reason: student.blockReason,
-          performedBy: req.user._id,
-          performedByName: req.user.name || 'Mentor',
-          performedByRole: req.user.role === 'admin' ? 'admin' : 'mentor'
-        });
-      }
-    } catch (logErr) {
-      console.warn('StudentAccessLog write error on warning:', logErr.message);
-    }
-
-    invalidateUserCache(student._id);
-
-    if (triggeredBlock) {
-      try {
-        const { autoCheckOutStudent } = require('./attendanceController');
-        await autoCheckOutStudent(student._id, student.blockReason);
-      } catch {}
-    }
-
-    try {
-      const socketHandlers = require('../sockets/socketHandlers');
-      if (triggeredBlock) {
-        socketHandlers.emitToUser(student._id.toString(), 'account-access-restricted', {
-          action: 'block',
-          blockType: 'warning_limit',
-          reason: student.blockReason,
-          by: req.user.role,
-          byName: req.user.name || 'Mentor',
-          coinsAfter: penalty.coinsAfter,
-          coinsDeducted: penalty.coinsDeducted,
-          activeWarningCount: nextActiveWarnings,
-          timestamp: new Date()
-        });
-        socketHandlers.emitToUser(student._id.toString(), 'force-checkout', {
-          reason: student.blockReason
-        });
-      } else {
-        socketHandlers.emitToUser(student._id.toString(), 'warning-card-issued', {
-          warningId: warningCard._id,
-          cardNumber: nextActiveWarnings,
-          maxWarningsBeforeBlock: policy.maxWarningsBeforeBlock,
-          category: warningCard.category,
-          reason: warningCard.reason,
-          coinsDeducted: penalty.coinsDeducted,
-          coinsAfter: penalty.coinsAfter,
-          issuedByName: warningCard.issuedByName,
-          timestamp: new Date()
-        });
-      }
-    } catch {}
 
     res.status(201).json({
       success: true,
@@ -1677,5 +1724,6 @@ module.exports = {
   unblockStudentsBulk,
   runPreviousDayAbsenceBlockJob,
   previewWarningPoolDistribution,
-  distributeWarningPool
+  distributeWarningPool,
+  applyWarningCardToStudent
 };

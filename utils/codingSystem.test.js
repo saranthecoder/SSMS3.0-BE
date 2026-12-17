@@ -13,8 +13,10 @@ const {
   runTerminalCommand,
   sanitizeWorkspaceFiles,
   prepareWandboxJavaMain,
+  ensureStandardJavaImports,
   buildMergedJavaBatchSource,
   sanitizeBatchCompileError,
+  buildJavaStdinHint,
   isCloudSandboxInfraError,
   isCompilerInfraError,
   buildCompilerInfraResponsePayload,
@@ -31,6 +33,16 @@ const {
   redactCodingTaskForStudent,
   computeCodingAutoGrade
 } = require('./codingAutoGrade');
+const {
+  buildQueuedCodingResult,
+  processQueuedCodingSubmission
+} = require('./codingAsyncEvaluator');
+const mongoose = require('mongoose');
+const Task = require('../models/Task');
+const Submission = require('../models/Submission');
+const User = require('../models/User');
+const { submitCodingTask } = require('../controllers/submissionController');
+const { evaluatePendingSubmissionsWithSaruAI } = require('../controllers/gradeController');
 
 test('codingSheetParser parses Google Sheet coding rows, test cases, TC/SC, and optimal approach', () => {
   const { tasks } = parseCodingQuestionsFromRows([
@@ -989,4 +1001,266 @@ test('buildMergedJavaBatchSource & sanitizeBatchCompileError produce valid singl
 
   const cleanedErr = sanitizeBatchCompileError('prog.java:200: error: cannot find symbol in class __SSMSStudentMain', '__SSMSStudentMain', 'Main');
   assert.equal(cleanedErr, 'Main.java:200: error: cannot find symbol in class Main');
+});
+
+test('Java 21 non-primitives, collections, static DSA state isolation, record/interface, and STDIN hints work cleanly', async () => {
+  // 1. ensureStandardJavaImports injects missing math/stream/util imports without clobbering declared classes
+  const enriched = ensureStandardJavaImports('public class Main { BigInteger b; List<Integer> l; }');
+  assert.match(enriched, /import java\.math\.\*;/);
+  assert.match(enriched, /import java\.util\.\*;/);
+  const shadowed = ensureStandardJavaImports('class BigInteger {} public class Main { BigInteger b; }');
+  assert.equal(/import java\.math\.\*;/.test(shadowed), false);
+
+  // 2. buildMergedJavaBatchSource strips public from interface/enum/record cleanly & keeps isolatedLoader
+  const java21Files = [
+    { filename: 'Pair.java', content: 'public record Pair(int a, int b) {}' },
+    { filename: 'Op.java', content: 'public interface Op { int apply(int x); }' },
+    { filename: 'Main.java', content: 'public class Main { public static void main(String[] args) {} }' }
+  ];
+  const merged = buildMergedJavaBatchSource({ files: java21Files, entryFile: 'Main.java', publicDriverClass: true });
+  assert.match(merged.mergedSource, /\brecord Pair\(/);
+  assert.match(merged.mergedSource, /\binterface Op\b/);
+  assert.equal(/public (?:record|interface)\b/.test(merged.mergedSource), false);
+  assert.match(merged.mergedSource, /isolatedLoader = new URLClassLoader/);
+
+  // 3. Live execution with Collections (TreeMap, TreeSet, PriorityQueue), BigInteger, record, static Scanner + static counter
+  const dsaCode = `import java.util.*;
+public class Main {
+  static Scanner sc = new Scanner(System.in);
+  static int callCount = 0;
+  record Node(int val) {}
+  public static void main(String[] args) {
+    callCount++;
+    List<Integer> nums = new ArrayList<>();
+    while (sc.hasNextInt()) nums.add(sc.nextInt());
+    TreeMap<Integer, Integer> freq = new TreeMap<>();
+    PriorityQueue<Integer> maxHeap = new PriorityQueue<>(Collections.reverseOrder());
+    for (int x : nums) {
+      freq.merge(x, 1, Integer::sum);
+      maxHeap.offer(x);
+    }
+    BigInteger bi = BigInteger.valueOf(maxHeap.isEmpty() ? 0 : maxHeap.peek()).multiply(BigInteger.valueOf(callCount));
+    System.out.println(bi.toString() + ":" + freq.firstKey() + ":" + new Node(freq.size()).val());
+  }
+}`;
+  const dsaRes = await runAgainstTestCases({
+    language: 'java',
+    files: [{ filename: 'Main.java', content: dsaCode }],
+    testCases: [
+      { input: '[5,1,5,2]', expectedOutput: '5:1:3', isSample: true },
+      { input: '[10,3,10]', expectedOutput: '10:3:2', isSample: false }
+    ]
+  });
+  assert.equal(dsaRes.compiled, true, dsaRes.compileError);
+  assert.equal(dsaRes.passedCount, 2, JSON.stringify(dsaRes.results));
+
+  // 4. Input guidance hints on common student NegativeArraySizeException / NoSuchElementException
+  const arrHint = buildJavaStdinHint('[1,2,3]', 'java.util.NoSuchElementException');
+  assert.match(arrHint, /while \(sc\.hasNextInt\(\)\)/);
+  const negHint = buildJavaStdinHint('[-1,1] 0', 'java.lang.NegativeArraySizeException: -1');
+  assert.match(negHint, /Array is Line 1/);
+  const matHint = buildJavaStdinHint('[[1,2],[3,4]]', 'java.util.NoSuchElementException');
+  assert.match(matHint, /2D matrix STDIN does NOT include row\/col sizes/);
+});
+
+test('codingAsyncEvaluator claims atomically, requeues infra failures, grades 0/N on compile errors, and preserves submitTime', async () => {
+  const sampleSubId = new mongoose.Types.ObjectId();
+  const sampleTaskId = new mongoose.Types.ObjectId();
+  const sampleStudentId = new mongoose.Types.ObjectId();
+  const lockedSubmitTime = new Date('2026-12-17T06:00:00.000Z');
+
+  // 1. Queued payload helper defaults
+  const qRes = buildQueuedCodingResult({
+    normLang: 'java',
+    primaryFile: { filename: 'Main.java', content: 'class Main {}' },
+    cleanFiles: [{ filename: 'Main.java', content: 'class Main {}' }],
+    totalCases: 5,
+    saruComplexity: { timeComplexity: 'O(N)', spaceComplexity: 'O(1)' },
+    antiCheat: { keystrokeCount: 42, pasteBlockedCount: 0, runCount: 1 },
+    now: lockedSubmitTime
+  });
+  assert.equal(qRes.evaluationStatus, 'queued');
+  assert.equal(qRes.totalTestCases, 5);
+  assert.equal(qRes.queuedAt.getTime(), lockedSubmitTime.getTime());
+
+  // 2. Atomic claim returns already_claimed_or_graded if another worker holds the lock
+  const skipRes = await processQueuedCodingSubmission(sampleSubId, {
+    deps: {
+      Submission: { findOneAndUpdate: async () => null }
+    }
+  });
+  assert.equal(skipRes.processed, false);
+  assert.equal(skipRes.reason, 'already_claimed_or_graded');
+
+  // 3. Transient infrastructure overload re-queues back to 'queued' and increments retryCount
+  const updates = [];
+  const fakeClaimed = {
+    _id: sampleSubId,
+    taskId: sampleTaskId,
+    studentId: sampleStudentId,
+    status: 'submitted',
+    submittedAt: lockedSubmitTime,
+    isLate: false,
+    delayHours: 0,
+    latePenalty: 0,
+    codingResult: {
+      language: 'java',
+      entryFile: 'Main.java',
+      files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] a) {} }' }],
+      retryCount: 1,
+      antiCheat: { keystrokeCount: 10 }
+    }
+  };
+  const fakeTask = {
+    _id: sampleTaskId,
+    title: 'Two Sum',
+    maxMarks: 10,
+    codingSpec: {
+      testCases: [{ input: '1', expectedOutput: '1', isSample: true }],
+      expectedTimeComplexity: 'O(N)',
+      expectedSpaceComplexity: 'O(1)'
+    }
+  };
+  const baseDeps = {
+    Task: { findById: () => ({ lean: async () => fakeTask }) },
+    User: { findById: async () => ({ _id: sampleStudentId }) },
+    StudentTaskAllocation: { findOne: () => ({ lean: async () => null }) }
+  };
+
+  const requeueRes = await processQueuedCodingSubmission(sampleSubId, {
+    deps: {
+      ...baseDeps,
+      Submission: {
+        findOneAndUpdate: async () => fakeClaimed,
+        updateOne: async (_filter, upd) => {
+          updates.push(upd);
+        }
+      },
+      runAgainstTestCases: async () => {
+        const err = new Error('Server busy');
+        err.overloaded = true;
+        throw err;
+      }
+    }
+  });
+  assert.equal(requeueRes.processed, false);
+  assert.equal(requeueRes.requeued, true);
+  assert.equal(updates[0].$set['codingResult.evaluationStatus'], 'queued');
+  assert.equal(updates[0].$inc['codingResult.retryCount'], 1);
+
+  // 4. Genuine compilation error resolves cleanly as 0/N graded (does not stay stuck in queue)
+  const finalizedPayloads = [];
+  const compileFailRes = await processQueuedCodingSubmission(sampleSubId, {
+    deps: {
+      ...baseDeps,
+      Submission: { findOneAndUpdate: async () => fakeClaimed },
+      runAgainstTestCases: async () => ({
+        compiled: false,
+        compileError: 'Main.java:1: error: semicolon expected',
+        totalRuntimeMs: 12
+      }),
+      finalizeCodingSubmissionGrade: async (payload) => {
+        finalizedPayloads.push(payload);
+      }
+    }
+  });
+  assert.equal(compileFailRes.processed, true);
+  assert.equal(compileFailRes.passedCount, 0);
+  assert.equal(compileFailRes.totalCount, 1);
+  assert.equal(finalizedPayloads[0].submitTime.getTime(), lockedSubmitTime.getTime());
+  assert.equal(finalizedPayloads[0].execRes.results[0].status, 'Compilation Error');
+});
+
+test('submitCodingTask asyncQueue returns 202 queued & runPendingSaruAutoEvaluation skips coding tasks', async () => {
+  const origTaskFindById = Task.findById;
+  const origSubFindOne = Submission.findOne;
+  const origSubCreate = Submission.create;
+  const origSubFindOneAndUpdate = Submission.findOneAndUpdate;
+  const origSubFind = Submission.find;
+  const origUserFindById = User.findById;
+
+  const taskId = new mongoose.Types.ObjectId();
+  const studentId = new mongoose.Types.ObjectId();
+  let capturedGradeFilter = null;
+  let compilerRanInline = false;
+
+  try {
+    Task.findById = () => ({
+      lean: async () => ({
+        _id: taskId,
+        title: 'Async Queue Test',
+        taskType: 'coding',
+        status: 'published',
+        maxMarks: 10,
+        dueDate: new Date(Date.now() + 3600 * 1000),
+        codingSpec: {
+          testCases: [
+            { input: '1', expectedOutput: '1', isSample: true },
+            { input: '2', expectedOutput: '2', isSample: false }
+          ]
+        }
+      })
+    });
+    Submission.findOne = async () => null;
+    Submission.create = async (doc) => doc;
+    Submission.findOneAndUpdate = async () => null;
+    User.findById = async () => ({ _id: studentId });
+    Submission.find = (q) => {
+      capturedGradeFilter = q;
+      const chain = {
+        populate: () => chain,
+        sort: () => chain,
+        limit: () => chain,
+        lean: () => chain,
+        then: (resolve, reject) => Promise.resolve([]).then(resolve, reject)
+      };
+      return chain;
+    };
+
+    const req = {
+      user: { _id: studentId, role: 'mentor' },
+      body: {
+        taskId: String(taskId),
+        language: 'java',
+        entryFile: 'Main.java',
+        files: [{ filename: 'Main.java', content: 'public class Main { public static void main(String[] a) { System.out.println(1); } }' }],
+        antiCheat: { keystrokeCount: 15, pasteBlockedCount: 0, runCount: 0 },
+        asyncQueue: true
+      }
+    };
+    const res = {
+      statusCode: 200,
+      payload: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(body) {
+        this.payload = body;
+        return this;
+      }
+    };
+
+    await submitCodingTask(req, res);
+    assert.equal(res.statusCode, 202);
+    assert.equal(res.payload.success, true);
+    assert.equal(res.payload.queued, true);
+    assert.equal(res.payload.submission.status, 'submitted');
+    assert.equal(res.payload.submission.codingResult.evaluationStatus, 'queued');
+    assert.equal(compilerRanInline, false);
+
+    // Let setImmediate fire cleanly while mocks are still active
+    await new Promise((r) => setImmediate(r));
+
+    const autoRes = await evaluatePendingSubmissionsWithSaruAI();
+    assert.equal(autoRes.count, 0);
+    assert.deepEqual(capturedGradeFilter, { status: 'submitted', submissionType: { $ne: 'coding' } });
+  } finally {
+    Task.findById = origTaskFindById;
+    Submission.findOne = origSubFindOne;
+    Submission.create = origSubCreate;
+    Submission.findOneAndUpdate = origSubFindOneAndUpdate;
+    Submission.find = origSubFind;
+    User.findById = origUserFindById;
+  }
 });

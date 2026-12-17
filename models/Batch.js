@@ -104,6 +104,19 @@ const batchSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  focusModeEnabled: {
+    type: Boolean,
+    default: false
+  },
+  focusModeStartedAt: {
+    type: Date,
+    default: null
+  },
+  focusModeUpdatedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
   leaderboardMode: {
     type: String,
     enum: ['combined', 'mock_drive_only'],

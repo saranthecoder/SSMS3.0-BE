@@ -10,13 +10,15 @@ const {
   adminUpdateStudentPassword,
   adminUpdateStudentProfile,
   updateStudentAccessStatus,
-  getStudentAccessLogs
+  getStudentAccessLogs,
+  launchTestStudentPanel
 } = require('../controllers/authController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
 router.post('/register', registerUser);
 router.post('/login', loginUser);
 router.post('/logout', logoutUser);
+router.post('/test-student-panel', protect, mentorOrAdmin, launchTestStudentPanel);
 router.get('/profile', protect, getUserProfile);
 router.put('/profile', protect, updateUserProfile);
 router.get('/student-access-logs', protect, getStudentAccessLogs);

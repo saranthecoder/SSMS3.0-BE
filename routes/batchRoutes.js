@@ -10,7 +10,10 @@ const {
   getBatchReport,
   downloadStudentTemplate,
   fetchGoogleSheetData,
-  bulkUploadStudents
+  bulkUploadStudents,
+  toggleBatchFocusMode,
+  getBatchFocusModeLogs,
+  recordFocusModePenalty
 } = require('../controllers/batchController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
@@ -37,5 +40,14 @@ router.route('/:id/report')
 
 router.route('/:id/bulk-upload-students')
   .post(protect, mentorOrAdmin, bulkUploadStudents);
+
+router.route('/:id/focus-mode')
+  .put(protect, mentorOrAdmin, toggleBatchFocusMode);
+
+router.route('/:id/focus-mode/logs')
+  .get(protect, mentorOrAdmin, getBatchFocusModeLogs);
+
+router.route('/:id/focus-mode/penalty')
+  .post(protect, recordFocusModePenalty);
 
 module.exports = router;

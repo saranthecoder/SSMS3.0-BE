@@ -615,6 +615,39 @@ const replaceIdentifierOutsideLiterals = (source = '', targetIdent = 'Main', rep
     (token) => (token === targetIdent ? replacement : token)
   );
 
+const JAVA_STDLIB_IMPORT_RULES = [
+  { pkg: 'java.util.*', importedRe: /\bimport\s+java\.util\.\*/, symbolRe: /\b(?:Scanner|List|ArrayList|LinkedList|Map|HashMap|TreeMap|LinkedHashMap|Set|HashSet|TreeSet|LinkedHashSet|Queue|Deque|ArrayDeque|PriorityQueue|Stack|Arrays|Collections|StringTokenizer|Comparator|Objects|Optional|Iterator|BitSet|Random)\b/ },
+  { pkg: 'java.io.*', importedRe: /\bimport\s+java\.io\.\*/, symbolRe: /\b(?:BufferedReader|InputStreamReader|PrintWriter|IOException|StringReader)\b/ },
+  { pkg: 'java.math.*', importedRe: /\bimport\s+java\.math\.\*/, symbolRe: /\b(?:BigInteger|BigDecimal|RoundingMode)\b/ },
+  { pkg: 'java.util.stream.*', importedRe: /\bimport\s+java\.util\.stream\.\*/, symbolRe: /\b(?:Collectors|IntStream|LongStream|DoubleStream|Stream)\b/ },
+  { pkg: 'java.util.regex.*', importedRe: /\bimport\s+java\.util\.regex\.\*/, symbolRe: /\b(?:Pattern|Matcher)\b/ }
+];
+
+/**
+ * Adds missing standard-library wildcard imports (e.g. `java.util.*`, `java.math.*`, `java.util.stream.*`)
+ * when student code uses inbuilt collections, non-primitives (`BigInteger`), or streams without importing them.
+ */
+const ensureStandardJavaImports = (source = '') => {
+  const code = String(source || '');
+  const declaredNames = new Set(
+    [...code.matchAll(/\b(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1])
+  );
+  const missingImports = [];
+  for (const rule of JAVA_STDLIB_IMPORT_RULES) {
+    if (rule.importedRe.test(code)) continue;
+    const match = code.match(rule.symbolRe);
+    if (match && !declaredNames.has(match[0])) {
+      missingImports.push(`import ${rule.pkg};`);
+    }
+  }
+  if (missingImports.length === 0) return code;
+  const pkgMatch = code.match(/^(\s*package\s+[a-zA-Z0-9_.]+\s*;\s*\r?\n?)/);
+  if (pkgMatch) {
+    return `${pkgMatch[1]}${missingImports.join('\n')}\n${code.slice(pkgMatch[1].length)}`;
+  }
+  return `${missingImports.join('\n')}\n${code}`;
+};
+
 /**
  * Merges the Java batch driver and all workspace `.java` files into one single-unit Java source
  * so cloud sandboxes (Judge0 & Wandbox) compile student code + driver together in one pass.
@@ -624,36 +657,37 @@ const buildMergedJavaBatchSource = ({ files = [], entryFile = '', publicDriverCl
   const rewritesMain = originalClass === 'Main' || files.some((f) => /\bclass\s+Main\b/.test(String(f?.content || '')));
   const targetClass = originalClass === 'Main' ? '__SSMSStudentMain' : originalClass;
 
-  const driverLines = JAVA_BATCH_DRIVER_SOURCE
+  const driverSource = JAVA_BATCH_DRIVER_SOURCE
     .replace('class __SSMSBatchDriver {', publicDriverClass ? 'public class Main {' : 'class Main {')
-    .replace('cls = Class.forName(entryClass, true, isolatedLoader);', 'cls = Class.forName(entryClass);')
-    .split('\n');
+    .replace(/__SSMSBatchDriver\.class/g, 'Main.class');
 
   const importSet = new Set();
-  const driverBodyLines = [];
-  for (const line of driverLines) {
-    if (/^\s*import\s+[^;]+;\s*$/.test(line)) {
-      importSet.add(line.trim());
-    } else {
-      driverBodyLines.push(line);
+  const extractImports = (srcText) => {
+    const kept = [];
+    const lines = String(srcText || '').split(/\r?\n/);
+    for (const line of lines) {
+      const importMatches = line.match(/\bimport\s+(?:static\s+)?[a-zA-Z0-9_.*]+\s*;/g);
+      if (importMatches && /^\s*(?:import\s+(?:static\s+)?[a-zA-Z0-9_.*]+\s*;\s*)+$/.test(line)) {
+        importMatches.forEach((imp) => importSet.add(imp.trim()));
+      } else {
+        kept.push(line);
+      }
     }
-  }
+    return kept.join('\n');
+  };
+
+  const driverBody = extractImports(driverSource);
 
   const studentBodyBlocks = [];
   for (const f of files) {
     if (!/\.java$/i.test(String(f?.filename || ''))) continue;
-    let body = String(f.content || '').replace(/^\s*package\s+[a-zA-Z0-9_.]+\s*;\s*/gm, '');
-    body = body
-      .split('\n')
-      .filter((line) => {
-        if (/^\s*import\s+[^;]+;\s*$/.test(line)) {
-          importSet.add(line.trim());
-          return false;
-        }
-        return true;
-      })
-      .join('\n');
-    body = body.replace(/\bpublic\s+((?:(?:final|abstract)\s+)?class\s+)/g, '$1');
+    let body = ensureStandardJavaImports(String(f.content || ''))
+      .replace(/^\s*package\s+[a-zA-Z0-9_.]+\s*;\s*/gm, '');
+    body = extractImports(body);
+    body = body.replace(
+      /\bpublic\s+((?:(?:final|abstract|sealed|non-sealed)\s+)?(?:class|interface|enum|record)\s+)/g,
+      '$1'
+    );
     if (rewritesMain) {
       body = replaceIdentifierOutsideLiterals(body, 'Main', '__SSMSStudentMain');
     }
@@ -662,7 +696,7 @@ const buildMergedJavaBatchSource = ({ files = [], entryFile = '', publicDriverCl
 
   const mergedSource = [
     Array.from(importSet).join('\n'),
-    driverBodyLines.join('\n'),
+    driverBody,
     ...studentBodyBlocks
   ]
     .filter(Boolean)
@@ -1001,6 +1035,12 @@ class __SSMSBatchDriver {
 
     int stuckTimeouts = 0;
     URL cpUrl = Paths.get(".").toAbsolutePath().normalize().toUri().toURL();
+    try {
+      java.security.CodeSource cs = __SSMSBatchDriver.class.getProtectionDomain().getCodeSource();
+      if (cs != null && cs.getLocation() != null && "file".equalsIgnoreCase(cs.getLocation().getProtocol())) {
+        cpUrl = cs.getLocation();
+      }
+    } catch (Throwable ignored) {}
 
     for (int i = 0; i < total; i++) {
       String b64In = br.readLine();
@@ -1370,7 +1410,10 @@ const executeViaCloudFallback = async ({ language, files, entryFile, testCases =
 const writeWorkspaceToTempDir = async (files) => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'srsms-ide-'));
   for (const f of files) {
-    await fs.writeFile(path.join(tmpDir, f.filename), f.content, 'utf8');
+    const outContent = /\.java$/i.test(String(f?.filename || ''))
+      ? ensureStandardJavaImports(f.content)
+      : f.content;
+    await fs.writeFile(path.join(tmpDir, f.filename), outContent, 'utf8');
   }
   // Ensure competitive programming #include <bits/stdc++.h> works reliably everywhere (macOS clang & Linux g++)
   const bitsDir = path.join(tmpDir, 'bits');
@@ -1857,6 +1900,38 @@ const runAgainstTestCasesCore = async ({
   );
 };
 
+const buildJavaStdinHint = (rawInput = '', stderr = '') => {
+  const errStr = String(stderr || '');
+  if (!/NoSuchElementException|InputMismatchException|NegativeArraySizeException/i.test(errStr)) {
+    return '';
+  }
+  const clean = String(rawInput ?? '').trim();
+  if (!clean) {
+    return '[How to Read Input] Input is empty for this test case. Guard reads with if (sc.hasNextInt()) / while (sc.hasNext()) instead of calling sc.nextInt() directly.';
+  }
+  if (/^\[\s*\[[\s\S]*\]\s*\]$/.test(clean)) {
+    return '[How to Read Input] 2D matrix STDIN does NOT include row/col sizes (r, c) first — do NOT write int r = sc.nextInt(). Read row-by-row:\nwhile (sc.hasNextLine()) {\n  String ln = sc.nextLine().trim();\n  if (ln.isEmpty()) continue;\n  Scanner ls = new Scanner(ln);\n  while (ls.hasNextInt()) { int val = ls.nextInt(); ... }\n}';
+  }
+  if (/\[[^\[\]]+\]\s*,?\s*\[[^\[\]]+\]/.test(clean)) {
+    return '[How to Read Input] Array 1 is on Line 1 and Array 2 is on Line 2 (NO size n in STDIN). Do NOT read size n first:\nScanner s1 = new Scanner(sc.nextLine());\nList<Integer> a = new ArrayList<>(); while (s1.hasNextInt()) a.add(s1.nextInt());\nScanner s2 = new Scanner(sc.nextLine());\nList<Integer> b = new ArrayList<>(); while (s2.hasNextInt()) b.add(s2.nextInt());';
+  }
+  if (/\[[^\[\]]+\]\s*,?\s*-?\d+/.test(clean)) {
+    return '[How to Read Input] Brackets are auto-cleaned so Array is Line 1 (NO size n) and target/k is Line 2. Read Line 1 with a separate Scanner, then read target:\nScanner ls = new Scanner(sc.nextLine());\nList<Integer> list = new ArrayList<>(); while (ls.hasNextInt()) list.add(ls.nextInt());\nint target = sc.nextInt();';
+  }
+  if (/^\[[\s\S]*\]$/.test(clean) || /\b[a-zA-Z_]\w*\s*=\s*\[/.test(clean)) {
+    return '[How to Read Input] Array STDIN contains ONLY the elements (NO array size n first!). Do NOT write int n = sc.nextInt(); int[] arr = new int[n]; — use:\nList<Integer> list = new ArrayList<>();\nwhile (sc.hasNextInt()) list.add(sc.nextInt());';
+  }
+  return '[How to Read Input] STDIN count or data type did not match your Scanner calls. Verify you are reading ints/longs/Strings in exact input order and guard reads with hasNextInt() / hasNext().';
+};
+
+const enrichResultRowWithInputHint = (row) => {
+  if (!row || row.passed || !row.stderr) return row;
+  if (/\[How to Read Input\]/i.test(row.stderr)) return row;
+  const hint = buildJavaStdinHint(row.input, row.stderr);
+  if (!hint) return row;
+  return { ...row, stderr: `${row.stderr.trimEnd()}\n\n${hint}` };
+};
+
 /**
  * Compile workspace once and evaluate against an array of test cases.
  * Supports deduplication across identical concurrent classroom runs + live streaming events via `onEvent`.
@@ -1879,8 +1954,28 @@ const runAgainstTestCases = async ({
     ? [...cleanFiles.filter((f) => f.filename === entryFile), ...cleanFiles.filter((f) => f.filename !== entryFile)]
     : cleanFiles;
 
+  const forwardedEvent = typeof onEvent === 'function'
+    ? (ev) => {
+        if (ev?.type === 'case_result' && ev.result && normLang === 'java') {
+          onEvent({ ...ev, result: enrichResultRowWithInputHint(ev.result) });
+        } else {
+          onEvent(ev);
+        }
+      }
+    : null;
+
+  const finalizeResultHints = (resObj) => {
+    if (!resObj || normLang !== 'java' || !Array.isArray(resObj.results)) return resObj;
+    return {
+      ...resObj,
+      results: resObj.results.map(enrichResultRowWithInputHint)
+    };
+  };
+
   if (skipCache || testCases.length === 0) {
-    return runAgainstTestCasesCore({ orderedFiles, normLang, entryFile, testCases, timeLimitMs, onEvent });
+    return finalizeResultHints(
+      await runAgainstTestCasesCore({ orderedFiles, normLang, entryFile, testCases, timeLimitMs, onEvent: forwardedEvent })
+    );
   }
 
   const execSignature = crypto
@@ -1889,17 +1984,19 @@ const runAgainstTestCases = async ({
     .digest('hex');
 
   let computedInline = false;
-  const result = await coalesceCached(`code_exec:${execSignature}`, 60000, async () => {
-    computedInline = true;
-    return runAgainstTestCasesCore({
-      orderedFiles,
-      normLang,
-      entryFile,
-      testCases,
-      timeLimitMs,
-      onEvent
-    });
-  }, { maxEntries: 60, maxBytes: 8 * 1024 * 1024 });
+  const result = finalizeResultHints(
+    await coalesceCached(`code_exec:${execSignature}`, 60000, async () => {
+      computedInline = true;
+      return runAgainstTestCasesCore({
+        orderedFiles,
+        normLang,
+        entryFile,
+        testCases,
+        timeLimitMs,
+        onEvent: forwardedEvent
+      });
+    }, { maxEntries: 60, maxBytes: 8 * 1024 * 1024 })
+  );
 
   // If served from warm/coalesced cache, replay streaming progress cleanly so UI updates 1..N
   if (!computedInline && typeof onEvent === 'function' && result) {
@@ -1969,7 +2066,7 @@ const runTerminalCommand = async ({
   if (rawCmd === 'help') {
     return {
       exitCode: 0,
-      stdout: 'SRSMS Sandboxed Terminal Commands:\n  ls                  List workspace files\n  pwd                 Show sandbox workspace path\n  cat <file>          Print file contents\n  run                 Compile & run active language entry file with STDIN\n  python3 <file>      Execute a Python file in workspace\n  node <file>         Execute a Node.js file in workspace\n  g++ <file> [-o out] Compile & run C++17 file\n  gcc <file> [-o out] Compile & run C file\n  javac *.java / java <Class>  Compile & run Java class\n  clear               Clear terminal output\n',
+      stdout: 'SaRu IDE Sandboxed Terminal Commands:\n  ls                  List workspace files\n  pwd                 Show sandbox workspace path\n  cat <file>          Print file contents\n  run                 Compile & run active language entry file with STDIN\n  python3 <file>      Execute a Python file in workspace\n  node <file>         Execute a Node.js file in workspace\n  g++ <file> [-o out] Compile & run C++17 file\n  gcc <file> [-o out] Compile & run C file\n  javac *.java / java <Class>  Compile & run Java class\n  clear               Clear terminal output\n',
       stderr: '',
       runtimeMs: 0,
       command: rawCmd
@@ -2184,8 +2281,10 @@ module.exports = {
   sealExecutionProofToken,
   verifyExecutionProofToken,
   prepareWandboxJavaMain,
+  ensureStandardJavaImports,
   buildMergedJavaBatchSource,
   sanitizeBatchCompileError,
+  buildJavaStdinHint,
   isCloudSandboxInfraError,
   isCompilerInfraError,
   buildCompilerInfraResponsePayload,

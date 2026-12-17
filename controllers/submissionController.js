@@ -549,7 +549,8 @@ const submitCodingTask = async (req, res) => {
       language = 'java',
       entryFile = '',
       antiCheat = {},
-      execProofToken = ''
+      execProofToken = '',
+      asyncQueue = false
     } = req.body || {};
 
     const {
@@ -560,7 +561,11 @@ const submitCodingTask = async (req, res) => {
       verifyExecutionProofToken
     } = require('../utils/codeExecutionService');
     const { analyzeStudentCodeComplexity } = require('../utils/saruCodeAnalyzer');
-    const { computeCodingAutoGrade } = require('../utils/codingAutoGrade');
+    const {
+      buildQueuedCodingResult,
+      finalizeCodingSubmissionGrade,
+      enqueueCodingEvaluation
+    } = require('../utils/codingAsyncEvaluator');
 
     let cleanFiles;
     try {
@@ -659,36 +664,6 @@ const submitCodingTask = async (req, res) => {
       }
     }
 
-    // Authoritatively compile & evaluate (or reuse verified proof / warm cache) + compute SaRu AI complexity
-    const [execRes, saruComplexity] = await Promise.all([
-      verifiedProofRes
-        ? Promise.resolve(verifiedProofRes)
-        : runAgainstTestCases({
-            files: cleanFiles,
-            language: normLang,
-            entryFile,
-            testCases: allCases,
-            timeLimitMs: effectiveTimeoutMs
-          }),
-      Promise.resolve(
-        analyzeStudentCodeComplexity({
-          files: cleanFiles,
-          language: normLang,
-          expectedTimeComplexity: codingSpec.expectedTimeComplexity || 'O(N)',
-          expectedSpaceComplexity: codingSpec.expectedSpaceComplexity || 'O(1)',
-          optimalApproach: codingSpec.optimalApproach || ''
-        })
-      )
-    ]);
-
-    if (!execRes.compiled) {
-      return res.status(400).json({
-        message: 'Compilation failed — fix compiler errors before submitting.',
-        compileError: execRes.compileError,
-        saruComplexity
-      });
-    }
-
     const submitTime = new Date();
     let isLate = false;
     let delayHours = 0;
@@ -700,155 +675,130 @@ const submitCodingTask = async (req, res) => {
       delayHours = Math.ceil((submitTime.getTime() - new Date(effectiveDueDate).getTime()) / (1000 * 60 * 60));
     }
 
-    const taskMarks = Number(task.maxMarks) > 0 ? Number(task.maxMarks) : 10;
-    const autoGrade = computeCodingAutoGrade({
-      passedCount: execRes.passedCount,
-      totalCount: execRes.totalCount,
-      maxMarks: taskMarks,
-      latePenalty,
-      language: normLang,
-      saruComplexity
-    });
-
     const primaryFile = cleanFiles.find((f) => f.filename === entryFile) || cleanFiles[0];
     const effectiveTaskTitle = studentAllocRecord
       ? (studentAllocRecord.taskTitleSnapshot || formatClusterBTaskTitle(task.title, studentAllocRecord.approvedWorkloadPercent))
       : task.title;
 
-    const targetCoins = Math.round(autoGrade.finalMarks * 10);
-    const targetXP = Math.round(autoGrade.finalMarks * 15);
-    const priorCoins = existingSub?.coinsAwarded || 0;
-    const priorXP = existingSub?.xpAwarded || 0;
-    const deltaCoins = Math.max(0, targetCoins - priorCoins);
-    const deltaXP = Math.max(0, targetXP - priorXP);
+    const saruComplexityPromise = Promise.resolve(
+      analyzeStudentCodeComplexity({
+        files: cleanFiles,
+        language: normLang,
+        expectedTimeComplexity: codingSpec.expectedTimeComplexity || 'O(N)',
+        expectedSpaceComplexity: codingSpec.expectedSpaceComplexity || 'O(1)',
+        optimalApproach: codingSpec.optimalApproach || ''
+      })
+    );
 
-    let actualCoinsGiven = 0;
-    let actualXpGiven = 0;
-    const rewardReason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases): "${effectiveTaskTitle}"`;
-    if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
-      if (deltaCoins > 0) actualCoinsGiven = awardCoinsWithCap(studentUser, deltaCoins, rewardReason, true);
-      if (deltaXP > 0) actualXpGiven = (awardXPWithCap(studentUser, deltaXP, rewardReason, true))?.actual || 0;
-      checkAndAwardBadges(studentUser);
-    }
-
-    const codingResultPayload = {
-      language: normLang,
-      entryFile: primaryFile.filename,
-      files: cleanFiles,
-      passedTestCases: execRes.passedCount,
-      totalTestCases: execRes.totalCount,
-      testCaseDetails: (execRes.results || []).map((r) => ({
-        index: r.index,
-        isSample: r.isSample,
-        passed: r.passed,
-        runtimeMs: r.runtimeMs || 0,
-        status: r.status || 'Accepted',
-        actualOutput: r.actualOutput || '',
-        error: r.stderr || ''
-      })),
-      runtimeMs: execRes.totalRuntimeMs || 0,
-      memoryKb: execRes.peakMemoryKb || 0,
-      saruComplexity: {
-        timeComplexity: saruComplexity.timeComplexity,
-        spaceComplexity: saruComplexity.spaceComplexity,
-        timeExplanation: saruComplexity.timeExplanation,
-        spaceExplanation: saruComplexity.spaceExplanation,
-        meetsExpectedTC: saruComplexity.meetsExpectedTC,
-        meetsExpectedSC: saruComplexity.meetsExpectedSC,
-        recommendation: saruComplexity.recommendation
-      },
-      antiCheat: {
-        keystrokeCount: Math.max(0, Number(antiCheat.keystrokeCount) || 0),
-        pasteBlockedCount: Math.max(0, Number(antiCheat.pasteBlockedCount) || 0),
-        runCount: Math.max(0, Number(antiCheat.runCount) || 0)
-      }
-    };
-
-    const targetSubmissionId = existingSub?._id || new mongoose.Types.ObjectId();
-    const saveSubmissionPromise = existingSub
-      ? (() => {
-          existingSub.submissionType = 'coding';
-          existingSub.textContent = primaryFile.content;
-          existingSub.codingResult = codingResultPayload;
-          existingSub.status = 'graded';
-          existingSub.submittedAt = submitTime;
-          existingSub.isLate = isLate;
-          existingSub.delayHours = delayHours;
-          existingSub.latePenalty = latePenalty;
-          existingSub.coinsAwarded = priorCoins + actualCoinsGiven;
-          existingSub.xpAwarded = priorXP + actualXpGiven;
-          return existingSub.save();
-        })()
-      : Submission.create({
-          _id: targetSubmissionId,
-          taskId,
-          studentId: req.user._id,
-          submissionType: 'coding',
-          textContent: primaryFile.content,
-          codingResult: codingResultPayload,
-          status: 'graded',
-          submittedAt: submitTime,
-          isLate,
-          delayHours,
-          latePenalty,
-          coinsAwarded: actualCoinsGiven,
-          xpAwarded: actualXpGiven
-        });
-
-    const parallelWrites = [
-      saveSubmissionPromise,
-      Grade.findOneAndUpdate(
-        { submissionId: targetSubmissionId },
-        {
-          submissionId: targetSubmissionId,
-          marksObtained: autoGrade.finalMarks,
-          rawMarks: autoGrade.rawMarks,
-          latePenalty,
-          delayHours,
-          feedback: autoGrade.feedback,
-          reviewedBy: task.createdBy || req.user._id,
-          evaluationSource: 'saru_ai',
-          evaluatedByName: 'SaRu AI',
-          reviewedAt: new Date()
-        },
-        { upsert: true, returnDocument: 'after' }
-      )
-    ];
-
-    if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
-      parallelWrites.push(studentUser.save());
-      parallelWrites.push(
-        GamificationEvent.create({
-          userId: studentUser._id,
-          eventType: 'coins_earned',
-          coinsChange: actualCoinsGiven,
-          xpChange: actualXpGiven,
-          reason: rewardReason,
-          metadata: { taskId: task._id, finalMarks: autoGrade.finalMarks, maxMarks: taskMarks }
-        })
-      );
-    }
-
-    const [savedSubmission, gradeDoc] = await Promise.all(parallelWrites);
-
-    const { invalidateLeaderboardCache } = require('./analyticsController');
-    invalidateStudentAnalyticsCache(req.user._id);
-    invalidateLeaderboardCache();
-
-    try {
-      socketHandlers.emitToUser(String(req.user._id), 'task-graded', {
-        taskId: task._id,
-        taskTitle: effectiveTaskTitle,
-        marksObtained: autoGrade.finalMarks,
-        maxMarks: taskMarks,
-        coinsAwarded: actualCoinsGiven,
-        xpAwarded: actualXpGiven,
-        gradedBy: 'SaRu AI'
+    // Async Prior Submit Path: lock on-time submission immediately & let SaRu IDE grade in background
+    if (asyncQueue && !verifiedProofRes) {
+      const saruComplexity = await saruComplexityPromise;
+      const queuedCodingResult = buildQueuedCodingResult({
+        normLang,
+        primaryFile,
+        cleanFiles,
+        totalCases: allCases.length,
+        saruComplexity,
+        antiCheat,
+        now: submitTime
       });
-    } catch {}
+      const targetSubmissionId = existingSub?._id || new mongoose.Types.ObjectId();
+      const savedSub = existingSub
+        ? (() => {
+            existingSub.submissionType = 'coding';
+            existingSub.textContent = primaryFile.content;
+            existingSub.codingResult = queuedCodingResult;
+            existingSub.status = 'submitted';
+            existingSub.submittedAt = submitTime;
+            existingSub.isLate = isLate;
+            existingSub.delayHours = delayHours;
+            existingSub.latePenalty = latePenalty;
+            return existingSub.save();
+          })()
+        : await Submission.create({
+            _id: targetSubmissionId,
+            taskId,
+            studentId: req.user._id,
+            submissionType: 'coding',
+            textContent: primaryFile.content,
+            codingResult: queuedCodingResult,
+            status: 'submitted',
+            submittedAt: submitTime,
+            isLate,
+            delayHours,
+            latePenalty,
+            coinsAwarded: 0,
+            xpAwarded: 0
+          });
+
+      invalidateStudentAnalyticsCache(req.user._id);
+      setImmediate(() => {
+        enqueueCodingEvaluation(savedSub._id);
+      });
+
+      return res.status(202).json({
+        success: true,
+        queued: true,
+        submission: savedSub,
+        saruComplexity,
+        message: 'Code submitted on time! SaRu IDE is compiling & grading in the background — you will be notified once marks are posted.'
+      });
+    }
+
+    // Authoritatively compile & evaluate (or reuse verified proof) + compute SaRu AI complexity
+    const [execRes, saruComplexity] = await Promise.all([
+      verifiedProofRes
+        ? Promise.resolve(verifiedProofRes)
+        : runAgainstTestCases({
+            files: cleanFiles,
+            language: normLang,
+            entryFile,
+            testCases: allCases,
+            timeLimitMs: effectiveTimeoutMs
+          }),
+      saruComplexityPromise
+    ]);
+
+    if (!execRes.compiled) {
+      return res.status(400).json({
+        message: 'Compilation failed — fix compiler errors before submitting.',
+        compileError: execRes.compileError,
+        saruComplexity
+      });
+    }
+
+    const {
+      savedSubmission,
+      gradeDoc,
+      autoGrade,
+      coinsAwarded: actualCoinsGiven,
+      xpAwarded: actualXpGiven
+    } = await finalizeCodingSubmissionGrade({
+      existingSub,
+      task,
+      studentId: req.user._id,
+      studentUser,
+      cleanFiles,
+      normLang,
+      entryFile,
+      effectiveTaskTitle,
+      execRes,
+      saruComplexity,
+      antiCheat,
+      submitTime,
+      isLate,
+      delayHours,
+      latePenalty,
+      invalidateCachesFn: (sid) => {
+        const { invalidateLeaderboardCache: invLb } = require('./analyticsController');
+        invalidateStudentAnalyticsCache(sid);
+        invLb();
+      }
+    });
 
     res.status(existingSub ? 200 : 201).json({
       success: true,
+      queued: false,
       submission: savedSubmission,
       grade: gradeDoc,
       autoGrade,

@@ -256,7 +256,8 @@ const runPendingSaruAutoEvaluation = async ({
   reviewerUserId = null,
   batchLimit = 60
 } = {}) => {
-  const query = { status: 'submitted' };
+  // Exclude coding submissions: those are evaluated by codingAsyncEvaluator via the real compiler
+  const query = { status: 'submitted', submissionType: { $ne: 'coding' } };
   if (Array.isArray(submissionIds) && submissionIds.length > 0) {
     query._id = { $in: submissionIds.slice(0, 60) };
   } else if (submissionId) {

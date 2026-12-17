@@ -7,6 +7,12 @@ const Grade = require('../models/Grade');
 const Attendance = require('../models/Attendance');
 const User = require('../models/User');
 const { ensureBatchCommonGroup } = require('../utils/batchCommonGroup');
+const { ensureSaruTestStudentForBatch } = require('../utils/saruTestStudent');
+const { isBatchMentorOrAdmin } = require('../utils/clusterHelper');
+const { processFocusModeViolation } = require('../utils/focusModeHelper');
+const { getISTDateStr } = require('../utils/checkinEligibility');
+const FocusModePenaltyLog = require('../models/FocusModePenaltyLog');
+const socketHandlers = require('../sockets/socketHandlers');
 
 // Auto-close expired batches by deadline
 const autoCloseExpiredBatches = async () => {
@@ -66,7 +72,12 @@ const createBatch = async (req, res) => {
 
     const populatedBatch = await Batch.findById(batch._id).populate('mentorId', 'name email phone profileImage equippedAvatar').lean();
 
-    // Automatically create and sync official batch classroom group
+    // Provision isolated "SaRu AI - student" test account and sync official batch classroom group
+    try {
+      await ensureSaruTestStudentForBatch(batch);
+    } catch (testSeedErr) {
+      console.warn('Auto SaRu AI test student batch seed warning:', testSeedErr.message);
+    }
     ensureBatchCommonGroup(batch._id).catch(err => console.warn('Auto batch group create error:', err.message));
 
     res.status(201).json(populatedBatch);
@@ -199,6 +210,10 @@ const deleteBatch = async (req, res) => {
 
     if (batch) {
       await batch.deleteOne();
+      await Promise.all([
+        Enrollment.deleteMany({ batchId: batch._id }),
+        User.deleteMany({ isTestStudent: true, testBatchId: batch._id })
+      ]).catch(err => console.warn('Cleanup deleted batch test student notice:', err.message));
       res.json({ message: 'Batch removed' });
     } else {
       res.status(404).json({ message: 'Batch not found' });
@@ -768,6 +783,128 @@ const bulkUploadStudents = async (req, res) => {
   }
 };
 
+// @desc    Enable or disable Focus Mode for all students in a batch
+// @route   PUT /api/batches/:id/focus-mode
+// @access  Private (Mentor / Admin)
+const toggleBatchFocusMode = async (req, res) => {
+  try {
+    const batch = await Batch.findById(req.params.id);
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found' });
+    }
+    if (req.user?.role !== 'admin' && !isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to manage Focus Mode for this batch' });
+    }
+
+    const enabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !Boolean(batch.focusModeEnabled);
+    batch.focusModeEnabled = enabled;
+    batch.focusModeStartedAt = enabled ? new Date() : null;
+    batch.focusModeUpdatedBy = req.user?._id || null;
+    await batch.save();
+
+    const eventPayload = {
+      batchId: batch._id,
+      batchName: batch.batchName,
+      focusModeEnabled: batch.focusModeEnabled,
+      focusModeStartedAt: batch.focusModeStartedAt,
+      updatedByName: req.user?.name || 'Mentor',
+      updatedByRole: req.user?.role || 'mentor'
+    };
+
+    try {
+      const enrolledStudents = await Enrollment.find({ batchId: batch._id, status: 'approved' })
+        .select('studentId')
+        .lean();
+      const targetUserIds = enrolledStudents
+        .map((e) => e.studentId?.toString())
+        .filter(Boolean);
+      if (batch.mentorId) targetUserIds.push(batch.mentorId.toString());
+      if (Array.isArray(batch.mentors)) {
+        batch.mentors.forEach((m) => {
+          if (m) targetUserIds.push(m.toString());
+        });
+      }
+      if (req.user?._id) targetUserIds.push(req.user._id.toString());
+      if (targetUserIds.length > 0) {
+        socketHandlers.emitToUsers(targetUserIds, 'focus-mode-updated', eventPayload);
+      }
+      socketHandlers.emitToBatch(batch._id, 'focus-mode-updated', eventPayload);
+    } catch {}
+
+    res.json({
+      success: true,
+      focusModeEnabled: batch.focusModeEnabled,
+      focusModeStartedAt: batch.focusModeStartedAt,
+      batch
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Fetch Focus Mode status & today's SaRu AI penalty logs for a batch
+// @route   GET /api/batches/:id/focus-mode/logs
+// @access  Private (Mentor / Admin)
+const getBatchFocusModeLogs = async (req, res) => {
+  try {
+    const batch = await Batch.findById(req.params.id).select('_id batchName mentorId mentors focusModeEnabled focusModeStartedAt').lean();
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found' });
+    }
+    if (req.user?.role !== 'admin' && !isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to view Focus Mode logs for this batch' });
+    }
+
+    const dateStr = String(req.query?.dateStr || getISTDateStr()).slice(0, 10);
+    const logs = await FocusModePenaltyLog.find({ batchId: batch._id, dateStr })
+      .sort({ createdAt: -1 })
+      .limit(150)
+      .lean();
+
+    const summary = logs.reduce(
+      (acc, row) => {
+        acc.totalPenalties += 1;
+        if (row.violationType === 'exit') acc.totalExits += 1;
+        acc.totalCoinsDeducted += Number(row.coinsDeducted) || 0;
+        if (row.warningCardTriggered) acc.warningCardsTriggered += 1;
+        return acc;
+      },
+      { totalPenalties: 0, totalExits: 0, totalCoinsDeducted: 0, warningCardsTriggered: 0 }
+    );
+
+    res.json({
+      batchId: batch._id,
+      batchName: batch.batchName,
+      focusModeEnabled: Boolean(batch.focusModeEnabled),
+      focusModeStartedAt: batch.focusModeStartedAt || null,
+      dateStr,
+      summary,
+      logs
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Apply automatic SaRu AI Focus Mode full-screen exit penalty for current student
+// @route   POST /api/batches/:id/focus-mode/penalty
+// @access  Private (Student)
+const recordFocusModePenalty = async (req, res) => {
+  try {
+    if (req.user?.role !== 'student') {
+      return res.status(403).json({ message: 'Focus Mode penalties apply to student sessions only.' });
+    }
+    const result = await processFocusModeViolation({
+      studentId: req.user._id,
+      batchId: req.params.id,
+      violationType: req.body?.violationType || 'exit'
+    });
+    res.json(result);
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   createBatch,
   getBatches,
@@ -779,5 +916,8 @@ module.exports = {
   getBatchReport,
   downloadStudentTemplate,
   fetchGoogleSheetData,
-  bulkUploadStudents
+  bulkUploadStudents,
+  toggleBatchFocusMode,
+  getBatchFocusModeLogs,
+  recordFocusModePenalty
 };
