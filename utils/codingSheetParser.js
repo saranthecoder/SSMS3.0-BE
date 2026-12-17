@@ -134,7 +134,7 @@ const buildDefaultStarterCode = (lang = 'java') => {
       filename: 'Main.java',
       language: 'java',
       content:
-        'import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // 1. Read STDIN via sc (sc.nextInt(), sc.nextLine(), or while (sc.hasNextInt()) for arrays)\n        // 2. PRINT your answer using System.out.println(...) — do NOT `return` a value from main()\n        \n    }\n}\n'
+        'import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        \n    }\n}\n'
     },
     javascript: {
       filename: 'main.js',
