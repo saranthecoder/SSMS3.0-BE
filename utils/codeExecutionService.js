@@ -442,14 +442,17 @@ const runSpawnCommand = (cmd, args = [], { cwd, stdin = '', timeoutMs = 5000, ma
       });
     });
 
-    if (stdin !== undefined && stdin !== null) {
+    if (proc.stdin) {
+      proc.stdin.on('error', () => {});
+      if (stdin !== undefined && stdin !== null) {
+        try {
+          proc.stdin.write(String(stdin));
+        } catch {}
+      }
       try {
-        proc.stdin.write(String(stdin));
+        proc.stdin.end();
       } catch {}
     }
-    try {
-      proc.stdin.end();
-    } catch {}
   });
 
 /**

@@ -69,6 +69,23 @@ const focusModePenaltyLogSchema = new mongoose.Schema({
   reason: {
     type: String,
     default: ''
+  },
+  refunded: {
+    type: Boolean,
+    default: false
+  },
+  refundedAt: {
+    type: Date,
+    default: null
+  },
+  refundedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  refundedByName: {
+    type: String,
+    default: ''
   }
 }, {
   timestamps: true
@@ -76,5 +93,6 @@ const focusModePenaltyLogSchema = new mongoose.Schema({
 
 focusModePenaltyLogSchema.index({ batchId: 1, dateStr: 1, createdAt: -1 });
 focusModePenaltyLogSchema.index({ studentId: 1, dateStr: 1, violationType: 1 });
+focusModePenaltyLogSchema.index({ batchId: 1, studentId: 1, dateStr: 1, refunded: 1 });
 
 module.exports = mongoose.model('FocusModePenaltyLog', focusModePenaltyLogSchema);

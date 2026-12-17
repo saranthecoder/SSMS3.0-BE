@@ -601,6 +601,19 @@ cron.schedule('* * * * *', async () => {
         }
       }
 
+      // End-of-day automatic claim of unlocked SaRu Workload Bonus coins (today >= 23:58 IST + once-daily yesterday catch-up)
+      const { autoClaimWorkloadBonusesForDate } = require('./controllers/taskController');
+      const { getPreviousISTDateStr } = require('./utils/workloadBonusHelper');
+      const yesterdayStr = getPreviousISTDateStr(dateStr);
+      await runDistributedJob(`workload_bonus_eod_${yesterdayStr}`, 120000, 12 * 3600 * 1000, async () => {
+        await autoClaimWorkloadBonusesForDate(yesterdayStr);
+      });
+      if (currentISTTime >= '23:58') {
+        await runDistributedJob(`workload_bonus_eod_${dateStr}`, 90000, 90000, async () => {
+          await autoClaimWorkloadBonusesForDate(dateStr);
+        });
+      }
+
       // Auto-clear expired Under Maintenance mode and broadcast restoration
       const TrafficConfig = require('./models/TrafficConfig');
       const expiredCfg = await TrafficConfig.findOneAndUpdate(

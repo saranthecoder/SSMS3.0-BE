@@ -5,14 +5,25 @@ const Grade = require('../models/Grade');
 const Enrollment = require('../models/Enrollment');
 const Cluster = require('../models/Cluster');
 const ClusterMembership = require('../models/ClusterMembership');
+const WorkloadBonusClaim = require('../models/WorkloadBonusClaim');
 const socketHandlers = require('../sockets/socketHandlers');
 const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
 const { invalidateCacheKey } = require('../utils/responseCache');
+const { invalidateUserCache } = require('../middleware/authMiddleware');
 const { inferTaskWorkloadCategory, WORKLOAD_CATEGORIES } = require('../utils/weeklyWorkloadPublication');
 const { buildFestivalDateSet } = require('../utils/workloadPayload');
 const { filterTasksForStudentClusters, normalizeIdStr, resolveClusterTier } = require('../utils/clusterHelper');
 const { loadStudentAllocationVisibilityContext } = require('../utils/allocationQueryHelper');
 const { formatClusterBTaskTitle, CLUSTER_B_TITLE_SUFFIX_BY_PERCENT } = require('../utils/saruWorkloadEngine');
+const {
+  getISTDateStr,
+  getPreviousISTDateStr,
+  getTodayBonusExpiryIST,
+  isSubmissionCompletedBeforeExpiry,
+  isTaskScheduledForTodayIST,
+  buildDailyWorkloadBonusSummary,
+  WORKLOAD_BONUS_TRACKS
+} = require('../utils/workloadBonusHelper');
 const {
   CODING_SHEET_TEMPLATE,
   parseCodingFromText,
@@ -392,6 +403,7 @@ const getTasks = async (req, res) => {
             isLocked: true,
             description: 'Locked until scheduled release',
             category: task.category,
+            workloadCategory: task.workloadCategory || 'regular_classroom',
             fileUrl: null,
             linkUrl: null,
             codingSpec: undefined,
@@ -1627,6 +1639,316 @@ const getClusterBScheduledLoads = async (req, res) => {
   }
 };
 
+const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now = new Date()) => {
+  const enrollments = await Enrollment.find({ studentId, status: 'approved' })
+    .populate('clusterId', 'name color workloadType isDeleted')
+    .lean();
+
+  const myBatchIds = enrollments.map(e => e.batchId).filter(Boolean);
+  if (myBatchIds.length === 0) {
+    return buildDailyWorkloadBonusSummary({ onsiteTasks: [], wfhTasks: [], now, dateStr });
+  }
+
+  const [rawTasks, memberships, submissions, allocationCtx, claims] = await Promise.all([
+    Task.find({ batchId: { $in: myBatchIds }, status: { $ne: 'draft' } })
+      .populate('clusterId', 'name color isDeleted')
+      .select('title workloadCategory category scheduledAt createdAt dueDate batchId clusterId clusterNameSnapshot isOptional')
+      .lean(),
+    ClusterMembership.find({ studentId }).select('batchId clusterId joinedAt leftAt shiftReason').lean(),
+    Submission.find({ studentId }).select('taskId status submittedAt createdAt').lean(),
+    loadStudentAllocationVisibilityContext({ studentId, batchIds: myBatchIds }),
+    WorkloadBonusClaim.find({ studentId, dateStr }).lean()
+  ]);
+
+  const submittedTaskIds = submissions.map(s => s.taskId);
+  const visibleTasks = filterTasksForStudentClusters({
+    tasks: rawTasks,
+    enrollments,
+    memberships,
+    submittedTaskIds,
+    studentTaskAllocations: allocationCtx.studentTaskAllocations,
+    managedTaskIdsByBatch: allocationCtx.managedTaskIdsByBatch
+  });
+
+  const completedTaskIdSet = new Set();
+  for (const sub of submissions) {
+    if (sub && sub.taskId && isSubmissionCompletedBeforeExpiry(sub, dateStr)) {
+      completedTaskIdSet.add(normalizeIdStr(sub.taskId));
+    }
+  }
+
+  const onsiteTasks = [];
+  const wfhTasks = [];
+  for (const task of visibleTasks) {
+    const alloc = allocationCtx.allocationByTaskIdMap.get(normalizeIdStr(task._id)) || null;
+    const effectiveSched = (alloc && alloc.scheduledAt) ? alloc.scheduledAt : task.scheduledAt;
+    if (!isTaskScheduledForTodayIST(task, dateStr, effectiveSched)) continue;
+    const wCat = alloc?.workloadCategory || task.workloadCategory || 'regular_classroom';
+    if (wCat === 'daily_wfh') {
+      wfhTasks.push(task);
+    } else if (wCat === 'regular_classroom') {
+      onsiteTasks.push(task);
+    }
+  }
+
+  return buildDailyWorkloadBonusSummary({
+    onsiteTasks,
+    wfhTasks,
+    completedTaskIdSet,
+    claims,
+    now,
+    dateStr
+  });
+};
+
+const claimStudentWorkloadBonusForDate = async ({
+  studentId,
+  dateStr,
+  track = 'all',
+  milestone = null,
+  autoClaimed = false,
+  allowPastDateAutoClaim = false,
+  now = new Date()
+}) => {
+  const currentBonus = await computeStudentWorkloadBonusStateForDate(studentId, dateStr, now);
+  if (!allowPastDateAutoClaim && currentBonus.isExpired) {
+    const err = new Error("Today's workload bonus window expired at 11:59 PM IST.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const requestedTrack = String(track || 'all').trim().toLowerCase();
+  const candidateTracks = ['onsite', 'wfh'].filter(t => requestedTrack === 'all' || requestedTrack === t);
+  if (candidateTracks.length === 0) {
+    const err = new Error('track must be onsite, wfh, or all.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const toClaim = [];
+  for (const trackKey of candidateTracks) {
+    const trackState = currentBonus.tracks[trackKey];
+    if (!trackState) continue;
+    for (const m of trackState.milestones) {
+      const eligible = allowPastDateAutoClaim ? m.autoClaimEligible : m.unlocked;
+      if (!eligible) continue;
+      if (milestone !== null && m.milestone !== milestone) continue;
+      toClaim.push({
+        track: trackKey,
+        trackLabel: WORKLOAD_BONUS_TRACKS[trackKey].label,
+        milestone: m.milestone,
+        coins: m.coins,
+        completed: trackState.completed,
+        total: trackState.total
+      });
+    }
+  }
+
+  if (toClaim.length === 0) {
+    return {
+      totalAwarded: 0,
+      claimedItems: [],
+      coins: null,
+      bonus: currentBonus
+    };
+  }
+
+  const claimedItems = [];
+  let totalAwarded = 0;
+
+  for (const item of toClaim) {
+    try {
+      await WorkloadBonusClaim.create({
+        studentId,
+        dateStr,
+        track: item.track,
+        milestone: item.milestone,
+        coinsAwarded: item.coins,
+        completedAtClaim: item.completed,
+        totalAtClaim: item.total,
+        autoClaimed: Boolean(autoClaimed),
+        claimedAt: now
+      });
+      claimedItems.push(item);
+      totalAwarded += item.coins;
+    } catch (err) {
+      if (err && err.code === 11000) {
+        continue; // Already claimed safely
+      }
+      throw err;
+    }
+  }
+
+  let updatedCoins = null;
+  if (totalAwarded > 0) {
+    const historyEntries = claimedItems.map(item => ({
+      type: autoClaimed ? 'SaRu Workload Bonus (Auto EOD)' : 'SaRu Workload Bonus',
+      amount: item.coins,
+      reason: `${item.trackLabel} ${item.milestone}% Milestone (${dateStr})`,
+      date: now
+    }));
+
+    const updatedUser = await User.findByIdAndUpdate(
+      studentId,
+      {
+        $inc: { coins: totalAwarded },
+        $push: { rewardHistory: { $each: historyEntries, $slice: -100 } }
+      },
+      { new: true }
+    ).select('coins').lean();
+
+    updatedCoins = Number(updatedUser?.coins ?? 0);
+    invalidateUserCache(studentId);
+    invalidateLeaderboardCache?.();
+  }
+
+  const refreshedBonus = await computeStudentWorkloadBonusStateForDate(studentId, dateStr, now);
+
+  return {
+    totalAwarded,
+    claimedItems,
+    coins: updatedCoins,
+    bonus: refreshedBonus
+  };
+};
+
+// Automatically credits unclaimed end-of-day earned workload bonuses for a given IST date
+const autoClaimWorkloadBonusesForDate = async (dateStr, now = new Date()) => {
+  const dayStart = new Date(`${dateStr}T00:00:00+05:30`);
+  const dayEnd = getTodayBonusExpiryIST(dateStr);
+
+  const studentIds = await Submission.distinct('studentId', {
+    status: { $ne: 'resubmit' },
+    createdAt: { $gte: dayStart, $lte: dayEnd }
+  });
+
+  if (studentIds.length === 0) {
+    return { dateStr, scannedStudents: 0, studentsAwarded: 0, totalCoinsAwarded: 0 };
+  }
+
+  let studentsAwarded = 0;
+  let totalCoinsAwarded = 0;
+
+  for (const sid of studentIds) {
+    try {
+      const res = await claimStudentWorkloadBonusForDate({
+        studentId: sid,
+        dateStr,
+        track: 'all',
+        milestone: null,
+        autoClaimed: true,
+        allowPastDateAutoClaim: true,
+        now
+      });
+      if (res.totalAwarded > 0) {
+        studentsAwarded += 1;
+        totalCoinsAwarded += res.totalAwarded;
+      }
+    } catch (err) {
+      console.error(`[WorkloadBonusEOD] Failed for student ${sid} (${dateStr}):`, err.message);
+    }
+  }
+
+  if (studentsAwarded > 0) {
+    console.log(`[WorkloadBonusEOD] Auto-claimed +${totalCoinsAwarded} coins across ${studentsAwarded} student(s) for ${dateStr}.`);
+  }
+
+  return { dateStr, scannedStudents: studentIds.length, studentsAwarded, totalCoinsAwarded };
+};
+
+// @desc    Get today's SaRu Workload Bonus trackers (Daily Onsite & Daily WFH)
+// @route   GET /api/tasks/workload-bonus/today
+// @access  Private (Student)
+const getTodayWorkloadBonus = async (req, res) => {
+  try {
+    const now = new Date();
+    const todayStr = getISTDateStr(now);
+    const yesterdayStr = getPreviousISTDateStr(todayStr);
+
+    let autoClaimedYesterday = null;
+    if (req.user?.role === 'student') {
+      const yesterdayStart = new Date(`${yesterdayStr}T00:00:00+05:30`);
+      const yesterdayEnd = getTodayBonusExpiryIST(yesterdayStr);
+      const hadYesterdaySub = await Submission.exists({
+        studentId: req.user._id,
+        status: { $ne: 'resubmit' },
+        createdAt: { $gte: yesterdayStart, $lte: yesterdayEnd }
+      });
+      if (hadYesterdaySub) {
+        const yRes = await claimStudentWorkloadBonusForDate({
+          studentId: req.user._id,
+          dateStr: yesterdayStr,
+          track: 'all',
+          milestone: null,
+          autoClaimed: true,
+          allowPastDateAutoClaim: true,
+          now
+        });
+        if (yRes.totalAwarded > 0) {
+          autoClaimedYesterday = {
+            dateStr: yesterdayStr,
+            totalAwarded: yRes.totalAwarded,
+            coins: yRes.coins
+          };
+        }
+      }
+    }
+
+    const bonus = await computeStudentWorkloadBonusStateForDate(req.user._id, todayStr, now);
+    res.json({
+      success: true,
+      bonus,
+      ...(autoClaimedYesterday ? { autoClaimedYesterday } : {})
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Claim unlocked 25% / 50% / 75% / 100% today workload bonus coins (valid until 11:59 PM IST)
+// @route   POST /api/tasks/workload-bonus/claim
+// @access  Private (Student)
+const claimWorkloadBonus = async (req, res) => {
+  try {
+    if (req.user?.role !== 'student') {
+      return res.status(403).json({ message: 'Only student accounts can claim workload bonus coins.' });
+    }
+
+    const now = new Date();
+    const todayStr = getISTDateStr(now);
+    const requestedMilestone = req.body?.milestone !== undefined && req.body?.milestone !== null
+      ? Number(req.body.milestone)
+      : null;
+
+    const result = await claimStudentWorkloadBonusForDate({
+      studentId: req.user._id,
+      dateStr: todayStr,
+      track: req.body?.track || 'all',
+      milestone: requestedMilestone,
+      autoClaimed: false,
+      allowPastDateAutoClaim: false,
+      now
+    });
+
+    if (result.totalAwarded === 0) {
+      return res.status(400).json({
+        message: 'No unlocked bonus rewards available to claim yet.',
+        bonus: result.bonus
+      });
+    }
+
+    res.json({
+      success: true,
+      totalAwarded: result.totalAwarded,
+      claimedItems: result.claimedItems,
+      ...(result.coins !== null ? { coins: result.coins } : {}),
+      bonus: result.bonus
+    });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   createTask,
   getTasks,
@@ -1641,5 +1963,8 @@ module.exports = {
   parseCodingGoogleSheetEndpoint,
   bulkCreateTasks,
   getTaskSequenceInfo,
-  getClusterBScheduledLoads
+  getClusterBScheduledLoads,
+  getTodayWorkloadBonus,
+  claimWorkloadBonus,
+  autoClaimWorkloadBonusesForDate
 };

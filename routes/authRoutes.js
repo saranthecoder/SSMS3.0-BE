@@ -6,6 +6,7 @@ const {
   logoutUser,
   getUserProfile,
   updateUserProfile,
+  updateSidebarPreferences,
   getAllStudents,
   adminUpdateStudentPassword,
   adminUpdateStudentProfile,
@@ -21,6 +22,7 @@ router.post('/logout', logoutUser);
 router.post('/test-student-panel', protect, mentorOrAdmin, launchTestStudentPanel);
 router.get('/profile', protect, getUserProfile);
 router.put('/profile', protect, updateUserProfile);
+router.put('/sidebar-preferences', protect, updateSidebarPreferences);
 router.get('/student-access-logs', protect, getStudentAccessLogs);
 router.get('/students', protect, mentorOrAdmin, getAllStudents);
 router.put('/students/:id/password', protect, mentorOrAdmin, adminUpdateStudentPassword);

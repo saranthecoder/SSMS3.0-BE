@@ -14,10 +14,14 @@ const {
   parseCodingGoogleSheetEndpoint,
   bulkCreateTasks,
   getTaskSequenceInfo,
-  getClusterBScheduledLoads
+  getClusterBScheduledLoads,
+  getTodayWorkloadBonus,
+  claimWorkloadBonus
 } = require('../controllers/taskController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
+router.get('/workload-bonus/today', protect, getTodayWorkloadBonus);
+router.post('/workload-bonus/claim', protect, claimWorkloadBonus);
 router.get('/sequence-info', protect, mentorOrAdmin, getTaskSequenceInfo);
 router.get('/cluster-b-loads', protect, mentorOrAdmin, getClusterBScheduledLoads);
 router.post('/bulk-delete', protect, mentorOrAdmin, bulkDeleteTasks);

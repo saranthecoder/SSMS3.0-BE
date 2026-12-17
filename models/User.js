@@ -185,7 +185,10 @@ const userSchema = new mongoose.Schema({
   },
   focusBatchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch', default: null },
   focusStateUpdatedAt: { type: Date, default: null },
-  focusLastViolationType: { type: String, default: '' }
+  focusLastViolationType: { type: String, default: '' },
+
+  // ─── Per-User Sidebar Button Customization (Mentor & Student Panels) ───
+  sidebarPreferences: { type: mongoose.Schema.Types.Mixed, default: null }
 }, {
   timestamps: true
 });

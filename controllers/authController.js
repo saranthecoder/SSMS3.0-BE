@@ -11,6 +11,7 @@ const { getISTDateStr } = require('../utils/checkinEligibility');
 const { hasActiveTemporaryAccess } = require('../utils/disciplinaryPolicy');
 const { isBatchMentorOrAdmin } = require('../utils/clusterHelper');
 const { ensureSaruTestStudentForBatch } = require('../utils/saruTestStudent');
+const { sanitizeSidebarPreferences } = require('../utils/sidebarPreferences');
 
 const buildAuthSessionPayload = (user, token = null) => ({
   _id: user._id,
@@ -43,7 +44,8 @@ const buildAuthSessionPayload = (user, token = null) => ({
   activeWarningCount: user.activeWarningCount || 0,
   totalWarningCount: user.totalWarningCount || 0,
   isTestStudent: Boolean(user.isTestStudent),
-  testBatchId: user.testBatchId || null
+  testBatchId: user.testBatchId || null,
+  sidebarPreferences: user.sidebarPreferences || null
 });
 
 // @desc    Auth user & get token
@@ -246,6 +248,9 @@ const getUserProfile = async (req, res) => {
         tempAccessReason: user.tempAccessReason || '',
         activeWarningCount: user.activeWarningCount || 0,
         totalWarningCount: user.totalWarningCount || 0,
+        isTestStudent: Boolean(user.isTestStudent),
+        testBatchId: user.testBatchId || null,
+        sidebarPreferences: user.sidebarPreferences || null,
         ...(buildTaskSequenceResponse(user) || {}),
       });
     } else {
@@ -1080,12 +1085,40 @@ const launchTestStudentPanel = async (req, res) => {
   }
 };
 
+// @desc    Save per-user sidebar customization preferences (pins, hidden, order, labels)
+// @route   PUT /api/auth/sidebar-preferences
+// @access  Private
+const updateSidebarPreferences = async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    const resetRequested = Boolean(req.body?.reset);
+    const sanitized = resetRequested ? null : sanitizeSidebarPreferences(req.body?.sidebarPreferences ?? req.body);
+
+    user.sidebarPreferences = sanitized;
+    user.markModified('sidebarPreferences');
+    await user.save();
+    invalidateUserCache(user._id);
+
+    res.json({
+      success: true,
+      sidebarPreferences: user.sidebarPreferences || null
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   loginUser,
   registerUser,
   logoutUser,
   getUserProfile,
   updateUserProfile,
+  updateSidebarPreferences,
   getAllStudents,
   adminUpdateStudentPassword,
   adminUpdateStudentProfile,

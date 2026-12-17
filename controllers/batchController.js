@@ -14,6 +14,7 @@ const {
   buildBatchFocusMonitorRoster,
   hasActiveStudentCheckIn,
   resolveEffectiveFocusForStudent,
+  refundStudentFocusPenaltiesForDate,
   FOCUS_EXIT_VIOLATION_TYPES
 } = require('../utils/focusModeHelper');
 const { getISTDateStr } = require('../utils/checkinEligibility');
@@ -961,13 +962,26 @@ const getBatchFocusModeLogs = async (req, res) => {
 
     const logSummary = logs.reduce(
       (acc, row) => {
+        const deducted = Math.max(0, Number(row.coinsDeducted) || 0);
         acc.totalPenalties += 1;
         if (FOCUS_EXIT_VIOLATION_TYPES.includes(row.violationType)) acc.totalExits += 1;
-        acc.totalCoinsDeducted += Number(row.coinsDeducted) || 0;
+        acc.totalCoinsDeducted += deducted;
+        if (row.refunded) {
+          acc.totalRefundedCoins += deducted;
+        } else {
+          acc.totalUnrefundedCoins += deducted;
+        }
         if (row.warningCardTriggered) acc.warningCardsTriggered += 1;
         return acc;
       },
-      { totalPenalties: 0, totalExits: 0, totalCoinsDeducted: 0, warningCardsTriggered: 0 }
+      {
+        totalPenalties: 0,
+        totalExits: 0,
+        totalCoinsDeducted: 0,
+        totalRefundedCoins: 0,
+        totalUnrefundedCoins: 0,
+        warningCardsTriggered: 0
+      }
     );
 
     const roster = buildBatchFocusMonitorRoster({
@@ -1214,6 +1228,50 @@ const updateStudentFocusModeOverrides = async (req, res) => {
   }
 };
 
+// @desc    Resend/refund Focus Mode penalty coins taken from a specific student on a specific dateStr (IST)
+// @route   POST /api/batches/:id/focus-mode/refund
+// @access  Private (Mentor / Admin)
+const refundStudentFocusModePenalty = async (req, res) => {
+  try {
+    const batch = await Batch.findById(req.params.id).select('_id batchName mentorId mentors').lean();
+    if (!batch) {
+      return res.status(404).json({ message: 'Batch not found' });
+    }
+    if (req.user?.role !== 'admin' && !isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to resend Focus Mode coins for this batch' });
+    }
+
+    const { studentId, dateStr } = req.body || {};
+    if (!studentId || !mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ message: 'Valid studentId is required.' });
+    }
+
+    const enrollment = await Enrollment.findOne({
+      batchId: batch._id,
+      studentId,
+      status: 'approved'
+    })
+      .select('_id')
+      .lean();
+    if (!enrollment) {
+      return res.status(404).json({ message: 'Student is not enrolled in this batch.' });
+    }
+
+    const targetDateStr = String(dateStr || getISTDateStr()).slice(0, 10);
+    const result = await refundStudentFocusPenaltiesForDate({
+      studentId,
+      batchId: batch._id,
+      dateStr: targetDateStr,
+      refundedById: req.user?._id || null,
+      refundedByName: req.user?.name || (req.user?.role === 'admin' ? 'Admin' : 'Mentor')
+    });
+
+    res.json(result);
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   createBatch,
   getBatches,
@@ -1230,5 +1288,6 @@ module.exports = {
   getBatchFocusModeLogs,
   recordFocusModePenalty,
   updateFocusModeHeartbeat,
-  updateStudentFocusModeOverrides
+  updateStudentFocusModeOverrides,
+  refundStudentFocusModePenalty
 };

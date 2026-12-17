@@ -8,7 +8,8 @@ const {
   shouldCooldownSkipFocusPenalty,
   resolveEffectiveFocusForStudent,
   processFocusModeViolation,
-  buildBatchFocusMonitorRoster
+  buildBatchFocusMonitorRoster,
+  refundStudentFocusPenaltiesForDate
 } = require('./focusModeHelper');
 
 test('calculateFocusModeCoinPenalty computes 10% coins with minimum 1 coin when balance > 0', () => {
@@ -530,4 +531,178 @@ test('resolveEffectiveFocusForStudent & processFocusModeViolation honor individu
   assert.equal(includedRes.applied, true);
   assert.equal(includedRes.totalDeductedCoins, 20);
   assert.equal(includedRes.remainingCoins, 180);
+});
+
+test('refundStudentFocusPenaltiesForDate refunds unrefunded daily penalties once and supports later penalties on same day', async () => {
+  const studentId = new mongoose.Types.ObjectId();
+  const batchId = new mongoose.Types.ObjectId();
+  const mentorId = new mongoose.Types.ObjectId();
+  const targetDateStr = '2026-12-17';
+
+  const logsStore = [
+    {
+      _id: new mongoose.Types.ObjectId(),
+      batchId,
+      studentId,
+      dateStr: targetDateStr,
+      violationType: 'exit',
+      coinsDeducted: 30,
+      refunded: false,
+      createdAt: new Date('2026-12-17T06:00:00.000Z')
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      batchId,
+      studentId,
+      dateStr: targetDateStr,
+      violationType: 'interval_10s',
+      coinsDeducted: 27,
+      refunded: false,
+      createdAt: new Date('2026-12-17T06:00:10.000Z')
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      batchId,
+      studentId,
+      dateStr: '2026-12-16',
+      violationType: 'exit',
+      coinsDeducted: 50,
+      refunded: false,
+      createdAt: new Date('2026-12-16T06:00:00.000Z')
+    }
+  ];
+
+  const studentDoc = {
+    _id: studentId,
+    name: 'K. Dinesh',
+    role: 'student',
+    coins: 243,
+    rewardHistory: [],
+    async save() {
+      return this;
+    }
+  };
+
+  const bankTxCalls = [];
+  const emittedUserEvents = [];
+  const emittedBatchEvents = [];
+
+  const mockDeps = {
+    User: { findById: async () => studentDoc },
+    Batch: {
+      findById: () => ({
+        select: () => ({
+          lean: async () => ({ _id: batchId, batchName: 'Placement Batch', mentorId })
+        })
+      })
+    },
+    FocusModePenaltyLog: {
+      find: (query) => ({
+        select: () => ({
+          lean: async () =>
+            logsStore.filter(
+              (l) =>
+                String(l.batchId) === String(query.batchId) &&
+                String(l.studentId) === String(query.studentId) &&
+                l.dateStr === query.dateStr &&
+                l.refunded !== true &&
+                l.coinsDeducted > 0
+            )
+        })
+      }),
+      updateMany: async (query, update) => {
+        const idSet = new Set((query._id?.$in || []).map(String));
+        let modifiedCount = 0;
+        for (const row of logsStore) {
+          if (idSet.has(String(row._id)) && row.refunded !== true) {
+            row.refunded = true;
+            row.refundedAt = update.$set.refundedAt;
+            row.refundedByName = update.$set.refundedByName;
+            modifiedCount += 1;
+          }
+        }
+        return { modifiedCount };
+      }
+    },
+    recordBankTransaction: async (tx) => {
+      bankTxCalls.push(tx);
+    },
+    invalidateUserCache: () => {},
+    invalidateAnalyticsFn: () => {},
+    socketHandlers: {
+      emitToUser: (uid, evt, payload) => emittedUserEvents.push({ uid, evt, payload }),
+      emitToBatch: (bid, evt, payload) => emittedBatchEvents.push({ bid, evt, payload })
+    }
+  };
+
+  // First refund for 2026-12-17 -> returns 30 + 27 = 57 coins
+  const res1 = await refundStudentFocusPenaltiesForDate({
+    studentId,
+    batchId,
+    dateStr: targetDateStr,
+    refundedById: mentorId,
+    refundedByName: 'Prof. Kumar',
+    now: new Date('2026-12-17T08:00:00.000Z'),
+    deps: mockDeps
+  });
+  assert.equal(res1.refunded, true);
+  assert.equal(res1.refundedCoins, 57);
+  assert.equal(res1.refundedCount, 2);
+  assert.equal(res1.remainingCoins, 300);
+  assert.equal(studentDoc.coins, 300);
+  assert.equal(studentDoc.rewardHistory.length, 1);
+  assert.equal(studentDoc.rewardHistory[0].type, 'focus_refund');
+  assert.equal(bankTxCalls.length, 1);
+  assert.equal(bankTxCalls[0].category, 'admin_adjustment');
+  assert.equal(emittedUserEvents[0].evt, 'focus-mode-refund-applied');
+  assert.equal(emittedBatchEvents[0].evt, 'focus-mode-log-added');
+
+  // Repeat refund immediately -> prevents duplicate refund
+  const res2 = await refundStudentFocusPenaltiesForDate({
+    studentId,
+    batchId,
+    dateStr: targetDateStr,
+    refundedById: mentorId,
+    refundedByName: 'Prof. Kumar',
+    deps: mockDeps
+  });
+  assert.equal(res2.refunded, false);
+  assert.equal(res2.reason, 'nothing_to_refund');
+  assert.equal(studentDoc.coins, 300);
+
+  // Subsequent penalty later the same day -> roster splits refunded (57) vs unrefunded (15), second refund returns only +15
+  logsStore.push({
+    _id: new mongoose.Types.ObjectId(),
+    batchId,
+    studentId,
+    dateStr: targetDateStr,
+    violationType: 'exit',
+    coinsDeducted: 15,
+    refunded: false,
+    createdAt: new Date('2026-12-17T09:00:00.000Z')
+  });
+
+  const roster = buildBatchFocusMonitorRoster({
+    batchId,
+    enrollments: [{ studentId: { ...studentDoc, coins: 285 }, clusterNameSnapshot: 'A', focusModeOverride: '' }],
+    logs: logsStore.filter((l) => l.dateStr === targetDateStr),
+    activeCheckInStudentIds: new Set([String(studentId)]),
+    focusModeEnabled: true
+  });
+  assert.equal(roster.students[0].todayCoinsDeducted, 72);
+  assert.equal(roster.students[0].todayRefundedCoins, 57);
+  assert.equal(roster.students[0].unrefundedTodayCoins, 15);
+
+  studentDoc.coins = 285;
+  const res3 = await refundStudentFocusPenaltiesForDate({
+    studentId,
+    batchId,
+    dateStr: targetDateStr,
+    refundedById: mentorId,
+    refundedByName: 'Prof. Kumar',
+    deps: mockDeps
+  });
+  assert.equal(res3.refunded, true);
+  assert.equal(res3.refundedCoins, 15);
+  assert.equal(res3.remainingCoins, 300);
 });

@@ -398,15 +398,23 @@ const buildBatchFocusMonitorRoster = ({
       todayViolations: 0,
       todayIntervals: 0,
       todayCoinsDeducted: 0,
+      todayRefundedCoins: 0,
+      unrefundedTodayCoins: 0,
       todayWarningCards: 0,
       lastLog: null
     };
+    const logCoins = Math.max(0, Number(log.coinsDeducted) || 0);
     if (FOCUS_EXIT_VIOLATION_TYPES.includes(log.violationType)) {
       prev.todayViolations += 1;
     } else if (log.violationType === 'interval_10s') {
       prev.todayIntervals += 1;
     }
-    prev.todayCoinsDeducted += Number(log.coinsDeducted) || 0;
+    prev.todayCoinsDeducted += logCoins;
+    if (log.refunded) {
+      prev.todayRefundedCoins += logCoins;
+    } else if (logCoins > 0) {
+      prev.unrefundedTodayCoins += logCoins;
+    }
     if (log.warningCardTriggered) prev.todayWarningCards += 1;
     if (!prev.lastLog || new Date(log.createdAt) > new Date(prev.lastLog.createdAt)) {
       prev.lastLog = log;
@@ -437,6 +445,8 @@ const buildBatchFocusMonitorRoster = ({
       todayViolations: 0,
       todayIntervals: 0,
       todayCoinsDeducted: 0,
+      todayRefundedCoins: 0,
+      unrefundedTodayCoins: 0,
       todayWarningCards: 0,
       lastLog: null
     };
@@ -499,6 +509,8 @@ const buildBatchFocusMonitorRoster = ({
       todayViolations: stat.todayViolations,
       todayIntervals: stat.todayIntervals,
       todayCoinsDeducted: stat.todayCoinsDeducted,
+      todayRefundedCoins: stat.todayRefundedCoins,
+      unrefundedTodayCoins: stat.unrefundedTodayCoins,
       todayWarningCards: stat.todayWarningCards,
       lastLogAt: stat.lastLog?.createdAt || null,
       lastLogReason: stat.lastLog?.reason || ''
@@ -515,6 +527,209 @@ const buildBatchFocusMonitorRoster = ({
   return { students, counts };
 };
 
+/**
+ * Refunds all un-refunded Focus Mode penalty coins deducted from a student on a specific dateStr (IST).
+ * Uses atomic per-log `refunded: true` claims before crediting coins to prevent double refunds.
+ */
+const refundStudentFocusPenaltiesForDate = async ({
+  studentId,
+  batchId,
+  dateStr = null,
+  refundedById = null,
+  refundedByName = 'Mentor/Admin',
+  now = new Date(),
+  deps = {}
+}) => {
+  const UserModel = deps.User || User;
+  const BatchModel = deps.Batch || Batch;
+  const LogModel = deps.FocusModePenaltyLog || FocusModePenaltyLog;
+  const invalidateUserFn = deps.invalidateUserCache || invalidateUserCache;
+  const recordBankTxFn =
+    deps.recordBankTransaction ||
+    (() => {
+      try {
+        return require('./bankHelper').recordBankTransaction;
+      } catch {
+        return null;
+      }
+    })();
+  const socketEmitter = deps.socketHandlers || require('../sockets/socketHandlers');
+
+  const safeDateStr = String(dateStr || getISTDateStr(now)).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(safeDateStr)) {
+    const err = new Error('Invalid date format. Expected YYYY-MM-DD.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const [student, batch] = await Promise.all([
+    UserModel.findById(studentId),
+    BatchModel.findById(batchId).select('_id batchName mentorId').lean()
+  ]);
+
+  if (!student || student.role !== 'student') {
+    const err = new Error('Student account not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (!batch) {
+    const err = new Error('Batch not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const unrefundedLogs = await LogModel.find({
+    batchId: batch._id,
+    studentId: student._id,
+    dateStr: safeDateStr,
+    refunded: { $ne: true },
+    coinsDeducted: { $gt: 0 }
+  })
+    .select('_id coinsDeducted')
+    .lean();
+
+  if (!Array.isArray(unrefundedLogs) || unrefundedLogs.length === 0) {
+    return {
+      refunded: false,
+      reason: 'nothing_to_refund',
+      batchId: batch._id,
+      studentId: student._id,
+      studentName: student.name,
+      dateStr: safeDateStr,
+      refundedCoins: 0,
+      refundedCount: 0,
+      remainingCoins: Math.max(0, Number(student.coins) || 0)
+    };
+  }
+
+  const logIds = unrefundedLogs.map((l) => l._id).filter(Boolean);
+  const totalRefundCoins = unrefundedLogs.reduce(
+    (sum, l) => sum + Math.max(0, Number(l.coinsDeducted) || 0),
+    0
+  );
+
+  if (totalRefundCoins <= 0 || logIds.length === 0) {
+    return {
+      refunded: false,
+      reason: 'nothing_to_refund',
+      batchId: batch._id,
+      studentId: student._id,
+      studentName: student.name,
+      dateStr: safeDateStr,
+      refundedCoins: 0,
+      refundedCount: 0,
+      remainingCoins: Math.max(0, Number(student.coins) || 0)
+    };
+  }
+
+  const updateRes = await LogModel.updateMany(
+    { _id: { $in: logIds }, refunded: { $ne: true } },
+    {
+      $set: {
+        refunded: true,
+        refundedAt: now,
+        refundedBy: refundedById || null,
+        refundedByName: refundedByName || 'Mentor/Admin'
+      }
+    }
+  );
+
+  if (updateRes && typeof updateRes.modifiedCount === 'number' && updateRes.modifiedCount === 0) {
+    return {
+      refunded: false,
+      reason: 'already_refunded',
+      batchId: batch._id,
+      studentId: student._id,
+      studentName: student.name,
+      dateStr: safeDateStr,
+      refundedCoins: 0,
+      refundedCount: 0,
+      remainingCoins: Math.max(0, Number(student.coins) || 0)
+    };
+  }
+
+  const coinsBefore = Math.max(0, Math.floor(Number(student.coins) || 0));
+  const coinsAfter = coinsBefore + totalRefundCoins;
+  const reasonLabel = `Focus Mode Penalty Refund (${safeDateStr}) — Resent +${totalRefundCoins} Coins by ${refundedByName || 'Mentor/Admin'}`;
+
+  student.coins = coinsAfter;
+  if (!Array.isArray(student.rewardHistory)) {
+    student.rewardHistory = [];
+  }
+  student.rewardHistory.push({
+    type: 'focus_refund',
+    amount: totalRefundCoins,
+    reason: reasonLabel,
+    date: now
+  });
+  if (student.rewardHistory.length > 100) {
+    student.rewardHistory = student.rewardHistory.slice(-100);
+  }
+  await student.save();
+
+  if (typeof recordBankTxFn === 'function') {
+    try {
+      await recordBankTxFn({
+        userId: student._id,
+        accountType: 'student',
+        direction: 'credit',
+        category: 'admin_adjustment',
+        amount: totalRefundCoins,
+        balanceAfter: coinsAfter,
+        counterpartyUserId: refundedById || batch.mentorId || null,
+        counterpartyName: refundedByName || 'Mentor/Admin',
+        batchId: batch._id,
+        referenceId: `focus-refund-${student._id}-${safeDateStr}-${logIds.length}`,
+        description: reasonLabel
+      });
+    } catch (bankErr) {
+      console.warn('[FocusMode] Bank refund ledger warning:', bankErr.message);
+    }
+  }
+
+  try {
+    invalidateUserFn(student._id);
+    if (typeof deps.invalidateAnalyticsFn === 'function') {
+      deps.invalidateAnalyticsFn(student._id, batch._id);
+    } else {
+      const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('../controllers/analyticsController');
+      invalidateStudentAnalyticsCache(student._id);
+      invalidateLeaderboardCache(batch._id);
+    }
+  } catch {}
+
+  const payload = {
+    batchId: batch._id,
+    batchName: batch.batchName || '',
+    studentId: student._id,
+    studentName: student.name || '',
+    dateStr: safeDateStr,
+    refundedCoins: totalRefundCoins,
+    refundedCount: unrefundedLogs.length,
+    coinsBefore,
+    remainingCoins: coinsAfter,
+    refundedByName: refundedByName || 'Mentor/Admin',
+    timestamp: now
+  };
+
+  try {
+    if (typeof socketEmitter?.emitToUser === 'function') {
+      socketEmitter.emitToUser(student._id.toString(), 'focus-mode-refund-applied', payload);
+    }
+    if (typeof socketEmitter?.emitToBatch === 'function') {
+      socketEmitter.emitToBatch(batch._id.toString(), 'focus-mode-log-added', {
+        ...payload,
+        type: 'refund'
+      });
+    }
+  } catch {}
+
+  return {
+    refunded: true,
+    ...payload
+  };
+};
+
 module.exports = {
   FOCUS_MODE_COIN_PERCENT,
   FOCUS_MODE_WARNING_THRESHOLD,
@@ -527,5 +742,6 @@ module.exports = {
   hasActiveStudentCheckIn,
   resolveEffectiveFocusForStudent,
   processFocusModeViolation,
-  buildBatchFocusMonitorRoster
+  buildBatchFocusMonitorRoster,
+  refundStudentFocusPenaltiesForDate
 };

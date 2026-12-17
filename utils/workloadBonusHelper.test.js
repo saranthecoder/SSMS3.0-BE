@@ -1,0 +1,105 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildDailyWorkloadBonusSummary,
+  getPreviousISTDateStr,
+  getTodayBonusExpiryIST,
+  isSubmissionCompletedBeforeExpiry,
+  isTaskScheduledForTodayIST
+} from './workloadBonusHelper.js';
+
+test('buildDailyWorkloadBonusSummary unlocks 25/50/75/100% tiers (1000/2000/5000/10000 coins) per track separately', () => {
+  const dateStr = '2026-12-17';
+  const now = new Date('2026-12-17T21:00:00+05:30');
+  const onsiteTasks = [{ _id: 'o1' }, { _id: 'o2' }, { _id: 'o3' }, { _id: 'o4' }];
+  const wfhTasks = [{ _id: 'w1' }, { _id: 'w2' }, { _id: 'w3' }, { _id: 'w4' }];
+  const completedTaskIdSet = new Set(['o1', 'o2', 'o3', 'o4', 'w1', 'w2']); // Onsite 100%, WFH 50%
+
+  const summary = buildDailyWorkloadBonusSummary({
+    onsiteTasks,
+    wfhTasks,
+    completedTaskIdSet,
+    claims: [{ track: 'onsite', milestone: 25, dateStr }],
+    now,
+    dateStr
+  });
+
+  assert.equal(summary.title, 'SaRu Workload Bonus');
+  assert.equal(summary.isExpired, false);
+  assert.equal(summary.tracks.onsite.percent, 100);
+  assert.equal(summary.tracks.onsite.claimedCoins, 1000);
+  assert.equal(summary.tracks.onsite.unlockedCoins, 2000 + 5000 + 10000);
+  assert.deepEqual(
+    summary.tracks.onsite.milestones.map(m => [m.milestone, m.status, m.coins]),
+    [
+      [25, 'claimed', 1000],
+      [50, 'unlocked', 2000],
+      [75, 'unlocked', 5000],
+      [100, 'unlocked', 10000]
+    ]
+  );
+
+  assert.equal(summary.tracks.wfh.percent, 50);
+  assert.equal(summary.tracks.wfh.unlockedCoins, 1000 + 2000);
+  assert.deepEqual(
+    summary.tracks.wfh.milestones.map(m => [m.milestone, m.status]),
+    [
+      [25, 'unlocked'],
+      [50, 'unlocked'],
+      [75, 'locked'],
+      [100, 'locked']
+    ]
+  );
+  assert.equal(summary.totalUnlockedCoins, 20000);
+  assert.equal(summary.totalClaimedCoins, 1000);
+});
+
+test('buildDailyWorkloadBonusSummary expires unclaimed bonuses strictly after 11:59 PM IST cutoff', () => {
+  const dateStr = '2026-12-17';
+  const afterMidnight = new Date('2026-12-18T00:00:05+05:30');
+  const expiry = getTodayBonusExpiryIST(dateStr);
+  assert.ok(afterMidnight.getTime() > expiry.getTime());
+
+  const summary = buildDailyWorkloadBonusSummary({
+    onsiteTasks: [{ _id: 'o1' }],
+    wfhTasks: [],
+    completedTaskIdSet: new Set(['o1']),
+    claims: [{ track: 'onsite', milestone: 25, dateStr }],
+    now: afterMidnight,
+    dateStr
+  });
+
+  assert.equal(summary.isExpired, true);
+  assert.equal(summary.tracks.onsite.unlockedCoins, 0);
+  assert.deepEqual(
+    summary.tracks.onsite.milestones.map(m => m.status),
+    ['claimed', 'expired', 'expired', 'expired']
+  );
+
+  assert.equal(isTaskScheduledForTodayIST({ scheduledAt: '2026-12-17T18:00:00+05:30' }, dateStr), true);
+  assert.equal(isTaskScheduledForTodayIST({ scheduledAt: '2026-12-16T18:00:00+05:30' }, dateStr), false);
+});
+
+test('auto-claim eligibility respects 11:59 PM IST submission timestamp cutoff and skips already claimed milestones', () => {
+  const dateStr = '2026-12-17';
+  assert.equal(getPreviousISTDateStr('2026-12-18'), '2026-12-17');
+
+  const onTimeSub = { status: 'graded', submittedAt: '2026-12-17T23:55:00+05:30' };
+  const lateSub = { status: 'graded', submittedAt: '2026-12-18T00:01:00+05:30' };
+  assert.equal(isSubmissionCompletedBeforeExpiry(onTimeSub, dateStr), true);
+  assert.equal(isSubmissionCompletedBeforeExpiry(lateSub, dateStr), false);
+
+  const summary = buildDailyWorkloadBonusSummary({
+    onsiteTasks: [{ _id: 'o1' }, { _id: 'o2' }],
+    wfhTasks: [{ _id: 'w1' }, { _id: 'w2' }],
+    completedTaskIdSet: new Set(['o1', 'o2', 'w1']),
+    claims: [{ track: 'onsite', milestone: 25, dateStr }],
+    now: new Date('2026-12-18T00:05:00+05:30'),
+    dateStr
+  });
+
+  const pendingOnsiteAutoClaims = summary.tracks.onsite.milestones.filter(m => m.autoClaimEligible);
+  const pendingWfhAutoClaims = summary.tracks.wfh.milestones.filter(m => m.autoClaimEligible);
+  assert.deepEqual(pendingOnsiteAutoClaims.map(m => m.milestone), [50, 75, 100]);
+  assert.deepEqual(pendingWfhAutoClaims.map(m => m.milestone), [25, 50]);
+});
