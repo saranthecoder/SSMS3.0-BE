@@ -19,13 +19,17 @@ const {
   bulkReviewClusterRequests,
   getClusterManagementOverview,
   updateStudentClusterPreferences,
-  getClusterApplicationHistory
+  getClusterApplicationHistory,
+  switchTestStudentCluster
 } = require('../controllers/clusterController');
 
 router.use(protect);
 
 // Centralized Cluster Management overview route
 router.get('/management/overview', mentorOrAdmin, getClusterManagementOverview);
+
+// Instant cluster/preferences switcher for isolated "SaRu AI - student" test account
+router.post('/test-student/switch', switchTestStudentCluster);
 
 // Student & Mentor cluster join/shift request routes (placed before /:clusterId param routes)
 router.get('/student/available', getAvailableClustersForStudent);

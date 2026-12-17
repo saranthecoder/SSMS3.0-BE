@@ -203,3 +203,55 @@ test('launchTestStudentPanel enforces batch mentor authorization and returns tes
     Cluster.find = origClusterFind;
   }
 });
+
+test('switchTestStudentCluster blocks regular students and allows SaRu AI test student cluster/custom switches', async () => {
+  const { switchTestStudentCluster } = require('../controllers/clusterController');
+  const Cluster = require('../models/Cluster');
+  const Enrollment = require('../models/Enrollment');
+
+  const makeRes = () => ({
+    statusCode: 200,
+    body: null,
+    status(c) {
+      this.statusCode = c;
+      return this;
+    },
+    json(b) {
+      this.body = b;
+      return this;
+    }
+  });
+
+  // Real student must get 403
+  const forbiddenRes = makeRes();
+  await switchTestStudentCluster(
+    { user: { _id: new mongoose.Types.ObjectId(), role: 'student', isTestStudent: false }, body: { clusterTier: 'B' } },
+    forbiddenRes
+  );
+  assert.equal(forbiddenRes.statusCode, 403);
+
+  // Validation rejects invalid clusterTier on test student
+  const batchId = new mongoose.Types.ObjectId();
+  const testStudentId = new mongoose.Types.ObjectId();
+  const origEnrFindOne = Enrollment.findOne;
+  const origClusterFind = Cluster.find;
+  try {
+    Enrollment.findOne = () => ({
+      select: () => ({
+        lean: async () => ({ _id: new mongoose.Types.ObjectId(), batchId, studentId: testStudentId, status: 'approved' })
+      })
+    });
+    const badTierRes = makeRes();
+    await switchTestStudentCluster(
+      {
+        user: { _id: testStudentId, role: 'student', isTestStudent: true, testBatchId: batchId },
+        body: { batchId: String(batchId), clusterTier: 'Z' }
+      },
+      badTierRes
+    );
+    assert.equal(badTierRes.statusCode, 400);
+  } finally {
+    Enrollment.findOne = origEnrFindOne;
+    Cluster.find = origClusterFind;
+  }
+});

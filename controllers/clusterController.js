@@ -2364,6 +2364,89 @@ const getClusterApplicationHistory = async (req, res) => {
   }
 };
 
+// @desc    Instant Cluster A / Cluster B (+ custom options) switcher for isolated "SaRu AI - student" test accounts
+// @route   POST /api/clusters/test-student/switch
+// @access  Private (Test Student only)
+const switchTestStudentCluster = async (req, res) => {
+  try {
+    if (!req.user?.isTestStudent) {
+      return res.status(403).json({
+        message: 'Instant cluster switching is restricted to SaRu AI - student test sessions.'
+      });
+    }
+
+    const rawBatchId = req.body?.batchId || req.user?.testBatchId;
+    if (!rawBatchId || !mongoose.Types.ObjectId.isValid(rawBatchId)) {
+      return res.status(400).json({ message: 'Valid batchId is required.' });
+    }
+
+    const enrollment = await Enrollment.findOne({
+      studentId: req.user._id,
+      batchId: rawBatchId,
+      status: 'approved'
+    })
+      .select('_id batchId clusterId clusterNameSnapshot clusterPreferences')
+      .lean();
+
+    if (!enrollment) {
+      return res.status(403).json({ message: 'Test student is not enrolled in this batch.' });
+    }
+
+    const targetTier = String(req.body?.clusterTier || req.body?.tier || 'A').trim().toUpperCase();
+    if (!['A', 'B'].includes(targetTier)) {
+      return res.status(400).json({ message: 'clusterTier must be "A" or "B".' });
+    }
+
+    const activeClusters = await Cluster.find({ batchId: rawBatchId, isDeleted: false })
+      .sort({ createdAt: 1 })
+      .lean();
+    const targetCluster = activeClusters.find((c) => resolveClusterTier(c) === targetTier) || null;
+    if (!targetCluster) {
+      return res.status(404).json({
+        message: `Cluster ${targetTier} is not configured on this batch yet.`
+      });
+    }
+
+    let normalizedPrefs = { ...DEFAULT_CLUSTER_PREFERENCES };
+    if (isFlexibleClusterB(targetCluster)) {
+      const check = validateAndNormalizeClusterPreferences(req.body?.preferences || {}, targetCluster, {
+        strict: false
+      });
+      if (check.valid && check.preferences) {
+        normalizedPrefs = check.preferences;
+      }
+    }
+
+    const todayStr = getISTDateStr(new Date());
+    const syncRes = await syncStudentClusterAssignments({
+      batchId: rawBatchId,
+      targetCluster,
+      studentIds: [req.user._id],
+      actorId: req.user._id,
+      shiftReasonOverride: targetTier === 'A' ? 'reset' : 'preference_update',
+      preferencesOverride: isFlexibleClusterB(targetCluster) ? normalizedPrefs : null,
+      effectiveFromDateStrOverride: isFlexibleClusterB(targetCluster) ? todayStr : '',
+      extraEventPayload: { testStudentSwitch: true, clusterTier: targetTier }
+    });
+
+    res.status(200).json({
+      success: true,
+      batchId: rawBatchId,
+      clusterTier: targetTier,
+      updatedCount: syncRes.updatedCount,
+      cluster: {
+        _id: targetCluster._id,
+        name: targetCluster.name,
+        color: targetCluster.color || 'indigo',
+        workloadType: resolveEffectiveWorkloadType(targetCluster)
+      },
+      preferences: isFlexibleClusterB(targetCluster) ? normalizedPrefs : { ...DEFAULT_CLUSTER_PREFERENCES }
+    });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getClustersByBatch,
   createCluster,
@@ -2384,5 +2467,6 @@ module.exports = {
   bulkReviewClusterRequests,
   getClusterManagementOverview,
   updateStudentClusterPreferences,
-  getClusterApplicationHistory
+  getClusterApplicationHistory,
+  switchTestStudentCluster
 };

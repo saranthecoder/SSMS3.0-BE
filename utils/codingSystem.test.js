@@ -1300,3 +1300,45 @@ test('fillIncompleteJavaBatchSlice synthesizes trailing TLE/Runtime rows without
   assert.equal(blockedInfra, false);
   assert.equal(infraMap.size, 1);
 });
+
+test('isStudentTaskLockedBySchedule unlocks compilation when active StudentTaskAllocation is already released', async () => {
+  const { isStudentTaskLockedBySchedule } = require('../controllers/codeController');
+  const nowMs = new Date('2026-12-17T13:27:00.000Z').getTime();
+  const baseTask = {
+    _id: 'task_w4d4t14',
+    scheduledAt: new Date('2026-12-17T13:33:00.000Z') // base Cluster A schedule is still in future
+  };
+  const studentUser = { _id: 'stu_cluster_b', role: 'student' };
+
+  // Cluster B student allocation unlocked at 12:30Z -> must NOT lock compilation
+  const lockedForB = await isStudentTaskLockedBySchedule({
+    task: baseTask,
+    user: studentUser,
+    nowMs,
+    AllocModel: {
+      findOne: () => ({
+        select: () => ({
+          lean: async () => ({ scheduledAt: new Date('2026-12-17T12:30:00.000Z') })
+        })
+      })
+    },
+    SubModel: { exists: async () => false }
+  });
+  assert.equal(lockedForB, false);
+
+  // Cluster A student with no allocation uses base task schedule -> still locked until 13:33Z
+  const lockedForA = await isStudentTaskLockedBySchedule({
+    task: baseTask,
+    user: { _id: 'stu_cluster_a', role: 'student' },
+    nowMs,
+    AllocModel: {
+      findOne: () => ({
+        select: () => ({
+          lean: async () => null
+        })
+      })
+    },
+    SubModel: { exists: async () => false }
+  });
+  assert.equal(lockedForA, true);
+});

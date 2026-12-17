@@ -1,5 +1,6 @@
 const Task = require('../models/Task');
 const Submission = require('../models/Submission');
+const StudentTaskAllocation = require('../models/StudentTaskAllocation');
 const {
   runAgainstTestCases,
   runTerminalCommand,
@@ -26,6 +27,33 @@ const redactTestCaseResult = (r, redactHidden) =>
       }
     : r;
 
+/**
+ * Resolves whether a student is still blocked by the task release schedule,
+ * honoring personalized Cluster B `StudentTaskAllocation.scheduledAt` overrides.
+ */
+const isStudentTaskLockedBySchedule = async ({
+  task,
+  user,
+  nowMs = Date.now(),
+  AllocModel = StudentTaskAllocation,
+  SubModel = Submission
+} = {}) => {
+  if (!task || user?.role !== 'student') return false;
+  const allocRecord = user?._id
+    ? await AllocModel.findOne({ taskId: task._id, studentId: user._id, status: 'active' })
+        .select('scheduledAt')
+        .lean()
+    : null;
+  const effectiveScheduledAt = allocRecord?.scheduledAt || task.scheduledAt;
+  if (!effectiveScheduledAt) return false;
+  if (new Date(effectiveScheduledAt).getTime() <= nowMs) return false;
+  // Already-submitted students reviewing their locked submission are never blocked
+  if (user?._id && await SubModel.exists({ taskId: task._id, studentId: user._id })) {
+    return false;
+  }
+  return true;
+};
+
 const prepareWorkspaceRunContext = async (req) => {
   const {
     taskId,
@@ -49,7 +77,7 @@ const prepareWorkspaceRunContext = async (req) => {
     if (!task) {
       return { statusCode: 404, errorBody: { message: 'Coding task not found.' } };
     }
-    if (req.user?.role === 'student' && task.scheduledAt && new Date(task.scheduledAt).getTime() > Date.now()) {
+    if (await isStudentTaskLockedBySchedule({ task, user: req.user })) {
       return { statusCode: 403, errorBody: { message: 'Task is locked until scheduled release time.' } };
     }
   }
@@ -310,7 +338,7 @@ const executeIdeTerminal = async (req, res) => {
     let task = null;
     if (taskId) {
       task = await Task.findById(taskId).select('codingSpec scheduledAt').lean();
-      if (task && req.user?.role === 'student' && task.scheduledAt && new Date(task.scheduledAt).getTime() > Date.now()) {
+      if (await isStudentTaskLockedBySchedule({ task, user: req.user })) {
         return res.status(403).json({ message: 'Task is locked until scheduled release time.' });
       }
     }
@@ -351,6 +379,7 @@ const executeIdeTerminal = async (req, res) => {
 };
 
 module.exports = {
+  isStudentTaskLockedBySchedule,
   runCodingWorkspace,
   streamCodingWorkspace,
   executeIdeTerminal
