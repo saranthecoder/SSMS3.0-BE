@@ -231,6 +231,159 @@ def two_sum(arr, target):
   assert.equal(optRes.meetsExpectedSC, true);
 });
 
+test('analyzeStudentCodeComplexity excludes terminal STDIN input loops and primary STDIN containers from TC and SC', () => {
+  const javaBinarySearch = `
+import java.util.*;
+public class Main {
+  public static void main(String[] args) {
+    Scanner sc = new Scanner(System.in);
+    int n = sc.nextInt();
+    int[] arr = new int[n];
+    for (int i = 0; i < n; i++) {
+      arr[i] = sc.nextInt();
+    }
+    int target = sc.nextInt();
+    int lo = 0, hi = n - 1, ans = -1;
+    while (lo <= hi) {
+      int mid = lo + (hi - lo) / 2;
+      if (arr[mid] == target) {
+        ans = mid;
+        break;
+      } else if (arr[mid] < target) {
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    System.out.println(ans);
+  }
+}
+`;
+  const bsRes = analyzeStudentCodeComplexity({
+    files: [{ filename: 'Main.java', content: javaBinarySearch }],
+    language: 'java',
+    expectedTimeComplexity: 'O(log N)',
+    expectedSpaceComplexity: 'O(1)'
+  });
+  assert.equal(bsRes.timeComplexity, 'O(log N)');
+  assert.equal(bsRes.spaceComplexity, 'O(1)');
+  assert.equal(bsRes.meetsExpectedTC, true);
+  assert.equal(bsRes.meetsExpectedSC, true);
+
+  const javaSort = `
+import java.util.*;
+public class Main {
+  public static void main(String[] args) {
+    Scanner sc = new Scanner(System.in);
+    int n = sc.nextInt();
+    int[] arr = new int[n];
+    for (int i = 0; i < n; i++) arr[i] = sc.nextInt();
+    Arrays.sort(arr);
+    System.out.println(arr[0]);
+  }
+}
+`;
+  const sortRes = analyzeStudentCodeComplexity({
+    files: [{ filename: 'Main.java', content: javaSort }],
+    language: 'java',
+    expectedTimeComplexity: 'O(N log N)',
+    expectedSpaceComplexity: 'O(1)'
+  });
+  assert.equal(sortRes.timeComplexity, 'O(N log N)');
+  assert.equal(sortRes.spaceComplexity, 'O(1)');
+
+  const javaArrayListLinear = `
+import java.util.*;
+public class Main {
+  public static void main(String[] args) {
+    Scanner sc = new Scanner(System.in);
+    int n = sc.nextInt();
+    ArrayList<Integer> list = new ArrayList<>();
+    for (int i = 0; i < n; i++) {
+      list.add(sc.nextInt());
+    }
+    int sum = 0;
+    for (int x : list) {
+      sum += x;
+    }
+    System.out.println(sum);
+  }
+}
+`;
+  const listRes = analyzeStudentCodeComplexity({
+    files: [{ filename: 'Main.java', content: javaArrayListLinear }],
+    language: 'java',
+    expectedTimeComplexity: 'O(N)',
+    expectedSpaceComplexity: 'O(1)'
+  });
+  assert.equal(listRes.timeComplexity, 'O(N)');
+  assert.equal(listRes.spaceComplexity, 'O(1)');
+
+  const javaExtraPrefix = `
+import java.util.*;
+public class Main {
+  public static void main(String[] args) {
+    Scanner sc = new Scanner(System.in);
+    int n = sc.nextInt();
+    int[] arr = new int[n];
+    for (int i = 0; i < n; i++) arr[i] = sc.nextInt();
+    int[] prefix = new int[n];
+    for (int i = 0; i < n; i++) {
+      prefix[i] = (i > 0 ? prefix[i - 1] : 0) + arr[i];
+    }
+    System.out.println(prefix[n - 1]);
+  }
+}
+`;
+  const prefixRes = analyzeStudentCodeComplexity({
+    files: [{ filename: 'Main.java', content: javaExtraPrefix }],
+    language: 'java',
+    expectedTimeComplexity: 'O(N)',
+    expectedSpaceComplexity: 'O(N)'
+  });
+  assert.equal(prefixRes.timeComplexity, 'O(N)');
+  assert.equal(prefixRes.spaceComplexity, 'O(N)');
+
+  const javaO1Lookup = `
+import java.util.*;
+public class Main {
+  public static void main(String[] args) {
+    Scanner sc = new Scanner(System.in);
+    int n = sc.nextInt();
+    int[] arr = new int[n];
+    for (int i = 0; i < n; i++) {
+      arr[i] = sc.nextInt();
+    }
+    System.out.println(arr[0]);
+  }
+}
+`;
+  const o1Res = analyzeStudentCodeComplexity({
+    files: [{ filename: 'Main.java', content: javaO1Lookup }],
+    language: 'java',
+    expectedTimeComplexity: 'O(1)',
+    expectedSpaceComplexity: 'O(1)'
+  });
+  assert.equal(o1Res.timeComplexity, 'O(1)');
+  assert.equal(o1Res.spaceComplexity, 'O(1)');
+
+  const pythonLinear = `
+arr = list(map(int, input().split()))
+ans = 0
+for x in arr:
+    ans += x
+print(ans)
+`;
+  const pyRes = analyzeStudentCodeComplexity({
+    files: [{ filename: 'main.py', content: pythonLinear }],
+    language: 'python',
+    expectedTimeComplexity: 'O(N)',
+    expectedSpaceComplexity: 'O(1)'
+  });
+  assert.equal(pyRes.timeComplexity, 'O(N)');
+  assert.equal(pyRes.spaceComplexity, 'O(1)');
+});
+
 test('codingAutoGrade redacts hidden test cases for students and computes proportional auto-marks', () => {
   const task = {
     _id: 't1',
