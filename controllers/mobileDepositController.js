@@ -363,6 +363,13 @@ const syncStudentDevice = async (req, res) => {
       ) {
         deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
         deposit.emergencyUnlockUntil = null;
+        await resumeStudentCheckInForLock({
+          studentId: deposit.studentId,
+          batchId: deposit.batchId,
+          actorUser: req.user,
+          reason: '1-hour Emergency PIN expired — On-Site Check-In resumed',
+          now
+        }).catch(() => {});
         if (lockTaskActive === false && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus)) {
           await issueCommandForStudent({
             targetStudentId: deposit.studentId,
@@ -763,7 +770,8 @@ const getAllDeposits = async (req, res) => {
 const issueCommandForStudent = async ({
   targetStudentId,
   commandType,
-  actorUser
+  actorUser,
+  beforeDispatch = null
 }) => {
   const deposit = await MobileDeposit.findOne({ studentId: targetStudentId });
   if (!deposit) {
@@ -835,12 +843,19 @@ const issueCommandForStudent = async ({
       deposit.releaseTime = now;
       await deposit.save();
     }
+    let beforeDispatchResult = null;
+    if (typeof beforeDispatch === 'function') {
+      try {
+        beforeDispatchResult = await beforeDispatch(deposit, existingCmd);
+      } catch {}
+    }
     const fcmRes = await dispatchCommandToDevice({ command: existingCmd, deposit });
     return {
       ok: true,
       reusedExisting: true,
       command: existingCmd,
       deposit,
+      beforeDispatchResult,
       fcmDelivered: Boolean(fcmRes.delivered),
       dispatchReason: fcmRes.reason || ''
     };
@@ -868,6 +883,13 @@ const issueCommandForStudent = async ({
     deposit.depositStatus = DEPOSIT_STATUS.PENDING_LOCK;
   }
   await deposit.save();
+
+  let beforeDispatchResult = null;
+  if (typeof beforeDispatch === 'function') {
+    try {
+      beforeDispatchResult = await beforeDispatch(deposit, command);
+    } catch {}
+  }
 
   const fcmRes = await dispatchCommandToDevice({ command, deposit });
 
@@ -899,6 +921,7 @@ const issueCommandForStudent = async ({
     reusedExisting: false,
     command,
     deposit,
+    beforeDispatchResult,
     fcmDelivered: Boolean(fcmRes.delivered),
     dispatchReason: fcmRes.reason || ''
   };
@@ -1073,17 +1096,9 @@ const bulkLockBatchDevices = async (req, res) => {
     let resumedTimerCount = 0;
 
     for (const sId of targetIds) {
+      let syncRes = null;
       try {
-        const outcome = await issueCommandForStudent({
-          targetStudentId: sId,
-          commandType: COMMAND_TYPE.LOCK,
-          actorUser: req.user
-        });
-        if (outcome?.ok) kioskSentCount += 1;
-      } catch {}
-
-      try {
-        const syncRes = await resumeStudentCheckInForLock({
+        syncRes = await resumeStudentCheckInForLock({
           studentId: sId,
           batchId,
           actorUser: req.user,
@@ -1092,6 +1107,15 @@ const bulkLockBatchDevices = async (req, res) => {
         lockedCount += 1;
         if (syncRes?.initialGranted) initialCheckInCount += 1;
         if (syncRes?.resumed) resumedTimerCount += 1;
+      } catch {}
+
+      try {
+        const outcome = await issueCommandForStudent({
+          targetStudentId: sId,
+          commandType: COMMAND_TYPE.LOCK,
+          actorUser: req.user
+        });
+        if (outcome?.ok) kioskSentCount += 1;
       } catch {}
     }
 
@@ -1186,22 +1210,25 @@ const lockStudentDevice = async (req, res) => {
       return res.status(400).json({ message: 'Invalid studentId.' });
     }
 
+    let resumeRes = { resumed: false };
     const outcome = await issueCommandForStudent({
       targetStudentId: studentId,
       commandType: COMMAND_TYPE.LOCK,
-      actorUser: req.user
+      actorUser: req.user,
+      beforeDispatch: async (dep) => {
+        resumeRes = await resumeStudentCheckInForLock({
+          studentId,
+          batchId: dep?.batchId,
+          actorUser: req.user,
+          reason: 'Mobile locked by Staff — On-Site Check-In resumed'
+        }).catch(() => ({ resumed: false }));
+        return resumeRes;
+      }
     });
 
     if (!outcome.ok) {
       return res.status(outcome.statusCode).json({ message: outcome.message });
     }
-
-    const resumeRes = await resumeStudentCheckInForLock({
-      studentId,
-      batchId: outcome.deposit?.batchId,
-      actorUser: req.user,
-      reason: 'Mobile locked by Staff — On-Site Check-In resumed'
-    }).catch(() => ({ resumed: false }));
 
     res.status(200).json({
       message: outcome.fcmDelivered
