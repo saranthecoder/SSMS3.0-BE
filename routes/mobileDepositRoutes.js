@@ -9,7 +9,10 @@ const {
   releaseStudentDevice,
   releaseAllDevices,
   lockStudentDevice,
-  acknowledgeDeviceCommand
+  acknowledgeDeviceCommand,
+  getOfflineUnlockPin,
+  unlockViaOfflinePin,
+  reportTamperEvent
 } = require('../controllers/mobileDepositController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
@@ -17,7 +20,7 @@ const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware'
 router.get('/student-context', protect, getStudentMobileContext);
 router.post('/sync', protect, syncStudentDevice);
 
-// Required Phase 1 endpoints
+// Required Phase 1 & Kiosk Lockdown endpoints
 router.post('/deposit', protect, depositMobile);
 router.get('/status/:studentId', protect, getStudentDepositStatus);
 router.get('/all', protect, mentorOrAdmin, getAllDeposits);
@@ -25,5 +28,8 @@ router.post('/release/:studentId', protect, mentorOrAdmin, releaseStudentDevice)
 router.post('/release-all', protect, admin, releaseAllDevices);
 router.post('/device-acknowledgement', protect, acknowledgeDeviceCommand);
 router.post('/lock/:studentId', protect, mentorOrAdmin, lockStudentDevice);
+router.get('/offline-pin/:studentId', protect, mentorOrAdmin, getOfflineUnlockPin);
+router.post('/unlock-offline-pin', protect, unlockViaOfflinePin);
+router.post('/tamper', protect, reportTamperEvent);
 
 module.exports = router;

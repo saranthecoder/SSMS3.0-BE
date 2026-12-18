@@ -1565,6 +1565,10 @@ const markMobilesReturned = async (req, res) => {
       action: isLunchRelease ? 'mobile_released_for_lunch' : 'mobile_returned',
       dateStr
     });
+    try {
+      const { issueReleaseCommandsForStudentsSafe } = require('./mobileDepositController');
+      await issueReleaseCommandsForStudentsSafe(affectedStudentIds, req.user);
+    } catch {}
     res.status(200).json({
       message: isLunchRelease
         ? `Released ${affectedStudentIds.length} mobile(s) for lunch/break. Existing On-Site check-ins continue; students can re-scan QR on return.`

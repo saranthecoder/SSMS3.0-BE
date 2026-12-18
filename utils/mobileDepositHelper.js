@@ -4,7 +4,23 @@ const ENROLLMENT_STATUS = {
   NOT_ENROLLED: 'NOT_ENROLLED',
   ELIGIBLE_PENDING: 'ELIGIBLE_PENDING',
   DEVICE_OWNER_ENROLLED: 'DEVICE_OWNER_ENROLLED',
+  HYBRID_OVERLAY_ENROLLED: 'HYBRID_OVERLAY_ENROLLED',
   PERSONAL_UNSUPPORTED: 'PERSONAL_UNSUPPORTED'
+};
+
+const LOCK_MODE = {
+  NONE: 'NONE',
+  DEVICE_OWNER: 'DEVICE_OWNER',
+  HYBRID_OVERLAY: 'HYBRID_OVERLAY'
+};
+
+const isSupportedKioskEnrollment = (status = '') =>
+  status === ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED || status === ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED;
+
+const resolveLockModeFromEnrollment = (status = '') => {
+  if (status === ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED) return LOCK_MODE.DEVICE_OWNER;
+  if (status === ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED) return LOCK_MODE.HYBRID_OVERLAY;
+  return LOCK_MODE.NONE;
 };
 
 const DEPOSIT_STATUS = {
@@ -135,12 +151,12 @@ const validateStudentDepositRequest = ({
     };
   }
 
-  if (deviceEnrollmentStatus !== ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED) {
+  if (!isSupportedKioskEnrollment(deviceEnrollmentStatus)) {
     return {
       allowed: false,
       statusCode: 403,
       code: 'DEVICE_NOT_ENROLLED_DEVICE_OWNER',
-      message: 'This device is not enrolled as an Android Enterprise Device Owner. Personal or unprovisioned devices cannot enter tamper-resistant kiosk mode.'
+      message: 'This device is not enrolled in SRSMS Lock Mode (Device Owner or Hybrid Overlay+Usage Guard). Please grant lock permissions before depositing.'
     };
   }
 
@@ -149,11 +165,15 @@ const validateStudentDepositRequest = ({
       allowed: false,
       statusCode: 409,
       code: 'KIOSK_LOCK_NOT_ACTIVE',
-      message: 'Android Lock Task Mode is not active on the device. Deposit cannot be recorded unless OS kiosk restriction is confirmed active.'
+      message: 'Android Kiosk Lock is not active on the device. Deposit cannot be recorded unless lock protection is confirmed active.'
     };
   }
 
-  return { allowed: true, deviceId: cleanDeviceId };
+  return {
+    allowed: true,
+    deviceId: cleanDeviceId,
+    lockMode: resolveLockModeFromEnrollment(deviceEnrollmentStatus)
+  };
 };
 
 /**
@@ -415,13 +435,67 @@ const computeMobileDepositSummary = (rows = []) => {
   return summary;
 };
 
+const getNextISTMidnightDate = (now = new Date()) => {
+  const istMs = (now instanceof Date ? now : new Date(now)).getTime() + 330 * 60 * 1000;
+  const istDate = new Date(istMs);
+  const nextUtcMidnightEquivalent = Date.UTC(
+    istDate.getUTCFullYear(),
+    istDate.getUTCMonth(),
+    istDate.getUTCDate() + 1,
+    0,
+    0,
+    0,
+    0
+  );
+  return new Date(nextUtcMidnightEquivalent - 330 * 60 * 1000);
+};
+
+/**
+ * Generates a deterministic 6-digit daily Offline Emergency PIN per student+device+IST-date.
+ * Admins/Mentors can read this PIN aloud if classroom Wi-Fi/internet goes down while a phone is locked.
+ */
+const generateDailyOfflineUnlockPin = ({ studentId, deviceId, dateStr }) => {
+  const payload = `OFFLINE_PIN|${String(studentId || '')}|${String(deviceId || '').trim()}|${String(dateStr || '').slice(0, 10)}`;
+  const digest = crypto
+    .createHmac('sha256', getCommandSecret())
+    .update(payload)
+    .digest();
+  const num = digest.readUInt32BE(0) % 1000000;
+  return String(num).padStart(6, '0');
+};
+
+/**
+ * Computes a one-way SHA-256 verification digest stored on the mobile device so it can verify
+ * the 6-digit Offline Unlock PIN without network AND without storing the PIN or master secret locally.
+ */
+const computeOfflineUnlockDigest = ({ pin, deviceId, dateStr }) => {
+  const canonical = `${String(pin || '').trim()}|${String(deviceId || '').trim()}|${String(dateStr || '').slice(0, 10)}`;
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+};
+
+const verifyOfflineUnlockPin = ({ studentId, deviceId, dateStr, enteredPin }) => {
+  const expected = generateDailyOfflineUnlockPin({ studentId, deviceId, dateStr });
+  const normalizedEntered = String(enteredPin || '').trim();
+  if (!/^\d{6}$/.test(normalizedEntered)) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(normalizedEntered, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+
 module.exports = {
   ENROLLMENT_STATUS,
+  LOCK_MODE,
   DEPOSIT_STATUS,
   COMMAND_TYPE,
   COMMAND_STATUS,
   ACTIVE_COMMAND_STATUSES,
   ONLINE_THRESHOLD_MS,
+  isSupportedKioskEnrollment,
+  resolveLockModeFromEnrollment,
+  getNextISTMidnightDate,
+  generateDailyOfflineUnlockPin,
+  computeOfflineUnlockDigest,
+  verifyOfflineUnlockPin,
   signMobileDepositCommand,
   verifyMobileDepositCommandSignature,
   createSignedMobileCommandSpec,

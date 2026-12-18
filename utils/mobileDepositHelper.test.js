@@ -2,9 +2,14 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const {
   ENROLLMENT_STATUS,
+  LOCK_MODE,
   DEPOSIT_STATUS,
   COMMAND_TYPE,
   COMMAND_STATUS,
+  generateDailyOfflineUnlockPin,
+  computeOfflineUnlockDigest,
+  verifyOfflineUnlockPin,
+  getNextISTMidnightDate,
   verifyMobileDepositCommandSignature,
   createSignedMobileCommandSpec,
   validateStudentDepositRequest,
@@ -211,5 +216,53 @@ describe('Phase 1: Mobile Deposit & Remote Release Backend', () => {
       notDeposited: 1,
       pendingRelease: 1
     });
+  });
+
+  it('supports HYBRID_OVERLAY_ENROLLED personal phones, offline 6-digit unlock PIN crypto, and IST midnight cutoff', () => {
+    const hybridValid = validateStudentDepositRequest({
+      existingDeposit: null,
+      requestedDeviceId: 'android-personal-01',
+      deviceEnrollmentStatus: ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED,
+      lockTaskActive: true
+    });
+    assert.equal(hybridValid.allowed, true);
+    assert.equal(hybridValid.lockMode, LOCK_MODE.HYBRID_OVERLAY);
+
+    const pin = generateDailyOfflineUnlockPin({
+      studentId: '65f0a1b2c3d4e5f60718293a',
+      deviceId: 'android-personal-01',
+      dateStr: '2026-12-18'
+    });
+    assert.match(pin, /^\d{6}$/);
+    const digest = computeOfflineUnlockDigest({
+      pin,
+      deviceId: 'android-personal-01',
+      dateStr: '2026-12-18'
+    });
+    assert.equal(digest.length, 64);
+    assert.equal(digest.includes(pin), false);
+
+    assert.equal(
+      verifyOfflineUnlockPin({
+        studentId: '65f0a1b2c3d4e5f60718293a',
+        deviceId: 'android-personal-01',
+        dateStr: '2026-12-18',
+        enteredPin: pin
+      }),
+      true
+    );
+    assert.equal(
+      verifyOfflineUnlockPin({
+        studentId: '65f0a1b2c3d4e5f60718293a',
+        deviceId: 'android-personal-01',
+        dateStr: '2026-12-19',
+        enteredPin: pin
+      }),
+      false
+    );
+
+    const cutoff = getNextISTMidnightDate(new Date('2026-12-18T10:00:00.000Z'));
+    // 2026-12-19 00:00:00 IST == 2026-12-18 18:30:00.000Z
+    assert.equal(cutoff.toISOString(), '2026-12-18T18:30:00.000Z');
   });
 });

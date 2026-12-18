@@ -9,10 +9,17 @@ const socketHandlers = require('../sockets/socketHandlers');
 const { isBatchMentorOrAdmin, normalizeIdStr } = require('../utils/clusterHelper');
 const {
   ENROLLMENT_STATUS,
+  LOCK_MODE,
   DEPOSIT_STATUS,
   COMMAND_TYPE,
   COMMAND_STATUS,
   ACTIVE_COMMAND_STATUSES,
+  isSupportedKioskEnrollment,
+  resolveLockModeFromEnrollment,
+  getNextISTMidnightDate,
+  generateDailyOfflineUnlockPin,
+  computeOfflineUnlockDigest,
+  verifyOfflineUnlockPin,
   createSignedMobileCommandSpec,
   validateStudentDepositRequest,
   validateCommandAcknowledgement,
@@ -20,6 +27,18 @@ const {
   isDeviceOnline,
   computeMobileDepositSummary
 } = require('../utils/mobileDepositHelper');
+const { getISTDateStr } = require('../utils/checkinEligibility');
+
+const buildOfflinePinMetadata = ({ studentId, deviceId, now = new Date() }) => {
+  const dateStr = getISTDateStr(now);
+  const autoUnlockAt = getNextISTMidnightDate(now);
+  if (!studentId || !deviceId) {
+    return { dateStr, offlinePinDigest: '', autoUnlockAt };
+  }
+  const pin = generateDailyOfflineUnlockPin({ studentId, deviceId, dateStr });
+  const offlinePinDigest = computeOfflineUnlockDigest({ pin, deviceId, dateStr });
+  return { dateStr, offlinePinDigest, autoUnlockAt };
+};
 
 const writeDepositLog = async ({
   studentId,
@@ -197,7 +216,10 @@ const getStudentMobileContext = async (req, res) => {
         mentor: ctx.mentor
       },
       deposit: deposit || null,
-      pendingCommands
+      pendingCommands,
+      ...(deposit?.deviceId
+        ? buildOfflinePinMetadata({ studentId: req.user._id, deviceId: deposit.deviceId })
+        : { dateStr: getISTDateStr(), offlinePinDigest: '', autoUnlockAt: getNextISTMidnightDate() })
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -260,6 +282,7 @@ const syncStudentDevice = async (req, res) => {
         deviceEnrollmentStatus: Object.values(ENROLLMENT_STATUS).includes(deviceEnrollmentStatus)
           ? deviceEnrollmentStatus
           : ENROLLMENT_STATUS.NOT_ENROLLED,
+        lockMode: resolveLockModeFromEnrollment(deviceEnrollmentStatus),
         depositStatus: DEPOSIT_STATUS.NOT_DEPOSITED,
         isKioskLocked: false,
         lastSync: now,
@@ -286,9 +309,10 @@ const syncStudentDevice = async (req, res) => {
       if (department) deposit.department = String(department).trim();
       if (Object.values(ENROLLMENT_STATUS).includes(deviceEnrollmentStatus)) {
         deposit.deviceEnrollmentStatus = deviceEnrollmentStatus;
+        deposit.lockMode = resolveLockModeFromEnrollment(deviceEnrollmentStatus);
       }
       if (typeof lockTaskActive === 'boolean') {
-        deposit.isKioskLocked = lockTaskActive && deposit.deviceEnrollmentStatus === ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED;
+        deposit.isKioskLocked = lockTaskActive && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus);
       }
       deposit.lastSync = now;
       deposit.mentorId = ctx.mentorId || deposit.mentorId;
@@ -306,7 +330,11 @@ const syncStudentDevice = async (req, res) => {
       .sort({ createdAt: 1 })
       .lean();
 
-    res.json({ deposit, pendingCommands });
+    res.json({
+      deposit,
+      pendingCommands,
+      ...buildOfflinePinMetadata({ studentId: req.user._id, deviceId: cleanDeviceId, now })
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -368,11 +396,21 @@ const depositMobile = async (req, res) => {
       });
     }
 
-    deposit.deviceEnrollmentStatus = ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED;
+    const pinMeta = buildOfflinePinMetadata({
+      studentId: req.user._id,
+      deviceId: validation.deviceId,
+      now
+    });
+
+    deposit.deviceEnrollmentStatus = Object.values(ENROLLMENT_STATUS).includes(deviceEnrollmentStatus)
+      ? deviceEnrollmentStatus
+      : ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED;
+    deposit.lockMode = validation.lockMode || resolveLockModeFromEnrollment(deposit.deviceEnrollmentStatus);
     deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
     deposit.isKioskLocked = true;
     deposit.depositTime = now;
     deposit.releaseTime = null;
+    deposit.autoUnlockAt = pinMeta.autoUnlockAt;
     deposit.lastSync = now;
     deposit.mentorId = ctx.mentorId || deposit.mentorId;
     deposit.batchId = ctx.batchId || deposit.batchId;
@@ -410,7 +448,7 @@ const depositMobile = async (req, res) => {
       deviceId: deposit.deviceId,
       action: 'MOBILE_DEPOSITED_LOCKED',
       result: 'DEPOSITED',
-      details: 'Device Owner Lock Task Mode active and deposit recorded'
+      details: `${deposit.lockMode} kiosk lock active and deposit recorded`
     });
 
     emitDashboardUpdate({
@@ -421,8 +459,9 @@ const depositMobile = async (req, res) => {
     });
 
     res.status(200).json({
-      message: 'MOBILE SUCCESSFULLY DEPOSITED',
-      deposit
+      message: 'MOBILE SUCCESSFULLY DEPOSITED & LOCKED',
+      deposit,
+      ...pinMeta
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -597,8 +636,13 @@ const getAllDeposits = async (req, res) => {
           deviceId: dep?.deviceId || '',
           deviceModel: dep?.deviceModel || '',
           deviceEnrollmentStatus: dep?.deviceEnrollmentStatus || ENROLLMENT_STATUS.NOT_ENROLLED,
+          lockMode: dep?.lockMode || resolveLockModeFromEnrollment(dep?.deviceEnrollmentStatus || ''),
           depositStatus: dep?.depositStatus || DEPOSIT_STATUS.NOT_DEPOSITED,
           isKioskLocked: Boolean(dep?.isKioskLocked),
+          tamperCount: Number(dep?.tamperCount || 0),
+          lastTamperAt: dep?.lastTamperAt || null,
+          lastTamperReason: dep?.lastTamperReason || '',
+          autoUnlockAt: dep?.autoUnlockAt || null,
           depositTime: dep?.depositTime || null,
           releaseTime: dep?.releaseTime || null,
           lastSync: dep?.lastSync || null,
@@ -643,11 +687,11 @@ const issueCommandForStudent = async ({
     return { ok: false, statusCode: authCheck.statusCode, message: authCheck.message };
   }
 
-  if (deposit.deviceEnrollmentStatus !== ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED) {
+  if (!isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus)) {
     return {
       ok: false,
       statusCode: 400,
-      message: 'Device is not enrolled in Android Enterprise Device Owner mode.'
+      message: 'Device is not enrolled in SRSMS Android Kiosk Mode (Device Owner or Hybrid Overlay+Usage Guard).'
     };
   }
 
@@ -774,7 +818,9 @@ const releaseAllDevices = async (req, res) => {
     const { batchId } = req.body || {};
     const query = {
       depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE] },
-      deviceEnrollmentStatus: ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED
+      deviceEnrollmentStatus: {
+        $in: [ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED, ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED]
+      }
     };
     if (batchId && batchId !== 'all') {
       if (!mongoose.Types.ObjectId.isValid(batchId)) {
@@ -957,6 +1003,216 @@ const acknowledgeDeviceCommand = async (req, res) => {
   }
 };
 
+// @desc    Mentor/Admin retrieves today's 6-digit Offline Emergency Unlock PIN for a student's locked phone
+// @route   GET /api/mobile-deposit/offline-pin/:studentId
+// @access  Private (Mentor / Admin)
+const getOfflineUnlockPin = async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ message: 'Invalid studentId.' });
+    }
+    const deposit = await MobileDeposit.findOne({ studentId }).lean();
+    if (!deposit || !deposit.deviceId) {
+      return res.status(404).json({ message: 'No registered mobile device found for this student.' });
+    }
+    const authCheck = await authorizeStaffForStudentDeposit(req.user, studentId, deposit);
+    if (!authCheck.allowed) {
+      return res.status(authCheck.statusCode).json({ message: authCheck.message });
+    }
+
+    const now = new Date();
+    const dateStr = String(req.query?.dateStr || getISTDateStr(now)).slice(0, 10);
+    const pin = generateDailyOfflineUnlockPin({
+      studentId: deposit.studentId,
+      deviceId: deposit.deviceId,
+      dateStr
+    });
+
+    await writeDepositLog({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId || req.user._id,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      deviceId: deposit.deviceId,
+      action: 'OFFLINE_UNLOCK_PIN_VIEWED',
+      result: 'GENERATED',
+      details: `Staff ${req.user.name || req.user.role} generated offline emergency unlock PIN for ${dateStr}`
+    });
+
+    res.json({
+      studentId: deposit.studentId,
+      deviceId: deposit.deviceId,
+      deviceModel: deposit.deviceModel || '',
+      dateStr,
+      pin,
+      autoUnlockAt: getNextISTMidnightDate(now)
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Student device syncs after unlocking locally via Mentor's 6-digit Offline Emergency PIN
+// @route   POST /api/mobile-deposit/unlock-offline-pin
+// @access  Private (Student)
+const unlockViaOfflinePin = async (req, res) => {
+  try {
+    if (req.user.role !== 'student') {
+      return res.status(403).json({ message: 'Student account required.' });
+    }
+    const { deviceId, pin, dateStr } = req.body || {};
+    const cleanDeviceId = String(deviceId || '').trim();
+    if (!cleanDeviceId || !pin) {
+      return res.status(400).json({ message: 'deviceId and 6-digit PIN are required.' });
+    }
+
+    const deposit = await MobileDeposit.findOne({ studentId: req.user._id });
+    if (!deposit || deposit.deviceId !== cleanDeviceId) {
+      return res.status(404).json({ message: 'Registered device record mismatch.' });
+    }
+
+    const now = new Date();
+    const targetDateStr = String(dateStr || getISTDateStr(now)).slice(0, 10);
+    const valid = verifyOfflineUnlockPin({
+      studentId: req.user._id,
+      deviceId: cleanDeviceId,
+      dateStr: targetDateStr,
+      enteredPin: pin
+    });
+    if (!valid) {
+      return res.status(403).json({ message: 'Invalid Offline Emergency Unlock PIN.' });
+    }
+
+    deposit.depositStatus = DEPOSIT_STATUS.RELEASED;
+    deposit.isKioskLocked = false;
+    deposit.releaseTime = now;
+    deposit.lastSync = now;
+    await deposit.save();
+
+    await MobileDepositCommand.updateMany(
+      {
+        studentId: req.user._id,
+        deviceId: cleanDeviceId,
+        commandType: COMMAND_TYPE.RELEASE,
+        commandStatus: { $in: ACTIVE_COMMAND_STATUSES }
+      },
+      {
+        $set: {
+          commandStatus: COMMAND_STATUS.ACKNOWLEDGED,
+          acknowledgedAt: now,
+          acknowledgementResult: 'UNLOCKED_VIA_OFFLINE_PIN'
+        }
+      }
+    );
+
+    await writeDepositLog({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId,
+      actorId: req.user._id,
+      actorRole: 'student',
+      deviceId: cleanDeviceId,
+      action: 'UNLOCKED_VIA_OFFLINE_PIN',
+      result: 'RELEASED',
+      details: `Unlocked via Offline Emergency PIN (${targetDateStr})`
+    });
+
+    emitDashboardUpdate({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId,
+      action: 'UNLOCKED_VIA_OFFLINE_PIN',
+      depositStatus: DEPOSIT_STATUS.RELEASED
+    });
+
+    res.json({
+      unlocked: true,
+      deposit
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Student device reports a kiosk tamper / overlay escape / permission revocation event
+// @route   POST /api/mobile-deposit/tamper
+// @access  Private (Student device)
+const reportTamperEvent = async (req, res) => {
+  try {
+    if (req.user.role !== 'student') {
+      return res.status(403).json({ message: 'Student account required.' });
+    }
+    const { deviceId, reason = 'APP_SWITCH_OR_OVERLAY_TAMPER', details = '' } = req.body || {};
+    const cleanDeviceId = String(deviceId || '').trim();
+    const deposit = await MobileDeposit.findOne({ studentId: req.user._id });
+    if (!deposit) {
+      return res.status(404).json({ message: 'No registered mobile device record.' });
+    }
+
+    const now = new Date();
+    deposit.tamperCount = Number(deposit.tamperCount || 0) + 1;
+    deposit.lastTamperAt = now;
+    deposit.lastTamperReason = String(reason || 'TAMPER_DETECTED').slice(0, 120);
+    deposit.lastSync = now;
+    await deposit.save();
+
+    await writeDepositLog({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId,
+      actorId: req.user._id,
+      actorRole: 'student',
+      deviceId: cleanDeviceId || deposit.deviceId,
+      action: 'MOBILE_LOCK_TAMPERED',
+      result: 'TAMPER_ALERT',
+      details: `${deposit.lastTamperReason}${details ? ` — ${details}` : ''}`
+    });
+
+    emitDashboardUpdate({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId,
+      action: 'TAMPER_ALERT',
+      depositStatus: deposit.depositStatus
+    });
+
+    res.status(200).json({
+      recorded: true,
+      tamperCount: deposit.tamperCount,
+      lastTamperAt: deposit.lastTamperAt
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+/**
+ * Helper called by mobileCollectionController when staff releases phones for Lunch / Class End
+ * so any locked SRSMS Android kiosk device for those students automatically receives RELEASE.
+ */
+const issueReleaseCommandsForStudentsSafe = async (studentIds = [], actorUser) => {
+  if (!Array.isArray(studentIds) || studentIds.length === 0 || !actorUser) return [];
+  const deposits = await MobileDeposit.find({
+    studentId: { $in: studentIds },
+    depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE] },
+    deviceEnrollmentStatus: {
+      $in: [ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED, ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED]
+    }
+  })
+    .select('studentId')
+    .lean();
+
+  const issued = [];
+  for (const d of deposits) {
+    try {
+      const outcome = await issueCommandForStudent({
+        targetStudentId: d.studentId,
+        commandType: COMMAND_TYPE.RELEASE,
+        actorUser
+      });
+      if (outcome.ok) issued.push(d.studentId);
+    } catch {}
+  }
+  return issued;
+};
+
 module.exports = {
   getStudentMobileContext,
   syncStudentDevice,
@@ -966,5 +1222,9 @@ module.exports = {
   releaseStudentDevice,
   releaseAllDevices,
   lockStudentDevice,
-  acknowledgeDeviceCommand
+  acknowledgeDeviceCommand,
+  getOfflineUnlockPin,
+  unlockViaOfflinePin,
+  reportTamperEvent,
+  issueReleaseCommandsForStudentsSafe
 };

@@ -35,9 +35,14 @@ const mobileDepositSchema = new mongoose.Schema({
   },
   deviceEnrollmentStatus: {
     type: String,
-    enum: ['NOT_ENROLLED', 'ELIGIBLE_PENDING', 'DEVICE_OWNER_ENROLLED', 'PERSONAL_UNSUPPORTED'],
+    enum: ['NOT_ENROLLED', 'ELIGIBLE_PENDING', 'DEVICE_OWNER_ENROLLED', 'HYBRID_OVERLAY_ENROLLED', 'PERSONAL_UNSUPPORTED'],
     default: 'NOT_ENROLLED',
     required: true
+  },
+  lockMode: {
+    type: String,
+    enum: ['NONE', 'DEVICE_OWNER', 'HYBRID_OVERLAY'],
+    default: 'NONE'
   },
   depositStatus: {
     type: String,
@@ -49,6 +54,23 @@ const mobileDepositSchema = new mongoose.Schema({
   isKioskLocked: {
     type: Boolean,
     default: false
+  },
+  tamperCount: {
+    type: Number,
+    default: 0
+  },
+  lastTamperAt: {
+    type: Date,
+    default: null
+  },
+  lastTamperReason: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  autoUnlockAt: {
+    type: Date,
+    default: null
   },
   depositTime: {
     type: Date,
