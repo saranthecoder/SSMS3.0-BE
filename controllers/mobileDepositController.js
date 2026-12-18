@@ -378,14 +378,31 @@ const syncStudentDevice = async (req, res) => {
       await deposit.save();
     }
 
-    const pendingCommands = await MobileDepositCommand.find({
-      studentId: req.user._id,
-      deviceId: cleanDeviceId,
-      commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
-      expiresAt: { $gt: now }
-    })
-      .sort({ createdAt: 1 })
-      .lean();
+      let pendingCommands = await MobileDepositCommand.find({
+        studentId: req.user._id,
+        deviceId: cleanDeviceId,
+        commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
+        expiresAt: { $gt: now }
+      })
+        .sort({ createdAt: 1 })
+        .lean();
+
+      // Recover stale PENDING_RELEASE if its 15-min command expired while the phone was offline
+      if (
+        deposit &&
+        deposit.depositStatus === DEPOSIT_STATUS.PENDING_RELEASE &&
+        !pendingCommands.some(c => c.commandType === COMMAND_TYPE.RELEASE)
+      ) {
+        const refreshedSpec = createSignedMobileCommandSpec({
+          studentId: deposit.studentId,
+          deviceId: deposit.deviceId,
+          commandType: COMMAND_TYPE.RELEASE,
+          requestedBy: deposit.mentorId || req.user._id,
+          now
+        });
+        const refreshedCmd = await MobileDepositCommand.create(refreshedSpec);
+        pendingCommands = [...pendingCommands, refreshedCmd.toObject()];
+      }
 
     res.json({
       deposit,
@@ -766,20 +783,23 @@ const issueCommandForStudent = async ({
     };
   }
 
+  const now = new Date();
+  const prevStatus = deposit.depositStatus;
   if (commandType === COMMAND_TYPE.RELEASE && ![
     DEPOSIT_STATUS.DEPOSITED,
     DEPOSIT_STATUS.PENDING_RELEASE,
-    DEPOSIT_STATUS.EMERGENCY_UNLOCKED
-  ].includes(deposit.depositStatus)) {
+    DEPOSIT_STATUS.PENDING_LOCK,
+    DEPOSIT_STATUS.EMERGENCY_UNLOCKED,
+    DEPOSIT_STATUS.NOT_DEPOSITED
+  ].includes(prevStatus)) {
     return {
       ok: false,
       statusCode: 400,
-      message: `Cannot release device with current status ${deposit.depositStatus}.`
+      message: `Cannot release device with current status ${prevStatus}.`
     };
   }
 
   // Cancel opposite queued commands so rapid Lock <-> Unlock toggles never fight each other
-  const now = new Date();
   const oppositeType = commandType === COMMAND_TYPE.RELEASE ? COMMAND_TYPE.LOCK : COMMAND_TYPE.RELEASE;
   await MobileDepositCommand.updateMany(
     {
@@ -791,6 +811,13 @@ const issueCommandForStudent = async ({
     { $set: { commandStatus: COMMAND_STATUS.EXPIRED } }
   );
 
+  // If Unlock is pressed while only a queued LOCK existed (or device had NOT_DEPOSITED), finalize RELEASED
+  // immediately while still queueing a RELEASE command so any locally-locked phone clears on sync.
+  const canFinalizeImmediateRelease =
+    commandType === COMMAND_TYPE.RELEASE &&
+    !deposit.isKioskLocked &&
+    (prevStatus === DEPOSIT_STATUS.PENDING_LOCK || prevStatus === DEPOSIT_STATUS.NOT_DEPOSITED);
+
   // Prevent duplicate active commands of the same type for this device
   const existingCmd = await MobileDepositCommand.findOne({
     studentId: targetStudentId,
@@ -801,6 +828,13 @@ const issueCommandForStudent = async ({
   });
 
   if (existingCmd) {
+    if (canFinalizeImmediateRelease) {
+      deposit.depositStatus = DEPOSIT_STATUS.RELEASED;
+      deposit.isKioskLocked = false;
+      deposit.emergencyUnlockUntil = null;
+      deposit.releaseTime = now;
+      await deposit.save();
+    }
     const fcmRes = await dispatchCommandToDevice({ command: existingCmd, deposit });
     return {
       ok: true,
@@ -821,9 +855,18 @@ const issueCommandForStudent = async ({
   });
   const command = await MobileDepositCommand.create(spec);
 
-  deposit.depositStatus = commandType === COMMAND_TYPE.RELEASE
-    ? DEPOSIT_STATUS.PENDING_RELEASE
-    : DEPOSIT_STATUS.PENDING_LOCK;
+  if (commandType === COMMAND_TYPE.RELEASE) {
+    if (canFinalizeImmediateRelease) {
+      deposit.depositStatus = DEPOSIT_STATUS.RELEASED;
+      deposit.isKioskLocked = false;
+      deposit.emergencyUnlockUntil = null;
+      deposit.releaseTime = now;
+    } else {
+      deposit.depositStatus = DEPOSIT_STATUS.PENDING_RELEASE;
+    }
+  } else {
+    deposit.depositStatus = DEPOSIT_STATUS.PENDING_LOCK;
+  }
   await deposit.save();
 
   const fcmRes = await dispatchCommandToDevice({ command, deposit });
@@ -845,7 +888,9 @@ const issueCommandForStudent = async ({
   emitDashboardUpdate({
     studentId: deposit.studentId,
     mentorId: deposit.mentorId,
-    action: commandType === COMMAND_TYPE.RELEASE ? 'PENDING_RELEASE' : 'PENDING_LOCK',
+    action: commandType === COMMAND_TYPE.RELEASE
+      ? (deposit.depositStatus === DEPOSIT_STATUS.RELEASED ? 'RELEASED' : 'PENDING_RELEASE')
+      : 'PENDING_LOCK',
     depositStatus: deposit.depositStatus
   });
 
@@ -927,7 +972,14 @@ const releaseAllDevices = async (req, res) => {
 
     const { batchId } = req.body || {};
     const query = {
-      depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE, DEPOSIT_STATUS.EMERGENCY_UNLOCKED] },
+      depositStatus: {
+        $in: [
+          DEPOSIT_STATUS.DEPOSITED,
+          DEPOSIT_STATUS.PENDING_RELEASE,
+          DEPOSIT_STATUS.PENDING_LOCK,
+          DEPOSIT_STATUS.EMERGENCY_UNLOCKED
+        ]
+      },
       deviceEnrollmentStatus: {
         $in: [ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED, ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED]
       }
@@ -1444,7 +1496,14 @@ const issueReleaseCommandsForStudentsSafe = async (studentIds = [], actorUser) =
   if (!Array.isArray(studentIds) || studentIds.length === 0 || !actorUser) return [];
   const deposits = await MobileDeposit.find({
     studentId: { $in: studentIds },
-    depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE, DEPOSIT_STATUS.EMERGENCY_UNLOCKED] },
+    depositStatus: {
+      $in: [
+        DEPOSIT_STATUS.DEPOSITED,
+        DEPOSIT_STATUS.PENDING_RELEASE,
+        DEPOSIT_STATUS.PENDING_LOCK,
+        DEPOSIT_STATUS.EMERGENCY_UNLOCKED
+      ]
+    },
     deviceEnrollmentStatus: {
       $in: [ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED, ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED]
     }
@@ -1479,6 +1538,7 @@ module.exports = {
   getOfflineUnlockPin,
   unlockViaOfflinePin,
   reportTamperEvent,
+  issueCommandForStudent,
   issueReleaseCommandsForStudentsSafe,
   reconcileExpiredEmergencyUnlocks
 };

@@ -23,8 +23,12 @@ const {
 const {
   depositMobile,
   getStudentDepositStatus,
-  releaseAllDevices
+  releaseAllDevices,
+  issueCommandForStudent
 } = require('../controllers/mobileDepositController');
+const MobileDeposit = require('../models/MobileDeposit');
+const MobileDepositCommand = require('../models/MobileDepositCommand');
+const MobileDepositLogs = require('../models/MobileDepositLogs');
 
 const makeMockRes = () => {
   const state = { statusCode: 200, body: null };
@@ -321,5 +325,58 @@ describe('Phase 1: Mobile Deposit & Remote Release Backend', () => {
       }),
       true
     );
+  });
+
+  it('allows RELEASE/Unlock when depositStatus is PENDING_LOCK and cancels opposite queued LOCK commands', async () => {
+    const origFindDeposit = MobileDeposit.findOne;
+    const origUpdateCmds = MobileDepositCommand.updateMany;
+    const origFindCmd = MobileDepositCommand.findOne;
+    const origCreateCmd = MobileDepositCommand.create;
+    const origCreateLog = MobileDepositLogs.create;
+
+    let cancelledFilter = null;
+    const fakeDeposit = {
+      studentId: '65f0a1b2c3d4e5f60718293a',
+      mentorId: '65f0a1b2c3d4e5f607182999',
+      deviceId: 'android-pending-lock-01',
+      deviceEnrollmentStatus: ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED,
+      depositStatus: DEPOSIT_STATUS.PENDING_LOCK,
+      isKioskLocked: false,
+      fcmToken: '',
+      async save() { return this; }
+    };
+
+    try {
+      MobileDeposit.findOne = async () => fakeDeposit;
+      MobileDepositCommand.updateMany = async (filter) => {
+        cancelledFilter = filter;
+        return { modifiedCount: 1 };
+      };
+      MobileDepositCommand.findOne = async () => null;
+      MobileDepositCommand.create = async (spec) => ({
+        ...spec,
+        commandStatus: COMMAND_STATUS.PENDING,
+        async save() { return this; }
+      });
+      MobileDepositLogs.create = async () => ({});
+
+      const outcome = await issueCommandForStudent({
+        targetStudentId: fakeDeposit.studentId,
+        commandType: COMMAND_TYPE.RELEASE,
+        actorUser: { _id: '65f0a1b2c3d4e5f607182999', role: 'admin', name: 'Admin' }
+      });
+
+      assert.equal(outcome.ok, true);
+      assert.equal(cancelledFilter?.commandType, COMMAND_TYPE.LOCK);
+      assert.equal(outcome.command.commandType, COMMAND_TYPE.RELEASE);
+      assert.equal(fakeDeposit.depositStatus, DEPOSIT_STATUS.RELEASED);
+      assert.equal(fakeDeposit.isKioskLocked, false);
+    } finally {
+      MobileDeposit.findOne = origFindDeposit;
+      MobileDepositCommand.updateMany = origUpdateCmds;
+      MobileDepositCommand.findOne = origFindCmd;
+      MobileDepositCommand.create = origCreateCmd;
+      MobileDepositLogs.create = origCreateLog;
+    }
   });
 });

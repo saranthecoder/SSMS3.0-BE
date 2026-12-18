@@ -6,7 +6,10 @@ const Leave = require('../models/Leave');
 const Attendance = require('../models/Attendance');
 const CheckInAccess = require('../models/CheckInAccess');
 const DailyWorkload = require('../models/DailyWorkload');
+const MobileDeposit = require('../models/MobileDeposit');
+const MobileDepositCommand = require('../models/MobileDepositCommand');
 const Cluster = require('../models/Cluster');
+const { ACTIVE_COMMAND_STATUSES } = require('../utils/mobileDepositHelper');
 const User = require('../models/User');
 const socketHandlers = require('../sockets/socketHandlers');
 const { getISTDateStr } = require('../utils/checkinEligibility');
@@ -1787,7 +1790,7 @@ const getMyMobileCollectionStatus = async (req, res) => {
     }
     const historyLimit = Math.min(365, Math.max(1, Number(rawLimit) || 60));
 
-    const [session, record, checkInAccess, history, clusters, batchMeta] = await Promise.all([
+    const [session, record, checkInAccess, history, clusters, batchMeta, kioskDeposit, pendingCommands] = await Promise.all([
       MobileCollectionSession.findOne({ batchId, dateStr })
         .select('dateStr sessionCode isActive isEnforced autoEnableCheckInOnConfirm note createdAt qrRotatedAt')
         .lean(),
@@ -1809,7 +1812,17 @@ const getMyMobileCollectionStatus = async (req, res) => {
         .populate('depositCycles.releasedBy', 'name role')
         .lean(),
       Cluster.find({ batchId, isDeleted: false }).select('_id name workloadType').lean(),
-      Batch.findById(batchId).select('onsiteAllocated wfhAllocated festivalDates').lean()
+      Batch.findById(batchId).select('onsiteAllocated wfhAllocated festivalDates').lean(),
+      MobileDeposit.findOne({ studentId: req.user._id })
+        .select('deviceId depositStatus isKioskLocked emergencyUnlockUntil emergencyPinEpoch')
+        .lean(),
+      MobileDepositCommand.find({
+        studentId: req.user._id,
+        commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
+        expiresAt: { $gt: new Date() }
+      })
+        .sort({ createdAt: 1 })
+        .lean()
     ]);
 
     let resolvedAccessMode = checkInAccess?.accessType || null;
@@ -1862,6 +1875,8 @@ const getMyMobileCollectionStatus = async (req, res) => {
       },
       session: session || null,
       record: record || null,
+      kioskDeposit: kioskDeposit || null,
+      pendingCommands: pendingCommands || [],
       accessType: resolvedAccessMode,
       restriction,
       history
