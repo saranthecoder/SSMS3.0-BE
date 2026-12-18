@@ -1269,8 +1269,15 @@ const confirmPhysicalDeposit = async (req, res) => {
         const nextCycleNumber = prevStatus === MOBILE_STATUS.DEPOSITED
           ? Math.max(1, Number(rec.depositCount || 1))
           : (Number(rec.depositCount || 0)) + 1;
-        // Grant On-Site Check-In access ONLY for the morning initial deposit (Cycle 1), never on 2nd+ re-deposits
-        const shouldGrantInitialCheckIn = !rec.initialCheckInGranted && nextCycleNumber === 1;
+        const existingAccess = await CheckInAccess.findOne({
+          studentId: rec.studentId,
+          batchId: rec.batchId,
+          dateStr: rec.dateStr
+        })
+          .select('accessType')
+          .lean();
+        // Always ensure initial On-Site Check-In access exists if missing (and never break Hold continuation)
+        const shouldGrantInitialCheckIn = !rec.initialCheckInGranted || !existingAccess || existingAccess.accessType !== 'on-site';
         const isWalkUpAfterBreak = prevStatus === MOBILE_STATUS.RELEASED_FOR_BREAK;
         const cycleScannedAt = isWalkUpAfterBreak ? null : (rec.scannedAt || null);
 
@@ -1306,21 +1313,27 @@ const confirmPhysicalDeposit = async (req, res) => {
             rec.initialCheckInGranted = true;
             initialCheckInGrantedCount += 1;
           }
-        } else {
+        }
+        if (!checkInRes.enabled && nextCycleNumber >= 2) {
           if (prevStatus !== MOBILE_STATUS.DEPOSITED) {
             redepositCount += 1;
           }
           checkInRes = {
             enabled: false,
             continuedExisting: true,
-            reason: `Round #${nextCycleNumber} re-deposit: continuing existing On-Site workload without issuing another check-in.`
+            reason: `Round #${nextCycleNumber} re-deposit: continuing existing On-Site workload from hold/pause.`
           };
         }
 
-        // Automatically resume held On-Site Attendance timer from exact paused duration
+        // Automatically resume held On-Site Attendance timer from exact paused duration (Hold continuation)
         const attDoc = await Attendance.findOne({ studentId: rec.studentId, dateStr: rec.dateStr });
+        const hasPriorTimerSession = Boolean(
+          shouldResumeTimer ||
+          attDoc?.checkInTime ||
+          Number(attDoc?.onsiteDurationSeconds || 0) > 0
+        );
         if (attDoc && attDoc.accessType !== 'wfh' && (shouldResumeTimer || attDoc.isOnHold)) {
-          if (shouldResumeTimer && !attDoc.isActive) {
+          if (!attDoc.isActive && hasPriorTimerSession) {
             const resObj = resumeHeldAttendanceTimer(attDoc, { now });
             timerResumedNow = Boolean(resObj.resumed);
             if (timerResumedNow) resumedTimerCount += 1;
@@ -2116,6 +2129,7 @@ const scanQrByRollNumber = async (req, res) => {
 };
 
 module.exports = {
+  enableDailyCheckInForClearedStudent,
   generateDailySession,
   getLiveSessionDashboard,
   updateSessionSettings,

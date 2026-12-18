@@ -1034,6 +1034,148 @@ const releaseAllDevices = async (req, res) => {
   }
 };
 
+// @desc    Mentor/Admin bulk lock selected (or all) batch students' devices & grant/resume Check-In
+// @route   POST /api/mobile-deposit/lock-bulk
+// @access  Private (Mentor for batch OR Admin)
+const bulkLockBatchDevices = async (req, res) => {
+  try {
+    const { batchId, studentIds = [] } = req.body || {};
+    if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
+      return res.status(400).json({ message: 'Valid batchId is required.' });
+    }
+    const batch = await Batch.findById(batchId).select('_id mentorId mentors').lean();
+    if (!batch || !isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to lock devices in this batch.' });
+    }
+
+    let targetIds = Array.isArray(studentIds)
+      ? [...new Set(studentIds.map(String).filter(id => mongoose.Types.ObjectId.isValid(id)))]
+      : [];
+
+    if (targetIds.length === 0) {
+      const enrollments = await Enrollment.find({ batchId, status: 'approved' }).select('studentId').lean();
+      targetIds = [...new Set(enrollments.map(e => String(e.studentId)).filter(Boolean))];
+    }
+
+    if (targetIds.length === 0) {
+      return res.status(200).json({
+        message: 'No target students found to lock.',
+        lockedCount: 0,
+        kioskSentCount: 0,
+        initialCheckInCount: 0,
+        resumedTimerCount: 0
+      });
+    }
+
+    let lockedCount = 0;
+    let kioskSentCount = 0;
+    let initialCheckInCount = 0;
+    let resumedTimerCount = 0;
+
+    for (const sId of targetIds) {
+      try {
+        const outcome = await issueCommandForStudent({
+          targetStudentId: sId,
+          commandType: COMMAND_TYPE.LOCK,
+          actorUser: req.user
+        });
+        if (outcome?.ok) kioskSentCount += 1;
+      } catch {}
+
+      try {
+        const syncRes = await resumeStudentCheckInForLock({
+          studentId: sId,
+          batchId,
+          actorUser: req.user,
+          reason: 'Bulk Lock by Staff — Initial Check-In & Hold continuation applied'
+        });
+        lockedCount += 1;
+        if (syncRes?.initialGranted) initialCheckInCount += 1;
+        if (syncRes?.resumed) resumedTimerCount += 1;
+      } catch {}
+    }
+
+    res.status(200).json({
+      message: `Locked ${lockedCount} student(s) (${kioskSentCount} remote phone lock(s) queued, ${initialCheckInCount} initial Check-In(s) granted, ${resumedTimerCount} timer(s) resumed).`,
+      lockedCount,
+      kioskSentCount,
+      initialCheckInCount,
+      resumedTimerCount
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Mentor/Admin bulk unlock selected (or all) batch students' devices & place Check-In on Hold
+// @route   POST /api/mobile-deposit/release-bulk
+// @access  Private (Mentor for batch OR Admin)
+const bulkReleaseBatchDevices = async (req, res) => {
+  try {
+    const { batchId, studentIds = [] } = req.body || {};
+    if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
+      return res.status(400).json({ message: 'Valid batchId is required.' });
+    }
+    const batch = await Batch.findById(batchId).select('_id mentorId mentors').lean();
+    if (!batch || !isBatchMentorOrAdmin(req.user, batch)) {
+      return res.status(403).json({ message: 'Not authorized to unlock devices in this batch.' });
+    }
+
+    let targetIds = Array.isArray(studentIds)
+      ? [...new Set(studentIds.map(String).filter(id => mongoose.Types.ObjectId.isValid(id)))]
+      : [];
+
+    if (targetIds.length === 0) {
+      const enrollments = await Enrollment.find({ batchId, status: 'approved' }).select('studentId').lean();
+      targetIds = [...new Set(enrollments.map(e => String(e.studentId)).filter(Boolean))];
+    }
+
+    if (targetIds.length === 0) {
+      return res.status(200).json({
+        message: 'No target students found to unlock.',
+        unlockedCount: 0,
+        kioskReleasedCount: 0,
+        pausedTimerCount: 0
+      });
+    }
+
+    let unlockedCount = 0;
+    let kioskReleasedCount = 0;
+    let pausedTimerCount = 0;
+
+    for (const sId of targetIds) {
+      try {
+        const outcome = await issueCommandForStudent({
+          targetStudentId: sId,
+          commandType: COMMAND_TYPE.RELEASE,
+          actorUser: req.user
+        });
+        if (outcome?.ok) kioskReleasedCount += 1;
+      } catch {}
+
+      try {
+        const holdRes = await holdStudentCheckInForUnlock({
+          studentId: sId,
+          batchId,
+          actorUser: req.user,
+          reason: 'Bulk Unlock by Staff — On-Site Check-In placed on Hold'
+        });
+        unlockedCount += 1;
+        if (holdRes?.pausedTimer) pausedTimerCount += 1;
+      } catch {}
+    }
+
+    res.status(200).json({
+      message: `Unlocked ${unlockedCount} student(s) (${kioskReleasedCount} remote phone unlock(s) sent, ${pausedTimerCount} active timer(s) paused on Hold).`,
+      unlockedCount,
+      kioskReleasedCount,
+      pausedTimerCount
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 // @desc    Mentor/Admin issues remote LOCK command for an enrolled device & resumes held Check-In
 // @route   POST /api/mobile-deposit/lock/:studentId
 // @access  Private (Mentor for assigned student OR Admin)
@@ -1534,6 +1676,8 @@ module.exports = {
   releaseStudentDevice,
   releaseAllDevices,
   lockStudentDevice,
+  bulkLockBatchDevices,
+  bulkReleaseBatchDevices,
   acknowledgeDeviceCommand,
   getOfflineUnlockPin,
   unlockViaOfflinePin,

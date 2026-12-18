@@ -9,6 +9,8 @@ const {
   releaseStudentDevice,
   releaseAllDevices,
   lockStudentDevice,
+  bulkLockBatchDevices,
+  bulkReleaseBatchDevices,
   acknowledgeDeviceCommand,
   getOfflineUnlockPin,
   unlockViaOfflinePin,
@@ -26,6 +28,8 @@ router.get('/status/:studentId', protect, getStudentDepositStatus);
 router.get('/all', protect, mentorOrAdmin, getAllDeposits);
 router.post('/release/:studentId', protect, mentorOrAdmin, releaseStudentDevice);
 router.post('/release-all', protect, admin, releaseAllDevices);
+router.post('/release-bulk', protect, mentorOrAdmin, bulkReleaseBatchDevices);
+router.post('/lock-bulk', protect, mentorOrAdmin, bulkLockBatchDevices);
 router.post('/device-acknowledgement', protect, acknowledgeDeviceCommand);
 router.post('/lock/:studentId', protect, mentorOrAdmin, lockStudentDevice);
 router.get('/offline-pin/:studentId', protect, mentorOrAdmin, getOfflineUnlockPin);

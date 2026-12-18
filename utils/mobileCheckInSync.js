@@ -1,5 +1,7 @@
 const Attendance = require('../models/Attendance');
+const CheckInAccess = require('../models/CheckInAccess');
 const MobileCollectionRecord = require('../models/MobileCollectionRecord');
+const MobileCollectionSession = require('../models/MobileCollectionSession');
 const { getISTDateStr } = require('./checkinEligibility');
 const {
   MOBILE_STATUS,
@@ -113,7 +115,7 @@ const resumeStudentCheckInForLock = async ({
   reason = 'Mobile locked — On-Site Check-In resumed',
   now = new Date()
 } = {}) => {
-  if (!studentId) return { resumed: false };
+  if (!studentId) return { resumed: false, initialGranted: false };
   const dateStr = getISTDateStr(now);
   const attDoc = await Attendance.findOne({ studentId, dateStr });
 
@@ -124,10 +126,38 @@ const resumeStudentCheckInForLock = async ({
 
   if (!resolvedBatchId && rec) resolvedBatchId = rec.batchId;
 
-  const shouldResumeTimer = Boolean(rec?.checkInHoldWasActive || attDoc?.isOnHold);
+  // Ensure initial On-Site Check-In access exists whenever mobile is confirmed/locked (respects Leave & WFH)
+  let initialGranted = false;
+  if (resolvedBatchId) {
+    const existingAccess = await CheckInAccess.findOne({ studentId, batchId: resolvedBatchId, dateStr })
+      .select('accessType')
+      .lean();
+    if (!existingAccess || existingAccess.accessType !== 'on-site') {
+      try {
+        const { enableDailyCheckInForClearedStudent } = require('../controllers/mobileCollectionController');
+        if (typeof enableDailyCheckInForClearedStudent === 'function') {
+          const session = await MobileCollectionSession.findOne({ batchId: resolvedBatchId, dateStr }).lean();
+          const grantRes = await enableDailyCheckInForClearedStudent({
+            studentId,
+            batchId: resolvedBatchId,
+            dateStr,
+            actorUser,
+            session
+          });
+          initialGranted = Boolean(grantRes?.enabled);
+        }
+      } catch {}
+    }
+  }
+
+  const hasPriorTimerSession = Boolean(
+    rec?.checkInHoldWasActive ||
+    attDoc?.checkInTime ||
+    Number(attDoc?.onsiteDurationSeconds || 0) > 0
+  );
   let timerResumed = false;
-  if (attDoc && attDoc.accessType !== 'wfh' && shouldResumeTimer) {
-    if (!attDoc.isActive) {
+  if (attDoc && attDoc.accessType !== 'wfh' && (rec?.checkInHoldWasActive || attDoc.isOnHold)) {
+    if (!attDoc.isActive && hasPriorTimerSession) {
       const resObj = resumeHeldAttendanceTimer(attDoc, { now });
       timerResumed = Boolean(resObj.resumed);
     } else if (attDoc.isOnHold) {
@@ -139,7 +169,37 @@ const resumeStudentCheckInForLock = async ({
     invalidateAnalyticsSafe(studentId);
   }
 
-  if (rec) {
+  if (!rec && resolvedBatchId) {
+    rec = await MobileCollectionRecord.create({
+      studentId,
+      batchId: resolvedBatchId,
+      dateStr,
+      status: MOBILE_STATUS.DEPOSITED,
+      confirmedAt: now,
+      confirmedBy: actorUser?._id || null,
+      initialConfirmedAt: now,
+      initialCheckInGranted: initialGranted,
+      depositCount: 1,
+      checkInOnHold: false,
+      depositCycles: [{
+        cycleNumber: 1,
+        scannedAt: null,
+        confirmedAt: now,
+        confirmedBy: actorUser?._id || null,
+        checkInGranted: initialGranted
+      }],
+      auditLogs: [{
+        action: initialGranted ? 'PHYSICAL_DEPOSIT_CONFIRMED' : 'PHYSICAL_DEPOSIT_LOCKED',
+        fromStatus: 'not_scanned',
+        toStatus: MOBILE_STATUS.DEPOSITED,
+        actorId: actorUser?._id || studentId,
+        actorName: actorUser?.name || actorUser?.role || 'Staff',
+        actorRole: actorUser?.role || 'mentor',
+        note: reason,
+        timestamp: now
+      }]
+    });
+  } else if (rec) {
     const prevStatus = rec.status;
     const nextCycle = prevStatus === MOBILE_STATUS.DEPOSITED
       ? Math.max(1, Number(rec.depositCount || 1))
@@ -155,6 +215,7 @@ const resumeStudentCheckInForLock = async ({
     rec.checkInHoldBy = null;
     rec.checkInHoldReason = '';
     rec.checkInHoldWasActive = false;
+    if (initialGranted) rec.initialCheckInGranted = true;
     if (!rec.initialConfirmedAt) rec.initialConfirmedAt = now;
     if (prevStatus !== MOBILE_STATUS.DEPOSITED) {
       rec.depositCycles.push({
@@ -163,7 +224,7 @@ const resumeStudentCheckInForLock = async ({
         confirmedAt: now,
         confirmedBy: actorUser?._id || null,
         deviceTag: rec.deviceTag || '',
-        checkInGranted: Boolean(rec.initialCheckInGranted)
+        checkInGranted: Boolean(initialGranted || rec.initialCheckInGranted)
       });
     }
     rec.auditLogs.push({
@@ -187,7 +248,7 @@ const resumeStudentCheckInForLock = async ({
     checkInOnHold: false
   });
 
-  return { resumed: timerResumed };
+  return { resumed: timerResumed, initialGranted };
 };
 
 module.exports = {

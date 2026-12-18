@@ -24,11 +24,18 @@ const {
   depositMobile,
   getStudentDepositStatus,
   releaseAllDevices,
-  issueCommandForStudent
+  issueCommandForStudent,
+  bulkLockBatchDevices,
+  bulkReleaseBatchDevices
 } = require('../controllers/mobileDepositController');
 const MobileDeposit = require('../models/MobileDeposit');
 const MobileDepositCommand = require('../models/MobileDepositCommand');
 const MobileDepositLogs = require('../models/MobileDepositLogs');
+const Batch = require('../models/Batch');
+const Attendance = require('../models/Attendance');
+const CheckInAccess = require('../models/CheckInAccess');
+const MobileCollectionRecord = require('../models/MobileCollectionRecord');
+const MobileCollectionSession = require('../models/MobileCollectionSession');
 
 const makeMockRes = () => {
   const state = { statusCode: 200, body: null };
@@ -377,6 +384,119 @@ describe('Phase 1: Mobile Deposit & Remote Release Backend', () => {
       MobileDepositCommand.findOne = origFindCmd;
       MobileDepositCommand.create = origCreateCmd;
       MobileDepositLogs.create = origCreateLog;
+    }
+  });
+
+  it('supports bulk Lock & Unlock with automatic initial Check-In grant, Hold pause, and Hold continuation', async () => {
+    const origBatchFindById = Batch.findById;
+    const origFindDeposit = MobileDeposit.findOne;
+    const origUpdateCmds = MobileDepositCommand.updateMany;
+    const origFindCmd = MobileDepositCommand.findOne;
+    const origCreateCmd = MobileDepositCommand.create;
+    const origCreateLog = MobileDepositLogs.create;
+    const origAttFindOne = Attendance.findOne;
+    const origAccessFindOne = CheckInAccess.findOne;
+    const origRecFindOne = MobileCollectionRecord.findOne;
+    const origRecCreate = MobileCollectionRecord.create;
+    const origSessFindOne = MobileCollectionSession.findOne;
+
+    const batchId = '65f0a1b2c3d4e5f607182900';
+    const studentId = '65f0a1b2c3d4e5f60718293a';
+    const mentorId = '65f0a1b2c3d4e5f607182999';
+
+    let createdRecordDoc = null;
+    const fakeDeposit = {
+      studentId,
+      mentorId,
+      batchId,
+      deviceId: 'android-bulk-01',
+      deviceEnrollmentStatus: ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED,
+      depositStatus: DEPOSIT_STATUS.DEPOSITED,
+      isKioskLocked: true,
+      fcmToken: '',
+      async save() { return this; }
+    };
+    const fakeAtt = {
+      studentId,
+      batchId,
+      accessType: 'on-site',
+      isActive: false,
+      isOnHold: true,
+      checkInTime: new Date('2026-12-18T03:30:00.000Z'),
+      lastCheckInTime: new Date('2026-12-18T03:30:00.000Z'),
+      onsiteDurationSeconds: 3600,
+      sessionDurationSeconds: 3600,
+      status: 'In Progress',
+      async save() { return this; }
+    };
+
+    try {
+      Batch.findById = () => ({ select: () => ({ lean: async () => ({ _id: batchId, mentorId, mentors: [mentorId] }) }) });
+      MobileDeposit.findOne = async () => fakeDeposit;
+      MobileDepositCommand.updateMany = async () => ({ modifiedCount: 0 });
+      MobileDepositCommand.findOne = async () => null;
+      MobileDepositCommand.create = async (spec) => ({
+        ...spec,
+        commandStatus: COMMAND_STATUS.PENDING,
+        async save() { return this; }
+      });
+      MobileDepositLogs.create = async () => ({});
+      Attendance.findOne = async () => fakeAtt;
+      CheckInAccess.findOne = () => ({ select: () => ({ lean: async () => ({ accessType: 'on-site' }) }) });
+      MobileCollectionSession.findOne = () => ({ lean: async () => null });
+      MobileCollectionRecord.findOne = async () => createdRecordDoc;
+      MobileCollectionRecord.create = async (doc) => {
+        createdRecordDoc = {
+          ...doc,
+          depositCycles: doc.depositCycles || [],
+          auditLogs: doc.auditLogs || [],
+          async save() { return this; }
+        };
+        return createdRecordDoc;
+      };
+
+      const lockRes = makeMockRes();
+      await bulkLockBatchDevices(
+        {
+          user: { _id: mentorId, role: 'mentor', name: 'Mentor' },
+          body: { batchId, studentIds: [studentId] }
+        },
+        lockRes
+      );
+      assert.equal(lockRes.state.statusCode, 200);
+      assert.equal(lockRes.state.body.lockedCount, 1);
+      assert.equal(lockRes.state.body.kioskSentCount, 1);
+      assert.equal(lockRes.state.body.resumedTimerCount, 1);
+      assert.equal(fakeAtt.isActive, true);
+      assert.equal(fakeAtt.isOnHold, false);
+      assert.equal(fakeDeposit.depositStatus, DEPOSIT_STATUS.PENDING_LOCK);
+
+      const unlockRes = makeMockRes();
+      await bulkReleaseBatchDevices(
+        {
+          user: { _id: mentorId, role: 'mentor', name: 'Mentor' },
+          body: { batchId, studentIds: [studentId] }
+        },
+        unlockRes
+      );
+      assert.equal(unlockRes.state.statusCode, 200);
+      assert.equal(unlockRes.state.body.unlockedCount, 1);
+      assert.equal(unlockRes.state.body.kioskReleasedCount, 1);
+      assert.equal(unlockRes.state.body.pausedTimerCount, 1);
+      assert.equal(fakeAtt.isOnHold, true);
+      assert.equal(fakeAtt.isActive, false);
+    } finally {
+      Batch.findById = origBatchFindById;
+      MobileDeposit.findOne = origFindDeposit;
+      MobileDepositCommand.updateMany = origUpdateCmds;
+      MobileDepositCommand.findOne = origFindCmd;
+      MobileDepositCommand.create = origCreateCmd;
+      MobileDepositLogs.create = origCreateLog;
+      Attendance.findOne = origAttFindOne;
+      CheckInAccess.findOne = origAccessFindOne;
+      MobileCollectionRecord.findOne = origRecFindOne;
+      MobileCollectionRecord.create = origRecCreate;
+      MobileCollectionSession.findOne = origSessFindOne;
     }
   });
 });
