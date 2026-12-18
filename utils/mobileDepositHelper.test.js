@@ -314,14 +314,14 @@ describe('Phase 1: Mobile Deposit & Remote Release Backend', () => {
     assert.deepEqual(windowList.map(x => x.epoch), [0, 1, 2, 3]);
     assert.equal(windowList[0].digest, digest);
 
-    // Default 1-hour offline emergency PIN (06102004) always validates cleanly
-    assert.equal(DEFAULT_OFFLINE_EMERGENCY_PIN, '06102004');
+    // Default 1-hour offline emergency PIN (06102003) always validates cleanly
+    assert.equal(DEFAULT_OFFLINE_EMERGENCY_PIN, '06102003');
     assert.equal(
       verifyOfflineUnlockPin({
         studentId: '65f0a1b2c3d4e5f60718293a',
         deviceId: 'android-personal-01',
         dateStr: '2026-12-18',
-        enteredPin: '06102004'
+        enteredPin: '06102003'
       }),
       true
     );
