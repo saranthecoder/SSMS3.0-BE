@@ -35,6 +35,13 @@ const {
   resumeStudentCheckInForLock
 } = require('../utils/mobileCheckInSync');
 
+const STAFF_ACTION_PIN = '0610';
+
+const isInvalidProvidedStaffPin = (body = {}) => {
+  if (!body || body.pin === undefined || body.pin === null || body.pin === '') return false;
+  return String(body.pin).trim() !== STAFF_ACTION_PIN;
+};
+
 const buildOfflinePinMetadata = ({ studentId, deviceId, pinEpoch = 0, now = new Date() }) => {
   const dateStr = getISTDateStr(now);
   const activeEpoch = Math.max(0, Number(pinEpoch) || 0);
@@ -932,6 +939,9 @@ const issueCommandForStudent = async ({
 // @access  Private (Mentor for assigned student OR Admin)
 const releaseStudentDevice = async (req, res) => {
   try {
+    if (isInvalidProvidedStaffPin(req.body)) {
+      return res.status(403).json({ message: 'Invalid confirmation PIN.' });
+    }
     const { studentId } = req.params;
     if (!mongoose.Types.ObjectId.isValid(studentId)) {
       return res.status(400).json({ message: 'Invalid studentId.' });
@@ -1062,6 +1072,9 @@ const releaseAllDevices = async (req, res) => {
 // @access  Private (Mentor for batch OR Admin)
 const bulkLockBatchDevices = async (req, res) => {
   try {
+    if (isInvalidProvidedStaffPin(req.body)) {
+      return res.status(403).json({ message: 'Invalid confirmation PIN.' });
+    }
     const { batchId, studentIds = [] } = req.body || {};
     if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
       return res.status(400).json({ message: 'Valid batchId is required.' });
@@ -1136,6 +1149,9 @@ const bulkLockBatchDevices = async (req, res) => {
 // @access  Private (Mentor for batch OR Admin)
 const bulkReleaseBatchDevices = async (req, res) => {
   try {
+    if (isInvalidProvidedStaffPin(req.body)) {
+      return res.status(403).json({ message: 'Invalid confirmation PIN.' });
+    }
     const { batchId, studentIds = [] } = req.body || {};
     if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
       return res.status(400).json({ message: 'Valid batchId is required.' });
@@ -1205,6 +1221,9 @@ const bulkReleaseBatchDevices = async (req, res) => {
 // @access  Private (Mentor for assigned student OR Admin)
 const lockStudentDevice = async (req, res) => {
   try {
+    if (isInvalidProvidedStaffPin(req.body)) {
+      return res.status(403).json({ message: 'Invalid confirmation PIN.' });
+    }
     const { studentId } = req.params;
     if (!mongoose.Types.ObjectId.isValid(studentId)) {
       return res.status(400).json({ message: 'Invalid studentId.' });
@@ -1694,6 +1713,35 @@ const issueReleaseCommandsForStudentsSafe = async (studentIds = [], actorUser) =
   return issued;
 };
 
+/**
+ * Helper called by mobileCollectionController when staff confirms physical deposit
+ * so any enrolled SRSMS Android kiosk device for those students automatically receives LOCK.
+ */
+const issueLockCommandsForStudentsSafe = async (studentIds = [], actorUser) => {
+  if (!Array.isArray(studentIds) || studentIds.length === 0 || !actorUser) return [];
+  const deposits = await MobileDeposit.find({
+    studentId: { $in: studentIds },
+    deviceEnrollmentStatus: {
+      $in: [ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED, ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED]
+    }
+  })
+    .select('studentId')
+    .lean();
+
+  const issued = [];
+  for (const d of deposits) {
+    try {
+      const outcome = await issueCommandForStudent({
+        targetStudentId: d.studentId,
+        commandType: COMMAND_TYPE.LOCK,
+        actorUser
+      });
+      if (outcome.ok) issued.push(d.studentId);
+    } catch {}
+  }
+  return issued;
+};
+
 module.exports = {
   getStudentMobileContext,
   syncStudentDevice,
@@ -1710,6 +1758,7 @@ module.exports = {
   unlockViaOfflinePin,
   reportTamperEvent,
   issueCommandForStudent,
+  issueLockCommandsForStudentsSafe,
   issueReleaseCommandsForStudentsSafe,
   reconcileExpiredEmergencyUnlocks
 };

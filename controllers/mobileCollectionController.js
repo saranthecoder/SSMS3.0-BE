@@ -1198,7 +1198,10 @@ const confirmPhysicalDeposit = async (req, res) => {
       return res.status(403).json({ message: 'Unauthorized: Only Mentor or Admin can confirm physical mobile submission.' });
     }
 
-    const { recordId, batchId: reqBatchId, studentId, studentIds, deviceTag, note } = req.body;
+    const { recordId, batchId: reqBatchId, studentId, studentIds, deviceTag, note, pin } = req.body;
+    if (pin !== undefined && pin !== null && pin !== '' && String(pin).trim() !== '0610') {
+      return res.status(403).json({ message: 'Invalid confirmation PIN.' });
+    }
     const dateStr = getISTDateStr();
     const actor = getActorSnapshot(req.user, req);
     const now = new Date();
@@ -1415,6 +1418,10 @@ const confirmPhysicalDeposit = async (req, res) => {
       holdChanged: true,
       timerResumed: resumedTimerCount > 0
     });
+    try {
+      const { issueLockCommandsForStudentsSafe } = require('./mobileDepositController');
+      await issueLockCommandsForStudentsSafe(affectedStudentIds, req.user);
+    } catch {}
 
     const summaryParts = [];
     if (initialCheckInGrantedCount > 0) summaryParts.push(`${initialCheckInGrantedCount} initial On-Site check-in(s) enabled`);
@@ -1531,11 +1538,16 @@ const markMobilesReturned = async (req, res) => {
       mode = 'final_return', // 'lunch_break' | 'final_return'
       releaseAllDeposited = false,
       holdCheckIn = false,
-      note
+      note,
+      pin
     } = req.body;
 
+    if (pin !== undefined && pin !== null && pin !== '' && String(pin).trim() !== '0610') {
+      return res.status(403).json({ message: 'Invalid confirmation PIN.' });
+    }
+
     const isLunchRelease = mode === 'lunch_break';
-    const shouldHoldCheckIn = Boolean(holdCheckIn);
+    const shouldHoldCheckIn = Boolean(holdCheckIn || isLunchRelease);
     const dateStr = getISTDateStr();
 
     let records = [];
