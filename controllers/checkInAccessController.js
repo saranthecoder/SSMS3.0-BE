@@ -1311,7 +1311,7 @@ const getMyStatus = async (req, res) => {
     if (mobBatchId) {
       const [mobSession, mobRecord] = await Promise.all([
         MobileCollectionSession.findOne({ batchId: mobBatchId, dateStr }).select('sessionCode isActive isEnforced autoEnableCheckInOnConfirm qrRotatedAt').lean(),
-        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: mobBatchId, dateStr }).select('status scannedAt confirmedAt returnedAt depositCount initialCheckInGranted notBroughtReason notBroughtRequestedAt adminReviewNote deviceTag').lean()
+        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: mobBatchId, dateStr }).select('status scannedAt confirmedAt returnedAt depositCount initialCheckInGranted checkInOnHold checkInHoldAt checkInHoldReason notBroughtReason notBroughtRequestedAt adminReviewNote deviceTag').lean()
       ]);
       const resolvedMobAccessType = primaryGrant?.accessType || ((!effectiveDw.onsiteAllocated && effectiveDw.wfhAllocated) ? 'wfh' : 'on-site');
       const gate = evaluateMobileCheckInRestriction({
@@ -1328,6 +1328,9 @@ const getMyStatus = async (req, res) => {
         batchId: mobBatchId,
         status: mobRecord?.status || (gate.enforced ? 'not_submitted' : 'none'),
         checkInBlocked: Boolean(gate.enforced && !gate.allowed),
+        checkInOnHold: Boolean(mobRecord?.checkInOnHold || gate.onHold),
+        checkInHoldAt: mobRecord?.checkInHoldAt || null,
+        checkInHoldReason: mobRecord?.checkInHoldReason || '',
         depositCount: Number(mobRecord?.depositCount || 0),
         initialCheckInGranted: Boolean(mobRecord?.initialCheckInGranted || gate.initialCleared),
         message: gate.message || '',

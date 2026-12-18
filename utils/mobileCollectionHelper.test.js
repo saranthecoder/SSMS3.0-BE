@@ -10,7 +10,9 @@ const {
   rotateSessionNonceIfDue,
   canStudentScanQr,
   evaluateMobileCheckInRestriction,
-  computeMobileCollectionCounts
+  computeMobileCollectionCounts,
+  applyCheckInHoldToAttendance,
+  resumeHeldAttendanceTimer
 } = require('./mobileCollectionHelper');
 const {
   confirmPhysicalDeposit,
@@ -397,5 +399,73 @@ describe('Daily Mobile Collection Helper & Security Suite', () => {
     const resAdmin = makeRes();
     await appSubmitMobile({ user: { role: 'admin' }, body: {} }, resAdmin);
     assert.equal(resAdmin.state.statusCode, 403);
+  });
+
+  it('puts On-Site Check-In & Attendance timer on Hold during mobile release and resumes cleanly on re-deposit', () => {
+    const startAt = new Date('2026-12-18T03:30:00.000Z'); // 09:00 IST
+    const holdAt = new Date('2026-12-18T07:00:00.000Z'); // 12:30 IST (+3.5h = 12600s)
+    const resumeAt = new Date('2026-12-18T08:00:00.000Z'); // 13:30 IST
+
+    const attDoc = {
+      accessType: 'on-site',
+      isActive: true,
+      isOnHold: false,
+      lastCheckInTime: startAt,
+      onsiteDurationSeconds: 0,
+      wfhDurationSeconds: 0,
+      sessionDurationSeconds: 0,
+      status: 'In Progress'
+    };
+
+    // 1. Release with Hold -> saves exact 12600s, pauses active timer, keeps 'In Progress'
+    const holdRes = applyCheckInHoldToAttendance(attDoc, { reason: 'Lunch Break Hold', now: holdAt });
+    assert.equal(holdRes.pausedActiveTimer, true);
+    assert.equal(holdRes.elapsedSec, 12600);
+    assert.equal(attDoc.onsiteDurationSeconds, 12600);
+    assert.equal(attDoc.sessionDurationSeconds, 12600);
+    assert.equal(attDoc.isActive, false);
+    assert.equal(attDoc.isOnHold, true);
+    assert.equal(attDoc.status, 'In Progress');
+
+    // 2. While held, On-Site Check-In gate must block manual check-in even though morning clearance was granted
+    const heldGate = evaluateMobileCheckInRestriction({
+      session: { isActive: true, isEnforced: true },
+      record: {
+        status: MOBILE_STATUS.RELEASED_FOR_BREAK,
+        initialCheckInGranted: true,
+        depositCount: 1,
+        checkInOnHold: true
+      },
+      accessType: 'on-site'
+    });
+    assert.equal(heldGate.allowed, false);
+    assert.equal(heldGate.onHold, true);
+    assert.equal(heldGate.code, 'MOBILE_CHECKIN_ON_HOLD');
+
+    // WFH remains unaffected
+    const wfhDuringHold = evaluateMobileCheckInRestriction({
+      session: { isActive: true, isEnforced: true },
+      record: { status: MOBILE_STATUS.RELEASED_FOR_BREAK, checkInOnHold: true },
+      accessType: 'wfh'
+    });
+    assert.equal(wfhDuringHold.allowed, true);
+
+    // 3. Student submits mobile again -> confirm re-deposit resumes timer from exact 12600s
+    const resumeRes = resumeHeldAttendanceTimer(attDoc, { now: resumeAt });
+    assert.equal(resumeRes.resumed, true);
+    assert.equal(resumeRes.onsiteDurationSeconds, 12600);
+    assert.equal(attDoc.isActive, true);
+    assert.equal(attDoc.isOnHold, false);
+    assert.equal(new Date(attDoc.lastCheckInTime).getTime(), resumeAt.getTime());
+
+    // 4. Dashboard counts track onHold cleanly
+    const counts = computeMobileCollectionCounts({
+      totalStudents: 3,
+      records: [
+        { status: MOBILE_STATUS.DEPOSITED, checkInOnHold: false },
+        { status: MOBILE_STATUS.RELEASED_FOR_BREAK, returnedAt: holdAt, checkInOnHold: true }
+      ]
+    });
+    assert.equal(counts.onHold, 1);
   });
 });

@@ -192,8 +192,8 @@ const evaluateAttendanceRecord = (record, additionalSeconds = 0) => {
     return record.status;
   }
 
-  // If still actively checked in, status remains 'In Progress'
-  if (record.isActive) {
+  // If still actively checked in or temporarily on Hold (e.g. mobile released for lunch), keep status 'In Progress'
+  if (record.isActive || record.isOnHold) {
     record.status = 'In Progress';
     return record.status;
   }
@@ -246,10 +246,10 @@ const autoCloseOldSessions = async (studentId) => {
   try {
     const todayStr = getISTDateStr();
 
-    // Find all active records from before today for this student
+    // Find all active or held records from before today for this student
     const activeRecords = await Attendance.find({
       studentId: studentId,
-      isActive: true,
+      $or: [{ isActive: true }, { isOnHold: true }],
       dateStr: { $lt: todayStr }
     });
 
@@ -258,15 +258,21 @@ const autoCloseOldSessions = async (studentId) => {
     }
 
     for (const record of activeRecords) {
-      const recordDate = new Date(record.dateStr);
-      const endOfDay = new Date(recordDate.getFullYear(), recordDate.getMonth(), recordDate.getDate(), 23, 59, 59);
-      const lastCheckIn = new Date(record.lastCheckInTime);
-      const checkoutTime = endOfDay > lastCheckIn ? endOfDay : lastCheckIn;
-      
-      const durationMs = checkoutTime.getTime() - lastCheckIn.getTime();
-      const elapsedSec = Math.max(0, Math.floor(durationMs / 1000));
-      record.checkOutTime = checkoutTime;
+      let elapsedSec = 0;
+      if (record.isActive && record.lastCheckInTime) {
+        const recordDate = new Date(record.dateStr);
+        const endOfDay = new Date(recordDate.getFullYear(), recordDate.getMonth(), recordDate.getDate(), 23, 59, 59);
+        const lastCheckIn = new Date(record.lastCheckInTime);
+        const checkoutTime = endOfDay > lastCheckIn ? endOfDay : lastCheckIn;
+
+        const durationMs = checkoutTime.getTime() - lastCheckIn.getTime();
+        elapsedSec = Math.max(0, Math.floor(durationMs / 1000));
+        record.checkOutTime = checkoutTime;
+      }
       record.isActive = false;
+      record.isOnHold = false;
+      record.holdReason = '';
+      record.holdStartedAt = null;
 
       evaluateAttendanceRecord(record, elapsedSec);
       await record.save();
@@ -437,7 +443,7 @@ const checkIn = async (req, res) => {
       const [mobBatch, mobSession, mobRecord] = await Promise.all([
         Batch.findById(checkBatchId).select('requireMobileCollection').lean(),
         MobileCollectionSession.findOne({ batchId: checkBatchId, dateStr }).select('isActive isEnforced').lean(),
-        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: checkBatchId, dateStr }).select('status scannedAt confirmedAt depositCount initialCheckInGranted returnedAt').lean()
+        MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: checkBatchId, dateStr }).select('status scannedAt confirmedAt depositCount initialCheckInGranted returnedAt checkInOnHold checkInHoldReason').lean()
       ]);
       const mobGate = evaluateMobileCheckInRestriction({
         batch: mobBatch,
@@ -528,6 +534,9 @@ const checkIn = async (req, res) => {
       }
       attendance.lastCheckInTime = Date.now();
       attendance.isActive = true;
+      attendance.isOnHold = false;
+      attendance.holdReason = '';
+      attendance.holdStartedAt = null;
       attendance.status = 'In Progress';
       attendance.manualOverride = false;
       attendance.accessType = access.accessType || 'on-site';
@@ -954,6 +963,9 @@ const getAttendanceSummary = async (req, res) => {
         firstCheckIn: log.checkInTime,
         lastCheckOut: log.checkOutTime,
         isActive: log.isActive,
+        isOnHold: Boolean(log.isOnHold && !log.isActive),
+        holdReason: log.holdReason || '',
+        holdStartedAt: log.holdStartedAt || null,
         isLeave: log.isLeave,
         leaveHours: log.leaveHours,
         requiredPresentHours: log.minRequiredHours || log.workHours || (log.accessType === 'wfh' ? effWfhMin : effOnsiteMin),
@@ -999,7 +1011,7 @@ const getMyAttendanceSummary = async (req, res) => {
     }
 
     const logs = await Attendance.find(query)
-      .select('dateStr clusterId clusterNameSnapshot sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated checkInTime lastCheckInTime checkOutTime isActive isLeave leaveHours status manualOverride accessType workHours minRequiredHours maxValidHours')
+      .select('dateStr clusterId clusterNameSnapshot sessionDurationSeconds onsiteDurationSeconds wfhDurationSeconds onsiteMinHours onsiteMaxHours wfhMinHours wfhMaxHours onsiteAllocated wfhAllocated checkInTime lastCheckInTime checkOutTime isActive isOnHold holdReason holdStartedAt isLeave leaveHours status manualOverride accessType workHours minRequiredHours maxValidHours')
       .sort({ dateStr: -1, createdAt: -1 })
       .lean();
     
@@ -1051,6 +1063,9 @@ const getMyAttendanceSummary = async (req, res) => {
         lastCheckInTime: log.lastCheckInTime,
         lastCheckOut: log.checkOutTime,
         isActive: log.isActive,
+        isOnHold: Boolean(log.isOnHold && !log.isActive),
+        holdReason: log.holdReason || '',
+        holdStartedAt: log.holdStartedAt || null,
         isLeave: log.isLeave,
         leaveHours: log.leaveHours,
         status: log.status,

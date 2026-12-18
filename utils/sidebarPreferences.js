@@ -2,6 +2,7 @@ const MAX_ARRAY_ITEMS = 60;
 const MAX_PATH_LEN = 120;
 const MAX_LABEL_LEN = 50;
 const MAX_SECTION_LEN = 40;
+const MAX_SECTIONS = 20;
 
 const normalizePathList = (arr, limit = MAX_ARRAY_ITEMS) => {
   if (!Array.isArray(arr)) return [];
@@ -20,8 +21,8 @@ const normalizePathList = (arr, limit = MAX_ARRAY_ITEMS) => {
 };
 
 /**
- * Normalizes persisted sidebar button customizations for Student and Mentor panels.
- * Drops invalid types, excess lengths, and conflicting pinned/hidden entries cleanly.
+ * Normalizes persisted sidebar button & section customizations for Student, Mentor, and Admin panels.
+ * Supports pins, hidden tabs, button renames, section renames, custom sections, cross-section shifts, and ordering.
  */
 const sanitizeSidebarPreferences = (raw) => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -46,11 +47,52 @@ const sanitizeSidebarPreferences = (raw) => {
     }
   }
 
+  const customSections = [];
+  if (Array.isArray(raw.customSections)) {
+    const seenCustom = new Set();
+    for (const secKey of raw.customSections) {
+      if (typeof secKey !== 'string') continue;
+      const cleanSec = secKey.trim().slice(0, MAX_SECTION_LEN);
+      if (!cleanSec || !cleanSec.startsWith('custom_') || seenCustom.has(cleanSec)) continue;
+      seenCustom.add(cleanSec);
+      customSections.push(cleanSec);
+      if (customSections.length >= 10) break;
+    }
+  }
+
+  const customSectionNames = {};
+  if (raw.customSectionNames && typeof raw.customSectionNames === 'object' && !Array.isArray(raw.customSectionNames)) {
+    let nameCount = 0;
+    for (const [secKey, nameVal] of Object.entries(raw.customSectionNames)) {
+      if (nameCount >= MAX_SECTIONS) break;
+      if (typeof secKey !== 'string' || typeof nameVal !== 'string') continue;
+      const cleanSec = secKey.trim().slice(0, MAX_SECTION_LEN);
+      const cleanName = nameVal.replace(/\s+/g, ' ').trim().slice(0, MAX_SECTION_LEN);
+      if (!cleanSec || !cleanName) continue;
+      customSectionNames[cleanSec] = cleanName;
+      nameCount += 1;
+    }
+  }
+
+  const sectionAssignments = {};
+  if (raw.sectionAssignments && typeof raw.sectionAssignments === 'object' && !Array.isArray(raw.sectionAssignments)) {
+    let assignCount = 0;
+    for (const [pathKey, secKey] of Object.entries(raw.sectionAssignments)) {
+      if (assignCount >= MAX_ARRAY_ITEMS) break;
+      if (typeof pathKey !== 'string' || typeof secKey !== 'string') continue;
+      const cleanPath = pathKey.trim().slice(0, MAX_PATH_LEN);
+      const cleanSec = secKey.trim().slice(0, MAX_SECTION_LEN);
+      if (!cleanPath.startsWith('/') || !cleanSec) continue;
+      sectionAssignments[cleanPath] = cleanSec;
+      assignCount += 1;
+    }
+  }
+
   const orderedPathsBySection = {};
   if (raw.orderedPathsBySection && typeof raw.orderedPathsBySection === 'object' && !Array.isArray(raw.orderedPathsBySection)) {
     let secCount = 0;
     for (const [secKey, list] of Object.entries(raw.orderedPathsBySection)) {
-      if (secCount >= 15) break;
+      if (secCount >= MAX_SECTIONS) break;
       if (typeof secKey !== 'string') continue;
       const cleanSec = secKey.trim().slice(0, MAX_SECTION_LEN);
       if (!cleanSec) continue;
@@ -71,7 +113,7 @@ const sanitizeSidebarPreferences = (raw) => {
       if (!cleanSec || seenSec.has(cleanSec)) continue;
       seenSec.add(cleanSec);
       sectionOrder.push(cleanSec);
-      if (sectionOrder.length >= 15) break;
+      if (sectionOrder.length >= MAX_SECTIONS) break;
     }
   }
 
@@ -79,6 +121,9 @@ const sanitizeSidebarPreferences = (raw) => {
     pinnedPaths.length === 0 &&
     hiddenPaths.length === 0 &&
     Object.keys(customLabels).length === 0 &&
+    customSections.length === 0 &&
+    Object.keys(customSectionNames).length === 0 &&
+    Object.keys(sectionAssignments).length === 0 &&
     Object.keys(orderedPathsBySection).length === 0 &&
     sectionOrder.length === 0;
 
@@ -88,6 +133,9 @@ const sanitizeSidebarPreferences = (raw) => {
     pinnedPaths,
     hiddenPaths,
     customLabels,
+    customSections,
+    customSectionNames,
+    sectionAssignments,
     orderedPathsBySection,
     sectionOrder
   };

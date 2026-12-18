@@ -297,11 +297,23 @@ const evaluateMobileCheckInRestriction = ({
     Boolean(record)
   );
 
+  const status = record?.status || 'not_submitted';
+  if (record?.checkInOnHold) {
+    return {
+      allowed: false,
+      enforced: true,
+      onHold: true,
+      initialCleared: hasCompletedInitialMobileClearance(record),
+      code: 'MOBILE_CHECKIN_ON_HOLD',
+      status,
+      message: 'On-Site check-in & timer are on HOLD because your mobile was released. Submit & confirm your mobile again to resume your timer.'
+    };
+  }
+
   if (!enforced) {
     return { allowed: true, enforced: false, status: 'not_required', message: '' };
   }
 
-  const status = record?.status || 'not_submitted';
   if (hasCompletedInitialMobileClearance(record)) {
     let msg = 'Physical mobile submission confirmed.';
     if (status === MOBILE_STATUS.NOT_BROUGHT_APPROVED) {
@@ -370,9 +382,11 @@ const computeMobileCollectionCounts = ({ totalStudents = 0, records = [] }) => {
   let notBroughtApproved = 0;
   let notBroughtRejected = 0;
   let returned = 0;
+  let onHold = 0;
 
   for (const rec of records) {
     if (!rec) continue;
+    if (rec.checkInOnHold) onHold += 1;
     switch (rec.status) {
       case MOBILE_STATUS.DEPOSITED: {
         deposited += 1;
@@ -419,7 +433,65 @@ const computeMobileCollectionCounts = ({ totalStudents = 0, records = [] }) => {
     notBroughtApproved,
     notBroughtRejected,
     notScanned,
-    returned
+    returned,
+    onHold
+  };
+};
+
+/**
+ * Pauses an actively running On-Site Attendance session cleanly when a student's mobile is released
+ * with Hold enabled, saving accumulated elapsed seconds without losing progress or marking Absent.
+ */
+const applyCheckInHoldToAttendance = (attendanceDoc, { reason = 'Mobile released — Check-In on Hold', now = new Date() } = {}) => {
+  if (!attendanceDoc || attendanceDoc.accessType === 'wfh') {
+    return { pausedActiveTimer: false, elapsedSec: 0, onsiteDurationSeconds: Number(attendanceDoc?.onsiteDurationSeconds || 0) };
+  }
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  let pausedActiveTimer = false;
+  let elapsedSec = 0;
+
+  if (attendanceDoc.isActive && attendanceDoc.lastCheckInTime) {
+    const startMs = new Date(attendanceDoc.lastCheckInTime).getTime();
+    elapsedSec = Number.isFinite(startMs) ? Math.max(0, Math.floor((nowMs - startMs) / 1000)) : 0;
+    attendanceDoc.onsiteDurationSeconds = Math.max(0, Number(attendanceDoc.onsiteDurationSeconds || 0)) + elapsedSec;
+    attendanceDoc.sessionDurationSeconds =
+      attendanceDoc.onsiteDurationSeconds + Math.max(0, Number(attendanceDoc.wfhDurationSeconds || 0));
+    attendanceDoc.onsiteAllocated = true;
+    attendanceDoc.isActive = false;
+    pausedActiveTimer = true;
+  }
+
+  attendanceDoc.isOnHold = true;
+  attendanceDoc.holdReason = String(reason || 'Mobile released — Check-In on Hold').trim();
+  attendanceDoc.holdStartedAt = new Date(nowMs);
+  attendanceDoc.status = 'In Progress';
+
+  return {
+    pausedActiveTimer,
+    elapsedSec,
+    onsiteDurationSeconds: Number(attendanceDoc.onsiteDurationSeconds || 0)
+  };
+};
+
+/**
+ * Resumes a previously paused/held On-Site Attendance timer cleanly from its exact saved duration
+ * once the student submits and re-confirms their mobile.
+ */
+const resumeHeldAttendanceTimer = (attendanceDoc, { now = new Date() } = {}) => {
+  if (!attendanceDoc || attendanceDoc.accessType === 'wfh') {
+    return { resumed: false };
+  }
+  const nowDate = now instanceof Date ? now : new Date(now);
+  attendanceDoc.isOnHold = false;
+  attendanceDoc.holdReason = '';
+  attendanceDoc.holdStartedAt = null;
+  attendanceDoc.lastCheckInTime = nowDate;
+  attendanceDoc.isActive = true;
+  attendanceDoc.status = 'In Progress';
+  return {
+    resumed: true,
+    onsiteDurationSeconds: Number(attendanceDoc.onsiteDurationSeconds || 0),
+    resumedAt: nowDate
   };
 };
 
@@ -437,5 +509,7 @@ module.exports = {
   rotateSessionNonceIfDue,
   canStudentScanQr,
   evaluateMobileCheckInRestriction,
-  computeMobileCollectionCounts
+  computeMobileCollectionCounts,
+  applyCheckInHoldToAttendance,
+  resumeHeldAttendanceTimer
 };

@@ -25,7 +25,9 @@ const {
   rotateSessionNonceIfDue,
   canStudentScanQr,
   evaluateMobileCheckInRestriction,
-  computeMobileCollectionCounts
+  computeMobileCollectionCounts,
+  applyCheckInHoldToAttendance,
+  resumeHeldAttendanceTimer
 } = require('../utils/mobileCollectionHelper');
 
 const buildClientOrigin = (req) => {
@@ -294,6 +296,9 @@ const emitMobileUpdate = (batchId, studentIds = [], eventPayload = {}) => {
     for (const sId of studentIds) {
       socketHandlers.emitToUser(sId, 'mobile-collection-updated', { batchId, ...eventPayload });
       socketHandlers.emitToUser(sId, 'checkin-access-updated', { batchId, ...eventPayload });
+      if (eventPayload.holdChanged || eventPayload.timerResumed) {
+        socketHandlers.emitToUser(sId, 'attendance-updated', { batchId, ...eventPayload });
+      }
     }
   } catch {
     // Non-fatal socket emit
@@ -1247,14 +1252,20 @@ const confirmPhysicalDeposit = async (req, res) => {
     const affectedStudentIds = [];
     let initialCheckInGrantedCount = 0;
     let redepositCount = 0;
+    let resumedTimerCount = 0;
 
     for (const rec of targetRecords) {
       if (rec.batchId.toString() !== resolvedBatchId.toString()) continue;
       const prevStatus = rec.status;
+      const wasHeld = Boolean(rec.checkInOnHold);
+      const shouldResumeTimer = Boolean(rec.checkInHoldWasActive);
+      let timerResumedNow = false;
       let checkInRes = { enabled: false, continuedExisting: false };
 
-      if (prevStatus !== MOBILE_STATUS.DEPOSITED) {
-        const nextCycleNumber = (Number(rec.depositCount || 0)) + 1;
+      if (prevStatus !== MOBILE_STATUS.DEPOSITED || wasHeld) {
+        const nextCycleNumber = prevStatus === MOBILE_STATUS.DEPOSITED
+          ? Math.max(1, Number(rec.depositCount || 1))
+          : (Number(rec.depositCount || 0)) + 1;
         // Grant On-Site Check-In access ONLY for the morning initial deposit (Cycle 1), never on 2nd+ re-deposits
         const shouldGrantInitialCheckIn = !rec.initialCheckInGranted && nextCycleNumber === 1;
         const isWalkUpAfterBreak = prevStatus === MOBILE_STATUS.RELEASED_FOR_BREAK;
@@ -1269,6 +1280,10 @@ const confirmPhysicalDeposit = async (req, res) => {
         rec.returnedAt = null;
         rec.returnedBy = null;
         rec.depositCount = nextCycleNumber;
+        rec.checkInOnHold = false;
+        rec.checkInHoldAt = null;
+        rec.checkInHoldBy = null;
+        rec.checkInHoldReason = '';
         if (!rec.initialConfirmedAt) {
           rec.initialConfirmedAt = now;
         }
@@ -1289,7 +1304,9 @@ const confirmPhysicalDeposit = async (req, res) => {
             initialCheckInGrantedCount += 1;
           }
         } else {
-          redepositCount += 1;
+          if (prevStatus !== MOBILE_STATUS.DEPOSITED) {
+            redepositCount += 1;
+          }
           checkInRes = {
             enabled: false,
             continuedExisting: true,
@@ -1297,17 +1314,40 @@ const confirmPhysicalDeposit = async (req, res) => {
           };
         }
 
-        rec.depositCycles.push({
-          cycleNumber: nextCycleNumber,
-          scannedAt: cycleScannedAt,
-          confirmedAt: now,
-          confirmedBy: req.user._id,
-          deviceTag: rec.deviceTag || '',
-          checkInGranted: Boolean(checkInRes.enabled)
-        });
+        // Automatically resume held On-Site Attendance timer from exact paused duration
+        const attDoc = await Attendance.findOne({ studentId: rec.studentId, dateStr: rec.dateStr });
+        if (attDoc && attDoc.accessType !== 'wfh' && (shouldResumeTimer || attDoc.isOnHold)) {
+          if (shouldResumeTimer && !attDoc.isActive) {
+            const resObj = resumeHeldAttendanceTimer(attDoc, { now });
+            timerResumedNow = Boolean(resObj.resumed);
+            if (timerResumedNow) resumedTimerCount += 1;
+          } else if (attDoc.isOnHold) {
+            attDoc.isOnHold = false;
+            attDoc.holdReason = '';
+            attDoc.holdStartedAt = null;
+          }
+          await attDoc.save();
+          try {
+            require('./analyticsController').invalidateStudentAnalyticsCache(rec.studentId);
+          } catch {}
+        }
+        rec.checkInHoldWasActive = false;
+
+        if (prevStatus !== MOBILE_STATUS.DEPOSITED) {
+          rec.depositCycles.push({
+            cycleNumber: nextCycleNumber,
+            scannedAt: cycleScannedAt,
+            confirmedAt: now,
+            confirmedBy: req.user._id,
+            deviceTag: rec.deviceTag || '',
+            checkInGranted: Boolean(checkInRes.enabled)
+          });
+        }
 
         rec.auditLogs.push({
-          action: shouldGrantInitialCheckIn ? 'PHYSICAL_DEPOSIT_CONFIRMED' : 'REDEPOSIT_CONFIRMED',
+          action: shouldGrantInitialCheckIn
+            ? 'PHYSICAL_DEPOSIT_CONFIRMED'
+            : (timerResumedNow ? 'REDEPOSIT_CONFIRMED_TIMER_RESUMED' : 'REDEPOSIT_CONFIRMED'),
           fromStatus: prevStatus,
           toStatus: MOBILE_STATUS.DEPOSITED,
           actorId: actor.actorId,
@@ -1317,7 +1357,9 @@ const confirmPhysicalDeposit = async (req, res) => {
             ? String(note).trim()
             : shouldGrantInitialCheckIn
               ? 'Morning deposit #1 confirmed at front bench — initial On-Site check-in enabled'
-              : `Post-lunch re-deposit #${nextCycleNumber} confirmed at front bench — existing On-Site workload continues`,
+              : timerResumedNow
+                ? `Re-deposit #${nextCycleNumber} confirmed — On-Site timer resumed from hold`
+                : `Post-lunch re-deposit #${nextCycleNumber} confirmed at front bench — existing On-Site workload continues`,
           ipAddress: actor.ipAddress,
           timestamp: now
         });
@@ -1345,19 +1387,23 @@ const confirmPhysicalDeposit = async (req, res) => {
       confirmedList.push({
         record: rec,
         checkInEnabled: Boolean(checkInRes.enabled),
-        continuedExistingWorkload: Boolean(checkInRes.continuedExisting)
+        continuedExistingWorkload: Boolean(checkInRes.continuedExisting),
+        timerResumed: timerResumedNow
       });
       affectedStudentIds.push(rec.studentId);
     }
 
     emitMobileUpdate(resolvedBatchId, affectedStudentIds, {
       action: 'deposit_confirmed',
-      dateStr
+      dateStr,
+      holdChanged: true,
+      timerResumed: resumedTimerCount > 0
     });
 
     const summaryParts = [];
     if (initialCheckInGrantedCount > 0) summaryParts.push(`${initialCheckInGrantedCount} initial On-Site check-in(s) enabled`);
-    if (redepositCount > 0) summaryParts.push(`${redepositCount} post-lunch re-deposit(s) confirmed (workload continues)`);
+    if (resumedTimerCount > 0) summaryParts.push(`${resumedTimerCount} On-Site timer(s) resumed from Hold`);
+    if (redepositCount > 0 && resumedTimerCount === 0) summaryParts.push(`${redepositCount} post-lunch re-deposit(s) confirmed (workload continues)`);
 
     res.status(200).json({
       message: summaryParts.length > 0
@@ -1468,10 +1514,12 @@ const markMobilesReturned = async (req, res) => {
       batchId,
       mode = 'final_return', // 'lunch_break' | 'final_return'
       releaseAllDeposited = false,
+      holdCheckIn = false,
       note
     } = req.body;
 
     const isLunchRelease = mode === 'lunch_break';
+    const shouldHoldCheckIn = Boolean(holdCheckIn);
     const dateStr = getISTDateStr();
 
     let records = [];
@@ -1503,13 +1551,48 @@ const markMobilesReturned = async (req, res) => {
     const now = new Date();
     const actor = getActorSnapshot(req.user, req);
     const affectedStudentIds = [];
-    const defaultNote = isLunchRelease
-      ? 'Mobiles released for lunch break — students must scan QR & re-deposit upon return (On-Site workload continues)'
-      : 'Mobile physically returned to student after class';
+    let heldCount = 0;
+    let pausedTimersCount = 0;
+    const defaultNote = shouldHoldCheckIn
+      ? 'Mobiles released & On-Site check-in placed on Hold (timer stopped until mobile re-deposit)'
+      : isLunchRelease
+        ? 'Mobiles released for lunch break — students must scan QR & re-deposit upon return (On-Site workload continues)'
+        : 'Mobile physically returned to student after class';
+
+    const targetStudentIdsForHold = shouldHoldCheckIn
+      ? records.filter((r) => r.batchId.toString() === targetBatchId.toString()).map((r) => r.studentId)
+      : [];
+    const attendanceDocsForHold = targetStudentIdsForHold.length > 0
+      ? await Attendance.find({ studentId: { $in: targetStudentIdsForHold }, dateStr })
+      : [];
+    const attendanceByStudentId = new Map(attendanceDocsForHold.map((a) => [String(a.studentId), a]));
 
     for (const rec of records) {
       if (rec.batchId.toString() !== targetBatchId.toString()) continue;
-      if (!isLunchRelease && rec.returnedAt) continue;
+      if (!isLunchRelease && !shouldHoldCheckIn && rec.returnedAt) continue;
+
+      let pausedThisStudentTimer = false;
+      if (shouldHoldCheckIn) {
+        const attDoc = attendanceByStudentId.get(String(rec.studentId));
+        if (attDoc && attDoc.accessType !== 'wfh') {
+          const holdRes = applyCheckInHoldToAttendance(attDoc, {
+            reason: note ? String(note).trim() : 'Mobile released — Check-In on Hold',
+            now
+          });
+          pausedThisStudentTimer = Boolean(holdRes.pausedActiveTimer);
+          if (pausedThisStudentTimer) pausedTimersCount += 1;
+          await attDoc.save();
+          try {
+            require('./analyticsController').invalidateStudentAnalyticsCache(rec.studentId);
+          } catch {}
+        }
+        rec.checkInOnHold = true;
+        rec.checkInHoldAt = now;
+        rec.checkInHoldBy = req.user._id;
+        rec.checkInHoldWasActive = pausedThisStudentTimer;
+        rec.checkInHoldReason = note ? String(note).trim() : 'Mobile released — On-Site timer stopped until re-deposit';
+        heldCount += 1;
+      }
 
       const prevCycles = Array.isArray(rec.depositCycles) ? rec.depositCycles : [];
       if (prevCycles.length === 0) {
@@ -1522,15 +1605,17 @@ const markMobilesReturned = async (req, res) => {
           deviceTag: rec.deviceTag || '',
           releasedAt: now,
           releasedBy: req.user._id,
-          releaseReason: note ? String(note).trim() : (isLunchRelease ? 'Lunch Break' : 'Class End'),
-          checkInGranted: true
+          releaseReason: note ? String(note).trim() : (isLunchRelease ? 'Lunch Break' : 'Mobile Hold Release'),
+          checkInGranted: true,
+          heldCheckIn: shouldHoldCheckIn
         });
       } else {
         const lastCycle = rec.depositCycles[rec.depositCycles.length - 1];
         if (!lastCycle.releasedAt) {
           lastCycle.releasedAt = now;
           lastCycle.releasedBy = req.user._id;
-          lastCycle.releaseReason = note ? String(note).trim() : (isLunchRelease ? 'Lunch Break' : 'Class End');
+          lastCycle.releaseReason = note ? String(note).trim() : (isLunchRelease ? 'Lunch Break' : 'Mobile Hold Release');
+          lastCycle.heldCheckIn = shouldHoldCheckIn;
         }
       }
 
@@ -1541,13 +1626,17 @@ const markMobilesReturned = async (req, res) => {
       rec.returnedAt = now;
       rec.returnedBy = req.user._id;
 
-      if (isLunchRelease) {
-        // Move to released_for_break without revoking existing On-Site CheckInAccess or stopping Attendance timer
+      if (isLunchRelease || shouldHoldCheckIn) {
+        // Move to released_for_break so student can re-scan/re-submit mobile to resume timer or continue
         rec.status = MOBILE_STATUS.RELEASED_FOR_BREAK;
       }
 
       rec.auditLogs.push({
-        action: isLunchRelease ? 'MOBILE_RELEASED_FOR_LUNCH' : 'MOBILE_RETURNED',
+        action: shouldHoldCheckIn
+          ? 'MOBILE_RELEASED_CHECKIN_ON_HOLD'
+          : isLunchRelease
+            ? 'MOBILE_RELEASED_FOR_LUNCH'
+            : 'MOBILE_RETURNED',
         fromStatus: MOBILE_STATUS.DEPOSITED,
         toStatus: rec.status,
         actorId: actor.actorId,
@@ -1562,7 +1651,12 @@ const markMobilesReturned = async (req, res) => {
     }
 
     emitMobileUpdate(targetBatchId, affectedStudentIds, {
-      action: isLunchRelease ? 'mobile_released_for_lunch' : 'mobile_returned',
+      action: shouldHoldCheckIn
+        ? 'mobile_released_checkin_hold'
+        : isLunchRelease
+          ? 'mobile_released_for_lunch'
+          : 'mobile_returned',
+      holdChanged: shouldHoldCheckIn,
       dateStr
     });
     try {
@@ -1570,10 +1664,15 @@ const markMobilesReturned = async (req, res) => {
       await issueReleaseCommandsForStudentsSafe(affectedStudentIds, req.user);
     } catch {}
     res.status(200).json({
-      message: isLunchRelease
-        ? `Released ${affectedStudentIds.length} mobile(s) for lunch/break. Existing On-Site check-ins continue; students can re-scan QR on return.`
-        : `Marked ${affectedStudentIds.length} mobile(s) as returned.`,
+      message: shouldHoldCheckIn
+        ? `Released ${affectedStudentIds.length} mobile(s) & placed On-Site check-in on Hold (${pausedTimersCount} active timer(s) paused until mobile is re-deposited).`
+        : isLunchRelease
+          ? `Released ${affectedStudentIds.length} mobile(s) for lunch/break. Existing On-Site check-ins continue; students can re-scan QR on return.`
+          : `Marked ${affectedStudentIds.length} mobile(s) as returned.`,
       mode,
+      holdCheckIn: shouldHoldCheckIn,
+      heldCount,
+      pausedTimersCount,
       returnedCount: affectedStudentIds.length
     });
   } catch (error) {

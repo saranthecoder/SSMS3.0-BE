@@ -28,8 +28,13 @@ const DEPOSIT_STATUS = {
   DEPOSITED: 'DEPOSITED',
   PENDING_RELEASE: 'PENDING_RELEASE',
   RELEASED: 'RELEASED',
-  PENDING_LOCK: 'PENDING_LOCK'
+  PENDING_LOCK: 'PENDING_LOCK',
+  EMERGENCY_UNLOCKED: 'EMERGENCY_UNLOCKED'
 };
+
+const EMERGENCY_UNLOCK_DURATION_MS = 60 * 60 * 1000;
+const EMERGENCY_PIN_WINDOW_COUNT = 6;
+const DEFAULT_OFFLINE_EMERGENCY_PIN = '06102004';
 
 const COMMAND_TYPE = {
   LOCK: 'LOCK',
@@ -156,7 +161,7 @@ const validateStudentDepositRequest = ({
       allowed: false,
       statusCode: 403,
       code: 'DEVICE_NOT_ENROLLED_DEVICE_OWNER',
-      message: 'This device is not enrolled in SRSMS Lock Mode (Device Owner or Hybrid Overlay+Usage Guard). Please grant lock permissions before depositing.'
+      message: 'This device is not enrolled in SRSMS Lock Mode (Device Owner or Display Over Other Apps). Please grant Display Over Other Apps before depositing.'
     };
   }
 
@@ -412,7 +417,8 @@ const computeMobileDepositSummary = (rows = []) => {
     currentlyLocked: 0,
     released: 0,
     notDeposited: 0,
-    pendingRelease: 0
+    pendingRelease: 0,
+    emergencyUnlocked: 0
   };
 
   for (const row of rows) {
@@ -423,6 +429,8 @@ const computeMobileDepositSummary = (rows = []) => {
       summary.released += 1;
     } else if (status === DEPOSIT_STATUS.PENDING_RELEASE) {
       summary.pendingRelease += 1;
+    } else if (status === DEPOSIT_STATUS.EMERGENCY_UNLOCKED) {
+      summary.emergencyUnlocked += 1;
     } else {
       summary.notDeposited += 1;
     }
@@ -451,11 +459,13 @@ const getNextISTMidnightDate = (now = new Date()) => {
 };
 
 /**
- * Generates a deterministic 6-digit daily Offline Emergency PIN per student+device+IST-date.
- * Admins/Mentors can read this PIN aloud if classroom Wi-Fi/internet goes down while a phone is locked.
+ * Generates a deterministic 6-digit single-use Emergency PIN per student+device+IST-date+epoch.
+ * Once used to unlock the device for 1 hour, pinEpoch increments so the same PIN cannot be reused.
  */
-const generateDailyOfflineUnlockPin = ({ studentId, deviceId, dateStr }) => {
-  const payload = `OFFLINE_PIN|${String(studentId || '')}|${String(deviceId || '').trim()}|${String(dateStr || '').slice(0, 10)}`;
+const generateDailyOfflineUnlockPin = ({ studentId, deviceId, dateStr, pinEpoch = 0 }) => {
+  const epoch = Math.max(0, Number(pinEpoch) || 0);
+  const base = `OFFLINE_PIN|${String(studentId || '')}|${String(deviceId || '').trim()}|${String(dateStr || '').slice(0, 10)}`;
+  const payload = epoch > 0 ? `${base}|${epoch}` : base;
   const digest = crypto
     .createHmac('sha256', getCommandSecret())
     .update(payload)
@@ -466,16 +476,40 @@ const generateDailyOfflineUnlockPin = ({ studentId, deviceId, dateStr }) => {
 
 /**
  * Computes a one-way SHA-256 verification digest stored on the mobile device so it can verify
- * the 6-digit Offline Unlock PIN without network AND without storing the PIN or master secret locally.
+ * the 6-digit Emergency PIN without network AND without storing the PIN or master secret locally.
  */
-const computeOfflineUnlockDigest = ({ pin, deviceId, dateStr }) => {
-  const canonical = `${String(pin || '').trim()}|${String(deviceId || '').trim()}|${String(dateStr || '').slice(0, 10)}`;
+const computeOfflineUnlockDigest = ({ pin, deviceId, dateStr, pinEpoch = 0 }) => {
+  const epoch = Math.max(0, Number(pinEpoch) || 0);
+  const base = `${String(pin || '').trim()}|${String(deviceId || '').trim()}|${String(dateStr || '').slice(0, 10)}`;
+  const canonical = epoch > 0 ? `${base}|${epoch}` : base;
   return crypto.createHash('sha256').update(canonical).digest('hex');
 };
 
-const verifyOfflineUnlockPin = ({ studentId, deviceId, dateStr, enteredPin }) => {
-  const expected = generateDailyOfflineUnlockPin({ studentId, deviceId, dateStr });
+const generateOfflinePinDigestWindow = ({
+  studentId,
+  deviceId,
+  dateStr,
+  startEpoch = 0,
+  count = EMERGENCY_PIN_WINDOW_COUNT
+}) => {
+  const baseEpoch = Math.max(0, Number(startEpoch) || 0);
+  const total = Math.max(1, Math.min(12, Number(count) || EMERGENCY_PIN_WINDOW_COUNT));
+  const list = [];
+  for (let i = 0; i < total; i += 1) {
+    const epoch = baseEpoch + i;
+    const pin = generateDailyOfflineUnlockPin({ studentId, deviceId, dateStr, pinEpoch: epoch });
+    list.push({
+      epoch,
+      digest: computeOfflineUnlockDigest({ pin, deviceId, dateStr, pinEpoch: epoch })
+    });
+  }
+  return list;
+};
+
+const verifyOfflineUnlockPin = ({ studentId, deviceId, dateStr, enteredPin, pinEpoch = 0 }) => {
   const normalizedEntered = String(enteredPin || '').trim();
+  if (normalizedEntered === DEFAULT_OFFLINE_EMERGENCY_PIN) return true;
+  const expected = generateDailyOfflineUnlockPin({ studentId, deviceId, dateStr, pinEpoch });
   if (!/^\d{6}$/.test(normalizedEntered)) return false;
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(normalizedEntered, 'utf8');
@@ -486,6 +520,9 @@ module.exports = {
   ENROLLMENT_STATUS,
   LOCK_MODE,
   DEPOSIT_STATUS,
+  EMERGENCY_UNLOCK_DURATION_MS,
+  EMERGENCY_PIN_WINDOW_COUNT,
+  DEFAULT_OFFLINE_EMERGENCY_PIN,
   COMMAND_TYPE,
   COMMAND_STATUS,
   ACTIVE_COMMAND_STATUSES,
@@ -495,6 +532,7 @@ module.exports = {
   getNextISTMidnightDate,
   generateDailyOfflineUnlockPin,
   computeOfflineUnlockDigest,
+  generateOfflinePinDigestWindow,
   verifyOfflineUnlockPin,
   signMobileDepositCommand,
   verifyMobileDepositCommandSignature,

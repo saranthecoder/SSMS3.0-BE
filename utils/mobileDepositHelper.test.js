@@ -6,8 +6,10 @@ const {
   DEPOSIT_STATUS,
   COMMAND_TYPE,
   COMMAND_STATUS,
+  DEFAULT_OFFLINE_EMERGENCY_PIN,
   generateDailyOfflineUnlockPin,
   computeOfflineUnlockDigest,
+  generateOfflinePinDigestWindow,
   verifyOfflineUnlockPin,
   getNextISTMidnightDate,
   verifyMobileDepositCommandSignature,
@@ -206,15 +208,17 @@ describe('Phase 1: Mobile Deposit & Remote Release Backend', () => {
       { depositStatus: DEPOSIT_STATUS.DEPOSITED, isKioskLocked: true },
       { depositStatus: DEPOSIT_STATUS.PENDING_RELEASE, isKioskLocked: true },
       { depositStatus: DEPOSIT_STATUS.RELEASED, isKioskLocked: false },
-      { depositStatus: DEPOSIT_STATUS.NOT_DEPOSITED, isKioskLocked: false }
+      { depositStatus: DEPOSIT_STATUS.NOT_DEPOSITED, isKioskLocked: false },
+      { depositStatus: DEPOSIT_STATUS.EMERGENCY_UNLOCKED, isKioskLocked: false }
     ]);
     assert.deepEqual(summary, {
-      totalStudents: 4,
+      totalStudents: 5,
       deposited: 1,
       currentlyLocked: 2,
       released: 1,
       notDeposited: 1,
-      pendingRelease: 1
+      pendingRelease: 1,
+      emergencyUnlocked: 1
     });
   });
 
@@ -264,5 +268,58 @@ describe('Phase 1: Mobile Deposit & Remote Release Backend', () => {
     const cutoff = getNextISTMidnightDate(new Date('2026-12-18T10:00:00.000Z'));
     // 2026-12-19 00:00:00 IST == 2026-12-18 18:30:00.000Z
     assert.equal(cutoff.toISOString(), '2026-12-18T18:30:00.000Z');
+
+    // Epoch rotation makes each Emergency PIN single-use
+    const pinEpoch1 = generateDailyOfflineUnlockPin({
+      studentId: '65f0a1b2c3d4e5f60718293a',
+      deviceId: 'android-personal-01',
+      dateStr: '2026-12-18',
+      pinEpoch: 1
+    });
+    assert.match(pinEpoch1, /^\d{6}$/);
+    assert.notEqual(pinEpoch1, pin);
+    assert.equal(
+      verifyOfflineUnlockPin({
+        studentId: '65f0a1b2c3d4e5f60718293a',
+        deviceId: 'android-personal-01',
+        dateStr: '2026-12-18',
+        enteredPin: pin,
+        pinEpoch: 1
+      }),
+      false
+    );
+    assert.equal(
+      verifyOfflineUnlockPin({
+        studentId: '65f0a1b2c3d4e5f60718293a',
+        deviceId: 'android-personal-01',
+        dateStr: '2026-12-18',
+        enteredPin: pinEpoch1,
+        pinEpoch: 1
+      }),
+      true
+    );
+
+    const windowList = generateOfflinePinDigestWindow({
+      studentId: '65f0a1b2c3d4e5f60718293a',
+      deviceId: 'android-personal-01',
+      dateStr: '2026-12-18',
+      startEpoch: 0,
+      count: 4
+    });
+    assert.equal(windowList.length, 4);
+    assert.deepEqual(windowList.map(x => x.epoch), [0, 1, 2, 3]);
+    assert.equal(windowList[0].digest, digest);
+
+    // Default 1-hour offline emergency PIN (06102004) always validates cleanly
+    assert.equal(DEFAULT_OFFLINE_EMERGENCY_PIN, '06102004');
+    assert.equal(
+      verifyOfflineUnlockPin({
+        studentId: '65f0a1b2c3d4e5f60718293a',
+        deviceId: 'android-personal-01',
+        dateStr: '2026-12-18',
+        enteredPin: '06102004'
+      }),
+      true
+    );
   });
 });

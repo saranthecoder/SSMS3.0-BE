@@ -497,6 +497,9 @@ cron.schedule('0 0 * * *', async () => {
           record.checkOutTime = now;
           record.isActive = false;
         }
+        record.isOnHold = false;
+        record.holdReason = '';
+        record.holdStartedAt = null;
 
         // Compute final status for the past day maintaining On-Site and WFH records separately
         evaluateAttendanceRecord(record, elapsedSec);
@@ -613,6 +616,10 @@ cron.schedule('* * * * *', async () => {
           await autoClaimWorkloadBonusesForDate(dateStr);
         });
       }
+
+      // Auto-relock expired 1-hour Emergency PIN mobile unlocks
+      const { reconcileExpiredEmergencyUnlocks } = require('./controllers/mobileDepositController');
+      await reconcileExpiredEmergencyUnlocks(new Date());
 
       // Auto-clear expired Under Maintenance mode and broadcast restoration
       const TrafficConfig = require('./models/TrafficConfig');

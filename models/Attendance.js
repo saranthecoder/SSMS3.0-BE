@@ -79,6 +79,18 @@ const attendanceSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  isOnHold: {
+    type: Boolean,
+    default: false
+  },
+  holdReason: {
+    type: String,
+    default: ''
+  },
+  holdStartedAt: {
+    type: Date,
+    default: null
+  },
   isLeave: {
     type: Boolean,
     default: false

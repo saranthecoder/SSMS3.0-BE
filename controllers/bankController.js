@@ -112,26 +112,19 @@ const reconcileStaleDisciplinaryFreezes = async ({ userDoc = null, force = false
   return userDoc;
 };
 
-// @desc    Get SR Bank of India Virtual Card, Vault, and Transactions for logged-in user
-// @route   GET /api/gamification/bank
-// @access  Private
-const getBankAccount = async (req, res) => {
-  try {
-    const user = await User.findById(req.user._id)
-      .select('name rollNumber email role coins bankVaultBalance points level league isBankFrozen bankFrozenReason bankFrozenAt')
-      .lean();
-    if (!user) return res.status(404).json({ message: 'Account not found' });
-    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
+const fetchStudentBankLedgerData = async ({ userId, limit = 100 }) => {
+  const user = await User.findById(userId)
+    .select('name rollNumber email role coins bankVaultBalance points level league equippedAvatar isBankFrozen bankFrozenReason bankFrozenAt')
+    .lean();
+  if (!user) return null;
+  await reconcileStaleDisciplinaryFreezes({ userDoc: user });
 
-    const limit = Math.min(100, Math.max(10, parseInt(req.query.limit, 10) || 60));
+  const safeLimit = Math.min(200, Math.max(10, parseInt(limit, 10) || 60));
 
-    const [bankTxns, recentEvents] = await Promise.all([
-      BankTransaction.find({ userId: user._id }).sort({ createdAt: -1 }).limit(limit).lean(),
-      GamificationEvent.find({ userId: user._id, coinsChange: { $ne: 0 } }).sort({ createdAt: -1 }).limit(30).lean()
-    ]);
-
-    // Aggregate lifetime summary stats from BankTransaction ledger
-    const aggRows = await BankTransaction.aggregate([
+  const [bankTxns, recentEvents, aggRows] = await Promise.all([
+    BankTransaction.find({ userId: user._id }).sort({ createdAt: -1 }).limit(safeLimit).lean(),
+    GamificationEvent.find({ userId: user._id, coinsChange: { $ne: 0 } }).sort({ createdAt: -1 }).limit(30).lean(),
+    BankTransaction.aggregate([
       { $match: { userId: new mongoose.Types.ObjectId(user._id) } },
       {
         $group: {
@@ -140,64 +133,140 @@ const getBankAccount = async (req, res) => {
           count: { $sum: 1 }
         }
       }
-    ]);
+    ])
+  ]);
 
-    let totalCredited = 0;
-    let totalDebited = 0;
-    let totalGamificationSpent = 0;
-    let totalPenalties = 0;
-    let totalMentorCollections = 0;
-    let totalMentorPenalties = 0;
-    let totalBankTxnCount = 0;
+  let totalCredited = 0;
+  let totalDebited = 0;
+  let totalGamificationSpent = 0;
+  let totalPenalties = 0;
+  let totalMentorCollections = 0;
+  let totalMentorPenalties = 0;
+  let totalBankTxnCount = 0;
 
-    for (const row of aggRows) {
-      const dir = row._id?.direction;
-      const cat = row._id?.category;
-      const val = Number(row.total) || 0;
-      const cnt = Number(row.count) || 0;
-      totalBankTxnCount += cnt;
-      if (dir === 'credit') {
-        totalCredited += val;
-        if (cat === 'gamification_collection') totalMentorCollections += val;
-        if (cat === 'warning_penalty') totalMentorPenalties += val;
-      } else if (dir === 'debit') {
-        totalDebited += val;
-        if (['shop_purchase', 'chest_purchase', 'spin_purchase'].includes(cat)) totalGamificationSpent += val;
-        if (cat === 'warning_penalty') totalPenalties += val;
+  for (const row of aggRows) {
+    const dir = row._id?.direction;
+    const cat = row._id?.category;
+    const val = Number(row.total) || 0;
+    const cnt = Number(row.count) || 0;
+    totalBankTxnCount += cnt;
+    if (dir === 'credit') {
+      totalCredited += val;
+      if (cat === 'gamification_collection') totalMentorCollections += val;
+      if (cat === 'warning_penalty') totalMentorPenalties += val;
+    } else if (dir === 'debit') {
+      totalDebited += val;
+      if (['shop_purchase', 'chest_purchase', 'spin_purchase'].includes(cat)) totalGamificationSpent += val;
+      if (cat === 'warning_penalty') totalPenalties += val;
+    }
+  }
+
+  const legacyRows = bankTxns.length === 0
+    ? recentEvents.filter(e => Math.abs(Number(e.coinsChange) || 0) > 0).map(mapLegacyEventToBankRow)
+    : [];
+
+  const transactions = [...bankTxns, ...legacyRows].slice(0, safeLimit);
+  const walletBalance = Number(user.coins) || 0;
+  const vaultBalance = Number(user.bankVaultBalance) || 0;
+
+  return {
+    user,
+    card: buildVirtualCardDetails(user),
+    freezeStatus: {
+      isFrozen: Boolean(user.isBankFrozen),
+      reason: user.bankFrozenReason || '',
+      frozenAt: user.bankFrozenAt || null
+    },
+    balances: {
+      wallet: walletBalance,
+      vault: vaultBalance,
+      total: walletBalance + vaultBalance
+    },
+    summary: {
+      totalCredited,
+      totalDebited,
+      totalGamificationSpent,
+      totalPenalties,
+      totalMentorCollections,
+      totalMentorPenalties,
+      totalTransactions: totalBankTxnCount || transactions.length
+    },
+    transactions
+  };
+};
+
+// @desc    Get SR Bank of India Virtual Card, Vault, and Transactions for logged-in user
+// @route   GET /api/gamification/bank
+// @access  Private
+const getBankAccount = async (req, res) => {
+  try {
+    const ledger = await fetchStudentBankLedgerData({
+      userId: req.user._id,
+      limit: req.query.limit
+    });
+    if (!ledger) return res.status(404).json({ message: 'Account not found' });
+
+    res.json({
+      card: ledger.card,
+      freezeStatus: ledger.freezeStatus,
+      balances: ledger.balances,
+      summary: ledger.summary,
+      transactions: ledger.transactions,
+      transferRecipients: []
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Get a specific student's SR Bank statement & summary for Mentor/Admin inspection
+// @route   GET /api/gamification/bank/student-transactions/:studentId
+// @access  Private (Mentor/Admin)
+const getStudentBankTransactions = async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ message: 'Valid studentId is required.' });
+    }
+
+    if (req.user?.role !== 'admin') {
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      }).select('_id').lean();
+      const mentorBatchIds = mentorBatches.map(b => b._id);
+      const enrolledInMentorBatch = mentorBatchIds.length > 0
+        ? await Enrollment.exists({
+            studentId,
+            batchId: { $in: mentorBatchIds },
+            status: { $regex: /^approved$/i }
+          })
+        : null;
+      if (!enrolledInMentorBatch) {
+        return res.status(403).json({ message: 'Not authorized to view transactions for this student.' });
       }
     }
 
-    const legacyRows = bankTxns.length === 0
-      ? recentEvents.filter(e => Math.abs(Number(e.coinsChange) || 0) > 0).map(mapLegacyEventToBankRow)
-      : [];
-
-    const transactions = [...bankTxns, ...legacyRows].slice(0, limit);
-    const walletBalance = Number(user.coins) || 0;
-    const vaultBalance = Number(user.bankVaultBalance) || 0;
+    const ledger = await fetchStudentBankLedgerData({
+      userId: studentId,
+      limit: req.query.limit || 150
+    });
+    if (!ledger || ledger.user?.role !== 'student') {
+      return res.status(404).json({ message: 'Student SR Bank account not found.' });
+    }
 
     res.json({
-      card: buildVirtualCardDetails(user),
-      freezeStatus: {
-        isFrozen: Boolean(user.isBankFrozen),
-        reason: user.bankFrozenReason || '',
-        frozenAt: user.bankFrozenAt || null
+      student: {
+        _id: ledger.user._id,
+        name: ledger.user.name,
+        rollNumber: ledger.user.rollNumber || '',
+        email: ledger.user.email || '',
+        equippedAvatar: ledger.user.equippedAvatar || '/logo.png'
       },
-      balances: {
-        wallet: walletBalance,
-        vault: vaultBalance,
-        total: walletBalance + vaultBalance
-      },
-      summary: {
-        totalCredited,
-        totalDebited,
-        totalGamificationSpent,
-        totalPenalties,
-        totalMentorCollections,
-        totalMentorPenalties,
-        totalTransactions: totalBankTxnCount || transactions.length
-      },
-      transactions,
-      transferRecipients: []
+      card: ledger.card,
+      freezeStatus: ledger.freezeStatus,
+      balances: ledger.balances,
+      summary: ledger.summary,
+      transactions: ledger.transactions
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -1133,6 +1202,7 @@ const handleDisciplinaryPanelPresence = async (req, res) => {
 
 module.exports = {
   getBankAccount,
+  getStudentBankTransactions,
   manageVaultBalance,
   searchStudentByRollNumber,
   lookupBankAccount,

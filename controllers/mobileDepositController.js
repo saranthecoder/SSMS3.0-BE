@@ -11,14 +11,16 @@ const {
   ENROLLMENT_STATUS,
   LOCK_MODE,
   DEPOSIT_STATUS,
+  EMERGENCY_UNLOCK_DURATION_MS,
+  DEFAULT_OFFLINE_EMERGENCY_PIN,
   COMMAND_TYPE,
   COMMAND_STATUS,
   ACTIVE_COMMAND_STATUSES,
   isSupportedKioskEnrollment,
   resolveLockModeFromEnrollment,
-  getNextISTMidnightDate,
   generateDailyOfflineUnlockPin,
   computeOfflineUnlockDigest,
+  generateOfflinePinDigestWindow,
   verifyOfflineUnlockPin,
   createSignedMobileCommandSpec,
   validateStudentDepositRequest,
@@ -28,16 +30,26 @@ const {
   computeMobileDepositSummary
 } = require('../utils/mobileDepositHelper');
 const { getISTDateStr } = require('../utils/checkinEligibility');
+const {
+  holdStudentCheckInForUnlock,
+  resumeStudentCheckInForLock
+} = require('../utils/mobileCheckInSync');
 
-const buildOfflinePinMetadata = ({ studentId, deviceId, now = new Date() }) => {
+const buildOfflinePinMetadata = ({ studentId, deviceId, pinEpoch = 0, now = new Date() }) => {
   const dateStr = getISTDateStr(now);
-  const autoUnlockAt = getNextISTMidnightDate(now);
+  const activeEpoch = Math.max(0, Number(pinEpoch) || 0);
   if (!studentId || !deviceId) {
-    return { dateStr, offlinePinDigest: '', autoUnlockAt };
+    return { dateStr, pinEpoch: activeEpoch, offlinePinDigest: '', offlinePinDigests: [], autoUnlockAt: null };
   }
-  const pin = generateDailyOfflineUnlockPin({ studentId, deviceId, dateStr });
-  const offlinePinDigest = computeOfflineUnlockDigest({ pin, deviceId, dateStr });
-  return { dateStr, offlinePinDigest, autoUnlockAt };
+  const pin = generateDailyOfflineUnlockPin({ studentId, deviceId, dateStr, pinEpoch: activeEpoch });
+  const offlinePinDigest = computeOfflineUnlockDigest({ pin, deviceId, dateStr, pinEpoch: activeEpoch });
+  const offlinePinDigests = generateOfflinePinDigestWindow({
+    studentId,
+    deviceId,
+    dateStr,
+    startEpoch: activeEpoch
+  });
+  return { dateStr, pinEpoch: activeEpoch, offlinePinDigest, offlinePinDigests, autoUnlockAt: null };
 };
 
 const writeDepositLog = async ({
@@ -218,8 +230,12 @@ const getStudentMobileContext = async (req, res) => {
       deposit: deposit || null,
       pendingCommands,
       ...(deposit?.deviceId
-        ? buildOfflinePinMetadata({ studentId: req.user._id, deviceId: deposit.deviceId })
-        : { dateStr: getISTDateStr(), offlinePinDigest: '', autoUnlockAt: getNextISTMidnightDate() })
+        ? buildOfflinePinMetadata({
+            studentId: req.user._id,
+            deviceId: deposit.deviceId,
+            pinEpoch: deposit.emergencyPinEpoch || 0
+          })
+        : { dateStr: getISTDateStr(), pinEpoch: 0, offlinePinDigest: '', offlinePinDigests: [], autoUnlockAt: null })
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -243,7 +259,9 @@ const syncStudentDevice = async (req, res) => {
       deviceModel,
       androidVersion,
       appVersion,
-      department
+      department,
+      relockedFromEmergency,
+      consumedPinEpoch
     } = req.body || {};
 
     const cleanDeviceId = String(deviceId || '').trim();
@@ -314,6 +332,45 @@ const syncStudentDevice = async (req, res) => {
       if (typeof lockTaskActive === 'boolean') {
         deposit.isKioskLocked = lockTaskActive && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus);
       }
+      if (Number.isFinite(Number(consumedPinEpoch)) && Number(consumedPinEpoch) >= (deposit.emergencyPinEpoch || 0)) {
+        deposit.emergencyPinEpoch = Number(consumedPinEpoch) + 1;
+      }
+      if (relockedFromEmergency === true && deposit.depositStatus === DEPOSIT_STATUS.EMERGENCY_UNLOCKED) {
+        deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
+        deposit.isKioskLocked = true;
+        deposit.emergencyUnlockUntil = null;
+        await resumeStudentCheckInForLock({
+          studentId: deposit.studentId,
+          batchId: deposit.batchId,
+          actorUser: req.user,
+          reason: 'Device automatically re-locked after 1-hour Emergency PIN — On-Site Check-In resumed',
+          now
+        }).catch(() => {});
+        await writeDepositLog({
+          studentId: deposit.studentId,
+          mentorId: deposit.mentorId || ctx.mentorId,
+          actorId: req.user._id,
+          actorRole: 'student',
+          deviceId: cleanDeviceId,
+          action: 'AUTO_RELOCKED_AFTER_1H',
+          result: 'DEPOSITED',
+          details: 'Android device automatically re-locked after 1-hour Emergency PIN expiry'
+        });
+      } else if (
+        deposit.depositStatus === DEPOSIT_STATUS.EMERGENCY_UNLOCKED &&
+        deposit.emergencyUnlockUntil &&
+        deposit.emergencyUnlockUntil.getTime() <= now.getTime()
+      ) {
+        deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
+        deposit.emergencyUnlockUntil = null;
+        if (lockTaskActive === false && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus)) {
+          await issueCommandForStudent({
+            targetStudentId: deposit.studentId,
+            commandType: COMMAND_TYPE.LOCK,
+            actorUser: { _id: deposit.mentorId || req.user._id, role: 'admin', name: 'System 1H Re-Lock' }
+          }).catch(() => {});
+        }
+      }
       deposit.lastSync = now;
       deposit.mentorId = ctx.mentorId || deposit.mentorId;
       deposit.batchId = ctx.batchId || deposit.batchId;
@@ -333,7 +390,13 @@ const syncStudentDevice = async (req, res) => {
     res.json({
       deposit,
       pendingCommands,
-      ...buildOfflinePinMetadata({ studentId: req.user._id, deviceId: cleanDeviceId, now })
+      emergencyUnlockUntil: deposit?.emergencyUnlockUntil || null,
+      ...buildOfflinePinMetadata({
+        studentId: req.user._id,
+        deviceId: cleanDeviceId,
+        pinEpoch: deposit?.emergencyPinEpoch || 0,
+        now
+      })
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -399,6 +462,7 @@ const depositMobile = async (req, res) => {
     const pinMeta = buildOfflinePinMetadata({
       studentId: req.user._id,
       deviceId: validation.deviceId,
+      pinEpoch: deposit.emergencyPinEpoch || 0,
       now
     });
 
@@ -410,7 +474,8 @@ const depositMobile = async (req, res) => {
     deposit.isKioskLocked = true;
     deposit.depositTime = now;
     deposit.releaseTime = null;
-    deposit.autoUnlockAt = pinMeta.autoUnlockAt;
+    deposit.emergencyUnlockUntil = null;
+    deposit.autoUnlockAt = null;
     deposit.lastSync = now;
     deposit.mentorId = ctx.mentorId || deposit.mentorId;
     deposit.batchId = ctx.batchId || deposit.batchId;
@@ -572,6 +637,9 @@ const getAllDeposits = async (req, res) => {
     }
 
     const studentIds = Array.from(studentEnrollmentMap.values()).map(e => e.studentId._id);
+    if (studentIds.length > 0) {
+      await reconcileExpiredEmergencyUnlocks(new Date(), studentIds).catch(() => {});
+    }
     const [deposits, activeCommands, recentLogs] = await Promise.all([
       MobileDeposit.find({ studentId: { $in: studentIds } })
         .populate('mentorId', 'name email')
@@ -639,6 +707,9 @@ const getAllDeposits = async (req, res) => {
           lockMode: dep?.lockMode || resolveLockModeFromEnrollment(dep?.deviceEnrollmentStatus || ''),
           depositStatus: dep?.depositStatus || DEPOSIT_STATUS.NOT_DEPOSITED,
           isKioskLocked: Boolean(dep?.isKioskLocked),
+          emergencyUnlockUntil: dep?.emergencyUnlockUntil || null,
+          emergencyPinEpoch: Number(dep?.emergencyPinEpoch || 0),
+          emergencyUnlockCount: Number(dep?.emergencyUnlockCount || 0),
           tamperCount: Number(dep?.tamperCount || 0),
           lastTamperAt: dep?.lastTamperAt || null,
           lastTamperReason: dep?.lastTamperReason || '',
@@ -691,11 +762,15 @@ const issueCommandForStudent = async ({
     return {
       ok: false,
       statusCode: 400,
-      message: 'Device is not enrolled in SRSMS Android Kiosk Mode (Device Owner or Hybrid Overlay+Usage Guard).'
+      message: 'Device is not enrolled in SRSMS Android Kiosk Mode (Device Owner or Display Over Other Apps).'
     };
   }
 
-  if (commandType === COMMAND_TYPE.RELEASE && ![DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE].includes(deposit.depositStatus)) {
+  if (commandType === COMMAND_TYPE.RELEASE && ![
+    DEPOSIT_STATUS.DEPOSITED,
+    DEPOSIT_STATUS.PENDING_RELEASE,
+    DEPOSIT_STATUS.EMERGENCY_UNLOCKED
+  ].includes(deposit.depositStatus)) {
     return {
       ok: false,
       statusCode: 400,
@@ -703,8 +778,20 @@ const issueCommandForStudent = async ({
     };
   }
 
-  // Prevent duplicate active commands of the same type for this device
+  // Cancel opposite queued commands so rapid Lock <-> Unlock toggles never fight each other
   const now = new Date();
+  const oppositeType = commandType === COMMAND_TYPE.RELEASE ? COMMAND_TYPE.LOCK : COMMAND_TYPE.RELEASE;
+  await MobileDepositCommand.updateMany(
+    {
+      studentId: targetStudentId,
+      deviceId: deposit.deviceId,
+      commandType: oppositeType,
+      commandStatus: { $in: ACTIVE_COMMAND_STATUSES }
+    },
+    { $set: { commandStatus: COMMAND_STATUS.EXPIRED } }
+  );
+
+  // Prevent duplicate active commands of the same type for this device
   const existingCmd = await MobileDepositCommand.findOne({
     studentId: targetStudentId,
     deviceId: deposit.deviceId,
@@ -782,6 +869,20 @@ const releaseStudentDevice = async (req, res) => {
       return res.status(400).json({ message: 'Invalid studentId.' });
     }
 
+    const existing = await MobileDeposit.findOne({ studentId }).lean();
+    if (existing && existing.depositStatus === DEPOSIT_STATUS.RELEASED) {
+      await holdStudentCheckInForUnlock({
+        studentId,
+        batchId: existing.batchId,
+        actorUser: req.user,
+        reason: 'Mobile unlocked by Staff — Check-In placed on Hold'
+      }).catch(() => {});
+      return res.status(200).json({
+        message: 'Device already unlocked; On-Site Check-In placed on Hold.',
+        depositStatus: existing.depositStatus
+      });
+    }
+
     const outcome = await issueCommandForStudent({
       targetStudentId: studentId,
       commandType: COMMAND_TYPE.RELEASE,
@@ -792,10 +893,19 @@ const releaseStudentDevice = async (req, res) => {
       return res.status(outcome.statusCode).json({ message: outcome.message });
     }
 
+    const holdRes = await holdStudentCheckInForUnlock({
+      studentId,
+      batchId: outcome.deposit?.batchId,
+      actorUser: req.user,
+      reason: 'Mobile unlocked by Staff — Check-In placed on Hold'
+    }).catch(() => ({ held: false, pausedTimer: false }));
+
     res.status(200).json({
       message: outcome.fcmDelivered
-        ? 'Release command sent via FCM. Awaiting confirmation from student device.'
-        : 'Release command queued (Pending Release) — device will unlock automatically once online.',
+        ? 'Mobile unlocked & On-Site Check-In placed on Hold.'
+        : 'Unlock queued & On-Site Check-In placed on Hold.',
+      checkInHeld: Boolean(holdRes.held),
+      pausedTimer: Boolean(holdRes.pausedTimer),
       commandId: outcome.command.commandId,
       commandStatus: outcome.command.commandStatus,
       depositStatus: outcome.deposit.depositStatus,
@@ -817,7 +927,7 @@ const releaseAllDevices = async (req, res) => {
 
     const { batchId } = req.body || {};
     const query = {
-      depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE] },
+      depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE, DEPOSIT_STATUS.EMERGENCY_UNLOCKED] },
       deviceEnrollmentStatus: {
         $in: [ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED, ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED]
       }
@@ -846,6 +956,12 @@ const releaseAllDevices = async (req, res) => {
         actorUser: req.user
       });
       if (outcome.ok) {
+        await holdStudentCheckInForUnlock({
+          studentId: row.studentId,
+          batchId: outcome.deposit?.batchId,
+          actorUser: req.user,
+          reason: 'Bulk unlock by Admin — On-Site Check-In placed on Hold'
+        }).catch(() => {});
         results.push({
           studentId: row.studentId,
           commandId: outcome.command.commandId,
@@ -857,7 +973,7 @@ const releaseAllDevices = async (req, res) => {
     }
 
     res.status(200).json({
-      message: `Issued ${results.length} individual release command(s). Each device remains Pending Release until its Android app confirms kiosk unlock.`,
+      message: `Unlocked ${results.length} device(s) & placed On-Site Check-In on Hold.`,
       totalRequested: results.length,
       commands: results
     });
@@ -866,7 +982,7 @@ const releaseAllDevices = async (req, res) => {
   }
 };
 
-// @desc    Mentor/Admin issues remote LOCK command for an enrolled device
+// @desc    Mentor/Admin issues remote LOCK command for an enrolled device & resumes held Check-In
 // @route   POST /api/mobile-deposit/lock/:studentId
 // @access  Private (Mentor for assigned student OR Admin)
 const lockStudentDevice = async (req, res) => {
@@ -886,10 +1002,18 @@ const lockStudentDevice = async (req, res) => {
       return res.status(outcome.statusCode).json({ message: outcome.message });
     }
 
+    const resumeRes = await resumeStudentCheckInForLock({
+      studentId,
+      batchId: outcome.deposit?.batchId,
+      actorUser: req.user,
+      reason: 'Mobile locked by Staff — On-Site Check-In resumed'
+    }).catch(() => ({ resumed: false }));
+
     res.status(200).json({
       message: outcome.fcmDelivered
-        ? 'Lock command sent via FCM. Awaiting device lock confirmation.'
-        : 'Lock command queued (Pending Lock) — device will enter kiosk lock when online.',
+        ? 'Lock command sent & On-Site Check-In resumed.'
+        : 'Lock command queued & On-Site Check-In resumed.',
+      checkInResumed: Boolean(resumeRes.resumed),
       commandId: outcome.command.commandId,
       commandStatus: outcome.command.commandStatus,
       depositStatus: outcome.deposit.depositStatus,
@@ -959,10 +1083,12 @@ const acknowledgeDeviceCommand = async (req, res) => {
       if (command.commandType === COMMAND_TYPE.RELEASE) {
         deposit.depositStatus = DEPOSIT_STATUS.RELEASED;
         deposit.isKioskLocked = false;
+        deposit.emergencyUnlockUntil = null;
         deposit.releaseTime = now;
       } else {
         deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
         deposit.isKioskLocked = true;
+        deposit.emergencyUnlockUntil = null;
         deposit.depositTime = now;
         deposit.releaseTime = null;
       }
@@ -1003,7 +1129,7 @@ const acknowledgeDeviceCommand = async (req, res) => {
   }
 };
 
-// @desc    Mentor/Admin retrieves today's 6-digit Offline Emergency Unlock PIN for a student's locked phone
+// @desc    Mentor/Admin retrieves single-use 6-digit Emergency PIN (unlocks phone for 1 hour only, then re-locks)
 // @route   GET /api/mobile-deposit/offline-pin/:studentId
 // @access  Private (Mentor / Admin)
 const getOfflineUnlockPin = async (req, res) => {
@@ -1023,11 +1149,8 @@ const getOfflineUnlockPin = async (req, res) => {
 
     const now = new Date();
     const dateStr = String(req.query?.dateStr || getISTDateStr(now)).slice(0, 10);
-    const pin = generateDailyOfflineUnlockPin({
-      studentId: deposit.studentId,
-      deviceId: deposit.deviceId,
-      dateStr
-    });
+    const pinEpoch = Math.max(0, Number(deposit.emergencyPinEpoch || 0));
+    const pin = DEFAULT_OFFLINE_EMERGENCY_PIN;
 
     await writeDepositLog({
       studentId: deposit.studentId,
@@ -1036,8 +1159,8 @@ const getOfflineUnlockPin = async (req, res) => {
       actorRole: req.user.role,
       deviceId: deposit.deviceId,
       action: 'OFFLINE_UNLOCK_PIN_VIEWED',
-      result: 'GENERATED',
-      details: `Staff ${req.user.name || req.user.role} generated offline emergency unlock PIN for ${dateStr}`
+      result: 'DEFAULT_EMERGENCY_PIN',
+      details: `Staff ${req.user.name || req.user.role} viewed default 1-hour Offline Emergency PIN`
     });
 
     res.json({
@@ -1045,15 +1168,18 @@ const getOfflineUnlockPin = async (req, res) => {
       deviceId: deposit.deviceId,
       deviceModel: deposit.deviceModel || '',
       dateStr,
+      pinEpoch,
       pin,
-      autoUnlockAt: getNextISTMidnightDate(now)
+      durationMinutes: 60,
+      temporaryOnly: true,
+      autoUnlockAt: null
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
 };
 
-// @desc    Student device syncs after unlocking locally via Mentor's 6-digit Offline Emergency PIN
+// @desc    Student device activates/syncs a temporary 1-hour Emergency PIN unlock (auto re-locks after 1 hour)
 // @route   POST /api/mobile-deposit/unlock-offline-pin
 // @access  Private (Student)
 const unlockViaOfflinePin = async (req, res) => {
@@ -1061,7 +1187,7 @@ const unlockViaOfflinePin = async (req, res) => {
     if (req.user.role !== 'student') {
       return res.status(403).json({ message: 'Student account required.' });
     }
-    const { deviceId, pin, dateStr } = req.body || {};
+    const { deviceId, pin, dateStr, pinEpoch, unlockedAtMs } = req.body || {};
     const cleanDeviceId = String(deviceId || '').trim();
     if (!cleanDeviceId || !pin) {
       return res.status(400).json({ message: 'deviceId and 6-digit PIN are required.' });
@@ -1072,36 +1198,87 @@ const unlockViaOfflinePin = async (req, res) => {
       return res.status(404).json({ message: 'Registered device record mismatch.' });
     }
 
+    const cleanPin = String(pin || '').trim();
     const now = new Date();
     const targetDateStr = String(dateStr || getISTDateStr(now)).slice(0, 10);
-    const valid = verifyOfflineUnlockPin({
-      studentId: req.user._id,
-      deviceId: cleanDeviceId,
-      dateStr: targetDateStr,
-      enteredPin: pin
-    });
-    if (!valid) {
-      return res.status(403).json({ message: 'Invalid Offline Emergency Unlock PIN.' });
+    const currentEpoch = Math.max(0, Number(deposit.emergencyPinEpoch || 0));
+    const isDefaultPin = cleanPin === DEFAULT_OFFLINE_EMERGENCY_PIN;
+    const candidateEpochs = Number.isFinite(Number(pinEpoch))
+      ? [Math.max(0, Number(pinEpoch))]
+      : [currentEpoch, currentEpoch + 1, currentEpoch + 2, currentEpoch + 3, currentEpoch + 4, currentEpoch + 5];
+
+    let matchedEpoch = isDefaultPin ? currentEpoch : -1;
+    if (matchedEpoch < 0) {
+      for (const ep of candidateEpochs) {
+        if (ep < currentEpoch) continue;
+        if (verifyOfflineUnlockPin({
+          studentId: req.user._id,
+          deviceId: cleanDeviceId,
+          dateStr: targetDateStr,
+          enteredPin: cleanPin,
+          pinEpoch: ep
+        })) {
+          matchedEpoch = ep;
+          break;
+        }
+      }
     }
 
-    deposit.depositStatus = DEPOSIT_STATUS.RELEASED;
-    deposit.isKioskLocked = false;
-    deposit.releaseTime = now;
+    if (matchedEpoch < 0) {
+      return res.status(403).json({ message: 'Invalid Emergency PIN.' });
+    }
+
+    // Preserve exact offline unlock window if device synced later, clamped safely to [now - 60m, now]
+    const rawUnlockMs = Number(unlockedAtMs);
+    const effectiveUnlockMs = Number.isFinite(rawUnlockMs) && rawUnlockMs > 0
+      ? Math.max(now.getTime() - EMERGENCY_UNLOCK_DURATION_MS, Math.min(now.getTime(), rawUnlockMs))
+      : now.getTime();
+    const emergencyUnlockUntil = new Date(effectiveUnlockMs + EMERGENCY_UNLOCK_DURATION_MS);
+    const alreadyExpired = emergencyUnlockUntil.getTime() <= now.getTime();
+
+    if (!isDefaultPin) {
+      deposit.emergencyPinEpoch = matchedEpoch + 1;
+    }
+    deposit.emergencyUnlockCount = Number(deposit.emergencyUnlockCount || 0) + 1;
     deposit.lastSync = now;
+
+    if (alreadyExpired) {
+      deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
+      deposit.isKioskLocked = true;
+      deposit.emergencyUnlockUntil = null;
+      await resumeStudentCheckInForLock({
+        studentId: deposit.studentId,
+        batchId: deposit.batchId,
+        actorUser: req.user,
+        reason: '1-hour Emergency PIN expired — On-Site Check-In resumed',
+        now
+      }).catch(() => {});
+    } else {
+      deposit.depositStatus = DEPOSIT_STATUS.EMERGENCY_UNLOCKED;
+      deposit.isKioskLocked = false;
+      deposit.emergencyUnlockUntil = emergencyUnlockUntil;
+      await holdStudentCheckInForUnlock({
+        studentId: deposit.studentId,
+        batchId: deposit.batchId,
+        actorUser: req.user,
+        reason: 'Emergency PIN 1-hour unlock active — On-Site Check-In on Hold',
+        now
+      }).catch(() => {});
+    }
     await deposit.save();
 
     await MobileDepositCommand.updateMany(
       {
         studentId: req.user._id,
         deviceId: cleanDeviceId,
-        commandType: COMMAND_TYPE.RELEASE,
+        commandType: COMMAND_TYPE.LOCK,
         commandStatus: { $in: ACTIVE_COMMAND_STATUSES }
       },
       {
         $set: {
           commandStatus: COMMAND_STATUS.ACKNOWLEDGED,
           acknowledgedAt: now,
-          acknowledgementResult: 'UNLOCKED_VIA_OFFLINE_PIN'
+          acknowledgementResult: 'SUPERSEDED_BY_EMERGENCY_PIN_1H'
         }
       }
     );
@@ -1112,21 +1289,33 @@ const unlockViaOfflinePin = async (req, res) => {
       actorId: req.user._id,
       actorRole: 'student',
       deviceId: cleanDeviceId,
-      action: 'UNLOCKED_VIA_OFFLINE_PIN',
-      result: 'RELEASED',
-      details: `Unlocked via Offline Emergency PIN (${targetDateStr})`
+      action: 'EMERGENCY_PIN_1H_UNLOCK',
+      result: alreadyExpired ? 'RE_LOCKED_EXPIRED' : 'EMERGENCY_UNLOCKED_1H',
+      details: `Emergency PIN (epoch #${matchedEpoch}) unlocked device for 1 hour until ${emergencyUnlockUntil.toISOString()}`
     });
 
     emitDashboardUpdate({
       studentId: deposit.studentId,
       mentorId: deposit.mentorId,
-      action: 'UNLOCKED_VIA_OFFLINE_PIN',
-      depositStatus: DEPOSIT_STATUS.RELEASED
+      action: alreadyExpired ? 'AUTO_RELOCKED_AFTER_1H' : 'EMERGENCY_UNLOCKED_1H',
+      depositStatus: deposit.depositStatus
+    });
+
+    const nextPinMeta = buildOfflinePinMetadata({
+      studentId: req.user._id,
+      deviceId: cleanDeviceId,
+      pinEpoch: deposit.emergencyPinEpoch,
+      now
     });
 
     res.json({
-      unlocked: true,
-      deposit
+      unlocked: !alreadyExpired,
+      temporary: true,
+      durationMinutes: 60,
+      consumedPinEpoch: matchedEpoch,
+      emergencyUnlockUntil: deposit.emergencyUnlockUntil,
+      deposit,
+      ...nextPinMeta
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -1183,6 +1372,70 @@ const reportTamperEvent = async (req, res) => {
   }
 };
 
+const reconcileExpiredEmergencyUnlocks = async (now = new Date(), scopedStudentIds = null) => {
+  const query = {
+    depositStatus: DEPOSIT_STATUS.EMERGENCY_UNLOCKED,
+    emergencyUnlockUntil: { $ne: null, $lte: now }
+  };
+  if (Array.isArray(scopedStudentIds) && scopedStudentIds.length > 0) {
+    query.studentId = { $in: scopedStudentIds };
+  }
+  const expired = await MobileDeposit.find(query);
+  if (expired.length === 0) return { relockedCount: 0 };
+
+  let relockedCount = 0;
+  for (const deposit of expired) {
+    try {
+      deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
+      deposit.isKioskLocked = true;
+      deposit.emergencyUnlockUntil = null;
+      await deposit.save();
+      relockedCount += 1;
+
+      await resumeStudentCheckInForLock({
+        studentId: deposit.studentId,
+        batchId: deposit.batchId,
+        actorUser: { _id: deposit.mentorId || deposit.studentId, role: 'system', name: 'System 1H Re-Lock' },
+        reason: '1-hour Emergency PIN expired; device locked & Check-In resumed',
+        now
+      }).catch(() => {});
+
+      await writeDepositLog({
+        studentId: deposit.studentId,
+        mentorId: deposit.mentorId,
+        actorId: deposit.mentorId || deposit.studentId,
+        actorRole: 'system',
+        deviceId: deposit.deviceId,
+        action: 'AUTO_RELOCKED_AFTER_1H',
+        result: 'DEPOSITED',
+        details: '1-hour Emergency PIN window expired; device automatically returned to locked state'
+      });
+
+      if (isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus) && deposit.deviceId) {
+        const spec = createSignedMobileCommandSpec({
+          studentId: deposit.studentId,
+          deviceId: deposit.deviceId,
+          commandType: COMMAND_TYPE.LOCK,
+          requestedBy: deposit.mentorId || deposit.studentId,
+          now
+        });
+        const cmd = await MobileDepositCommand.create(spec);
+        await dispatchCommandToDevice({ command: cmd, deposit });
+      }
+
+      emitDashboardUpdate({
+        studentId: deposit.studentId,
+        mentorId: deposit.mentorId,
+        action: 'AUTO_RELOCKED_AFTER_1H',
+        depositStatus: DEPOSIT_STATUS.DEPOSITED
+      });
+    } catch (err) {
+      console.error('[MobileDeposit] Emergency relock error:', err.message);
+    }
+  }
+  return { relockedCount };
+};
+
 /**
  * Helper called by mobileCollectionController when staff releases phones for Lunch / Class End
  * so any locked SRSMS Android kiosk device for those students automatically receives RELEASE.
@@ -1191,7 +1444,7 @@ const issueReleaseCommandsForStudentsSafe = async (studentIds = [], actorUser) =
   if (!Array.isArray(studentIds) || studentIds.length === 0 || !actorUser) return [];
   const deposits = await MobileDeposit.find({
     studentId: { $in: studentIds },
-    depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE] },
+    depositStatus: { $in: [DEPOSIT_STATUS.DEPOSITED, DEPOSIT_STATUS.PENDING_RELEASE, DEPOSIT_STATUS.EMERGENCY_UNLOCKED] },
     deviceEnrollmentStatus: {
       $in: [ENROLLMENT_STATUS.DEVICE_OWNER_ENROLLED, ENROLLMENT_STATUS.HYBRID_OVERLAY_ENROLLED]
     }
@@ -1226,5 +1479,6 @@ module.exports = {
   getOfflineUnlockPin,
   unlockViaOfflinePin,
   reportTamperEvent,
-  issueReleaseCommandsForStudentsSafe
+  issueReleaseCommandsForStudentsSafe,
+  reconcileExpiredEmergencyUnlocks
 };

@@ -17,6 +17,7 @@ const Batch = require('../models/Batch');
 const Enrollment = require('../models/Enrollment');
 const DisciplinaryPanelSession = require('../models/DisciplinaryPanelSession');
 const {
+  getStudentBankTransactions,
   freezeStudentBankAccounts,
   handleDisciplinaryPanelPresence,
   reconcileStaleDisciplinaryFreezes
@@ -362,6 +363,115 @@ test('disciplinary panel presence auto-freezes on enter and auto-unfreezes on le
     DisciplinaryPanelSession.findOneAndUpdate = origSessionFindOneAndUpdate;
     DisciplinaryPanelSession.deleteOne = origSessionDeleteOne;
     DisciplinaryPanelSession.countDocuments = origSessionCountDocuments;
+    DisciplinaryPanelSession.exists = origSessionExists;
+  }
+});
+
+test('getStudentBankTransactions enforces studentId validation and mentor batch authorization', async () => {
+  const mongoose = require('mongoose');
+  const BankTransaction = require('../models/BankTransaction');
+  const GamificationEvent = require('../models/GamificationEvent');
+
+  const makeRes = () => {
+    const out = { statusCode: 200, body: null };
+    out.status = (c) => {
+      out.statusCode = c;
+      return out;
+    };
+    out.json = (b) => {
+      out.body = b;
+      return out;
+    };
+    return out;
+  };
+
+  // Invalid ObjectId -> 400
+  const badRes = makeRes();
+  await getStudentBankTransactions(
+    { user: { _id: '65f0a1b2c3d4e5f607182999', role: 'admin' }, params: { studentId: 'invalid-id' }, query: {} },
+    badRes
+  );
+  assert.equal(badRes.statusCode, 400);
+
+  const origBatchFind = Batch.find;
+  const origEnrollmentExists = Enrollment.exists;
+  const origUserFindById = User.findById;
+  const origBankTxFind = BankTransaction.find;
+  const origBankTxAggregate = BankTransaction.aggregate;
+  const origEventFind = GamificationEvent.find;
+  const origSessionExists = DisciplinaryPanelSession.exists;
+
+  try {
+    const studentId = new mongoose.Types.ObjectId();
+    const mentorId = new mongoose.Types.ObjectId();
+    const batchId = new mongoose.Types.ObjectId();
+
+    Batch.find = () => ({ select: () => ({ lean: async () => [{ _id: batchId }] }) });
+    Enrollment.exists = async () => null; // Not in mentor's batch
+
+    const unauthRes = makeRes();
+    await getStudentBankTransactions(
+      { user: { _id: mentorId, role: 'mentor' }, params: { studentId: String(studentId) }, query: {} },
+      unauthRes
+    );
+    assert.equal(unauthRes.statusCode, 403);
+
+    // Authorized mentor for batch -> returns student statement & virtual card
+    Enrollment.exists = async () => ({ _id: new mongoose.Types.ObjectId() });
+    DisciplinaryPanelSession.exists = async () => null;
+    User.findById = () => ({
+      select: () => ({
+        lean: async () => ({
+          _id: studentId,
+          name: 'K. Dinesh',
+          rollNumber: '24HR1A3121',
+          role: 'student',
+          coins: 500,
+          bankVaultBalance: 100,
+          league: 'Gold'
+        })
+      })
+    });
+    BankTransaction.find = () => ({
+      sort: () => ({
+        limit: () => ({
+          lean: async () => [
+            {
+              _id: 'tx1',
+              direction: 'credit',
+              category: 'task_reward',
+              amount: 300,
+              balanceAfter: 500,
+              description: 'Task graded bonus',
+              createdAt: new Date('2026-12-18T00:10:00.000Z')
+            }
+          ]
+        })
+      })
+    });
+    BankTransaction.aggregate = async () => [
+      { _id: { direction: 'credit', category: 'task_reward' }, total: 300, count: 1 }
+    ];
+    GamificationEvent.find = () => ({ sort: () => ({ limit: () => ({ lean: async () => [] }) }) });
+
+    const okRes = makeRes();
+    await getStudentBankTransactions(
+      { user: { _id: mentorId, role: 'mentor' }, params: { studentId: String(studentId) }, query: {} },
+      okRes
+    );
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.body.student.name, 'K. Dinesh');
+    assert.equal(okRes.body.balances.wallet, 500);
+    assert.equal(okRes.body.summary.totalCredited, 300);
+    assert.equal(okRes.body.transactions.length, 1);
+    assert.equal(okRes.body.transactions[0].description, 'Task graded bonus');
+  } finally {
+    Batch.find = origBatchFind;
+    Enrollment.exists = origEnrollmentExists;
+    User.findById = origUserFindById;
+    BankTransaction.find = origBankTxFind;
+    BankTransaction.aggregate = origBankTxAggregate;
+    GamificationEvent.find = origEventFind;
     DisciplinaryPanelSession.exists = origSessionExists;
   }
 });

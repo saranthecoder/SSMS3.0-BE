@@ -80,6 +80,10 @@ const depositCycleSchema = new mongoose.Schema({
   checkInGranted: {
     type: Boolean,
     default: false
+  },
+  heldCheckIn: {
+    type: Boolean,
+    default: false
   }
 }, { _id: false });
 
@@ -195,6 +199,28 @@ const mobileCollectionRecordSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
     default: null
+  },
+  checkInOnHold: {
+    type: Boolean,
+    default: false
+  },
+  checkInHoldAt: {
+    type: Date,
+    default: null
+  },
+  checkInHoldBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  checkInHoldWasActive: {
+    type: Boolean,
+    default: false
+  },
+  checkInHoldReason: {
+    type: String,
+    trim: true,
+    default: ''
   },
   auditLogs: [recordAuditSchema]
 }, {

@@ -27,6 +27,7 @@ const {
 } = require('../controllers/gamificationController');
 const {
   getBankAccount,
+  getStudentBankTransactions,
   manageVaultBalance,
   searchStudentByRollNumber,
   lookupBankAccount,
@@ -53,6 +54,7 @@ router.get('/bank/lookup-account', protect, lookupBankAccount);
 router.post('/bank/transfer', protect, transferBankCoins);
 router.get('/bank/mentor-treasury', protect, mentorOrAdmin, getMentorTreasury);
 router.get('/bank/treasury-students', protect, mentorOrAdmin, getTreasuryStudents);
+router.get('/bank/student-transactions/:studentId', protect, mentorOrAdmin, getStudentBankTransactions);
 router.post('/bank/send-rewards', protect, mentorOrAdmin, sendTreasuryRewards);
 router.post('/bank/freeze', protect, mentorOrAdmin, freezeStudentBankAccounts);
 router.post('/bank/disciplinary-presence', protect, mentorOrAdmin, handleDisciplinaryPanelPresence);

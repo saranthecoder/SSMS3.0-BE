@@ -1,38 +1,43 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { sanitizeSidebarPreferences } from './sidebarPreferences.js';
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const { sanitizeSidebarPreferences } = require('./sidebarPreferences');
 
-test('sanitizeSidebarPreferences cleans paths, deduplicates, enforces pinned priority, and trims labels', () => {
-  const result = sanitizeSidebarPreferences({
-    pinnedPaths: ['/student/tasks', '/student/tasks', 'invalid-no-slash', '/student'],
-    hiddenPaths: ['/student/tasks', '/student/notes', 'bad'],
-    customLabels: {
-      '/student/tasks': '  My   Daily   Work  ',
-      '/student/notes': '   ',
-      'invalid-key': 'Should skip'
-    },
-    orderedPathsBySection: {
-      Learning: ['/student/leetcode', '/student/tasks', 'bad'],
-      Empty: ['bad']
-    },
-    sectionOrder: ['Learning', 'Main', 'Learning']
+describe('sanitizeSidebarPreferences', () => {
+  it('preserves customSections, customSectionNames, sectionAssignments, and sectionOrder safely', () => {
+    const cleaned = sanitizeSidebarPreferences({
+      pinnedPaths: ['/student/tasks'],
+      hiddenPaths: ['/student/tasks', '/student/notes'],
+      customLabels: { '/student/tasks': '  My   Daily Tasks  ' },
+      customSections: ['custom_daily_1', 'invalid_sec', 'custom_daily_1'],
+      customSectionNames: {
+        Main: 'Home Base',
+        custom_daily_1: '  Priority   Tools '
+      },
+      sectionAssignments: {
+        '/student/tasks': 'custom_daily_1',
+        badPath: 'Main'
+      },
+      orderedPathsBySection: {
+        custom_daily_1: ['/student/tasks']
+      },
+      sectionOrder: ['custom_daily_1', 'Main']
+    });
+
+    assert.deepEqual(cleaned.pinnedPaths, ['/student/tasks']);
+    assert.deepEqual(cleaned.hiddenPaths, ['/student/notes']);
+    assert.deepEqual(cleaned.customLabels, { '/student/tasks': 'My Daily Tasks' });
+    assert.deepEqual(cleaned.customSections, ['custom_daily_1']);
+    assert.deepEqual(cleaned.customSectionNames, {
+      Main: 'Home Base',
+      custom_daily_1: 'Priority Tools'
+    });
+    assert.deepEqual(cleaned.sectionAssignments, { '/student/tasks': 'custom_daily_1' });
+    assert.deepEqual(cleaned.orderedPathsBySection, { custom_daily_1: ['/student/tasks'] });
+    assert.deepEqual(cleaned.sectionOrder, ['custom_daily_1', 'Main']);
   });
 
-  assert.deepEqual(result, {
-    pinnedPaths: ['/student/tasks', '/student'],
-    hiddenPaths: ['/student/notes'],
-    customLabels: {
-      '/student/tasks': 'My Daily Work'
-    },
-    orderedPathsBySection: {
-      Learning: ['/student/leetcode', '/student/tasks']
-    },
-    sectionOrder: ['Learning', 'Main']
+  it('returns null when empty or non-object', () => {
+    assert.equal(sanitizeSidebarPreferences(null), null);
+    assert.equal(sanitizeSidebarPreferences({}), null);
   });
-});
-
-test('sanitizeSidebarPreferences returns null when empty or non-object', () => {
-  assert.equal(sanitizeSidebarPreferences(null), null);
-  assert.equal(sanitizeSidebarPreferences([]), null);
-  assert.equal(sanitizeSidebarPreferences({ pinnedPaths: [], hiddenPaths: [] }), null);
 });

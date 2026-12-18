@@ -845,7 +845,8 @@ const executeClusterBAllocationRun = async ({
   applyFutureRemovals = false,
   allowReplaceUnsubmitted = false,
   preloadedPlan = null,
-  perStudentHook = null
+  perStudentHook = null,
+  onProgress = null
 }) => {
   const previewCtx = await loadAllocationPreviewData({ pub, actorId: actor?._id, allowReplaceUnsubmitted, preloadedPlan });
   const { plan, diffPreview, latestRun } = previewCtx;
@@ -963,6 +964,25 @@ const executeClusterBAllocationRun = async ({
   });
 
   let batchWriteSucceeded = false;
+  let lastProgressEmitMs = 0;
+  const emitAllocProgress = (idx, sp) => {
+    if (typeof onProgress !== 'function') return;
+    const nowMs = Date.now();
+    const isEdge = idx === 0 || idx >= preparedEntries.length - 1;
+    if (!isEdge && nowMs - lastProgressEmitMs < 150) return;
+    lastProgressEmitMs = nowMs;
+    const sampleTask = sp?.toAdd?.[0] || sp?.unchangedTasks?.[0] || null;
+    try {
+      onProgress({
+        completedStudents: idx + 1,
+        totalStudents: preparedEntries.length,
+        tierPercent: Number(sp?.approvedWorkloadPercent || 0),
+        studentName: sp?.studentName || '',
+        currentTaskTitle: sampleTask?.allocatedTitle || sampleTask?.taskTitleSnapshot || ''
+      });
+    } catch {}
+  };
+
   if (typeof perStudentHook !== 'function') {
     const combinedOps = [];
     preparedEntries.forEach((entry) => {
@@ -979,7 +999,9 @@ const executeClusterBAllocationRun = async ({
   }
 
   if (batchWriteSucceeded) {
-    for (const { sp, allocatedTaskIds, newlyTargetedCount, removedFutureCount } of preparedEntries) {
+    for (let idx = 0; idx < preparedEntries.length; idx += 1) {
+      const { sp, allocatedTaskIds, newlyTargetedCount, removedFutureCount } = preparedEntries[idx];
+      emitAllocProgress(idx, sp);
       let notified = false;
       if (newlyTargetedCount > 0 || (effectiveRunType === 'retry_failed' && (sp.unchangedCount || 0) > 0)) {
         const notifyIds = allocatedTaskIds.length > 0 ? allocatedTaskIds : (sp.unchangedTasks || []).map(u => u.taskId);
@@ -2760,8 +2782,32 @@ const assignDailyClusterBSplit = async (req, res) => {
       endTime,
       roundingRule = 'round',
       approvalNote = '',
-      replaceExisting = false
+      replaceExisting = false,
+      operationId = ''
     } = req.body;
+
+    const emitSplitProgress = (payload) => {
+      try {
+        const msg = {
+          operationId: String(operationId || ''),
+          batchId: String(batchId || ''),
+          dateStr: String(rawDateStr || ''),
+          ...payload
+        };
+        if (req.user?._id) {
+          socketHandlers.emitToUser?.(req.user._id.toString(), 'workload-split-assign-progress', msg);
+        }
+        if (batchId && batchId !== 'all') {
+          socketHandlers.emitToBatch?.(String(batchId), 'workload-split-assign-progress', msg);
+        }
+      } catch {}
+    };
+
+    emitSplitProgress({
+      phase: 'validating',
+      percent: 12,
+      message: 'Validating Cluster A source tasks and Cluster B student rosters...'
+    });
 
     const shouldReplace = Boolean(replaceExisting);
     const ctx = await validateDailySplitRequest({
@@ -2773,6 +2819,13 @@ const assignDailyClusterBSplit = async (req, res) => {
       startTime,
       endTime,
       loadExistingActive: !shouldReplace
+    });
+
+    emitSplitProgress({
+      phase: 'publishing',
+      percent: 28,
+      message: `Publishing daily Cluster B workload snapshot (${ctx.validSourceTasks.length} tasks)...`,
+      currentTaskTitle: ctx.validSourceTasks[0]?.title || ''
     });
 
     const snap = await createVersionedPublicationSnapshot({
@@ -2792,6 +2845,12 @@ const assignDailyClusterBSplit = async (req, res) => {
     }
     const createdPub = snap.publication;
 
+    emitSplitProgress({
+      phase: 'calculating',
+      percent: 48,
+      message: 'Calculating % load schedules across 100%, 75%, 50%, and 25% tiers...'
+    });
+
     const calcRes = await runClusterBCalculationForPublication(createdPub, {
       roundingRule: normalizeRoundingRule(roundingRule),
       strictPercentReduction: true,
@@ -2799,6 +2858,12 @@ const assignDailyClusterBSplit = async (req, res) => {
       preserveExistingActive: !shouldReplace,
       scheduleOverride: ctx.scheduleOverride,
       preloadedInputs: ctx.inputs
+    });
+
+    emitSplitProgress({
+      phase: 'allocating',
+      percent: 60,
+      message: 'Allocating tasks to Cluster B students...'
     });
 
     const allocRes = await executeClusterBAllocationRun({
@@ -2810,10 +2875,30 @@ const assignDailyClusterBSplit = async (req, res) => {
       // Keep previously assigned Cluster B tasks intact when adding new loads unless replaceExisting=true is explicitly requested
       applyFutureRemovals: shouldReplace,
       allowReplaceUnsubmitted: shouldReplace,
-      preloadedPlan: calcRes.plan
+      preloadedPlan: calcRes.plan,
+      onProgress: ({ completedStudents, totalStudents, tierPercent, studentName, currentTaskTitle }) => {
+        const ratio = totalStudents > 0 ? completedStudents / totalStudents : 1;
+        const pct = Math.min(96, 60 + Math.round(ratio * 36));
+        emitSplitProgress({
+          phase: 'allocating',
+          percent: pct,
+          tierPercent,
+          studentName,
+          currentTaskTitle,
+          completedStudents,
+          totalStudents,
+          message: `Allocating ${tierPercent || ''}% load (${completedStudents}/${totalStudents} students)${currentTaskTitle ? ` — ${currentTaskTitle}` : ''}`
+        });
+      }
     });
 
     const tierSummaries = summarizePlanByPercentTier(calcRes.plan);
+
+    emitSplitProgress({
+      phase: 'completed',
+      percent: 100,
+      message: 'All Cluster B tasks allocated & scheduled!'
+    });
 
     try {
       socketHandlers.emitToBatch(ctx.batch._id.toString(), 'weekly_workload_published', {

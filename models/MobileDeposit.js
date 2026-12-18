@@ -46,7 +46,7 @@ const mobileDepositSchema = new mongoose.Schema({
   },
   depositStatus: {
     type: String,
-    enum: ['NOT_DEPOSITED', 'DEPOSITED', 'PENDING_RELEASE', 'RELEASED', 'PENDING_LOCK'],
+    enum: ['NOT_DEPOSITED', 'DEPOSITED', 'PENDING_RELEASE', 'RELEASED', 'PENDING_LOCK', 'EMERGENCY_UNLOCKED'],
     default: 'NOT_DEPOSITED',
     required: true,
     index: true
@@ -54,6 +54,19 @@ const mobileDepositSchema = new mongoose.Schema({
   isKioskLocked: {
     type: Boolean,
     default: false
+  },
+  emergencyUnlockUntil: {
+    type: Date,
+    default: null,
+    index: true
+  },
+  emergencyPinEpoch: {
+    type: Number,
+    default: 0
+  },
+  emergencyUnlockCount: {
+    type: Number,
+    default: 0
   },
   tamperCount: {
     type: Number,
