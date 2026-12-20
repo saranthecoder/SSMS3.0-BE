@@ -820,7 +820,7 @@ const getTreasuryStudents = async (req, res) => {
 // @access  Private (Mentor/Admin)
 const sendTreasuryRewards = async (req, res) => {
   try {
-    const { studentIds = [], amountPerStudent, reason = '' } = req.body || {};
+    const { studentIds = [], amountPerStudent, reason = '', isSystemReward = false } = req.body || {};
     const uniqueIds = [...new Set((Array.isArray(studentIds) ? studentIds : []).map(String).filter(id => mongoose.Types.ObjectId.isValid(id)))];
     const perStudent = Math.floor(Number(amountPerStudent));
 
@@ -832,16 +832,26 @@ const sendTreasuryRewards = async (req, res) => {
     }
 
     const totalRequired = uniqueIds.length * perStudent;
-    const senderUpdated = await User.findOneAndUpdate(
-      { _id: req.user._id, coins: { $gte: totalRequired } },
-      { $inc: { coins: -totalRequired } },
-      { returnDocument: 'after' }
-    ).select('name role coins').lean();
+    let senderUpdated = null;
+    let finalSenderCoins = 0;
 
-    if (!senderUpdated) {
-      return res.status(400).json({
-        message: `Insufficient SR Bank Treasury balance. Need ${totalRequired.toLocaleString()} Coins for ${uniqueIds.length} student(s).`
-      });
+    if (isSystemReward) {
+      // Official Leaderboard / System Rewards: never deduct from Mentor/Admin balance
+      senderUpdated = await User.findById(req.user._id).select('name role coins').lean();
+      finalSenderCoins = senderUpdated?.coins ?? 0;
+    } else {
+      senderUpdated = await User.findOneAndUpdate(
+        { _id: req.user._id, coins: { $gte: totalRequired } },
+        { $inc: { coins: -totalRequired } },
+        { returnDocument: 'after' }
+      ).select('name role coins').lean();
+
+      if (!senderUpdated) {
+        return res.status(400).json({
+          message: `Insufficient SR Bank Treasury balance. Need ${totalRequired.toLocaleString()} Coins for ${uniqueIds.length} student(s).`
+        });
+      }
+      finalSenderCoins = senderUpdated.coins || 0;
     }
 
     const students = await User.find({ _id: { $in: uniqueIds }, role: 'student' })
@@ -849,15 +859,15 @@ const sendTreasuryRewards = async (req, res) => {
       .lean();
 
     if (students.length === 0) {
-      // Roll back sender deduction if no valid student accounts matched
-      await User.findByIdAndUpdate(req.user._id, { $inc: { coins: totalRequired } });
+      if (!isSystemReward) {
+        await User.findByIdAndUpdate(req.user._id, { $inc: { coins: totalRequired } });
+      }
       return res.status(404).json({ message: 'No matching student accounts found.' });
     }
 
     const actualTotalCost = students.length * perStudent;
     const unusedRefund = totalRequired - actualTotalCost;
-    let finalSenderCoins = senderUpdated.coins || 0;
-    if (unusedRefund > 0) {
+    if (!isSystemReward && unusedRefund > 0) {
       const refunded = await User.findByIdAndUpdate(
         req.user._id,
         { $inc: { coins: unusedRefund } },
@@ -866,25 +876,27 @@ const sendTreasuryRewards = async (req, res) => {
       finalSenderCoins = refunded?.coins ?? finalSenderCoins;
     }
 
-    const cleanReason = String(reason || '').trim() || 'SR Bank Treasury Reward';
-    const refId = `treasury-reward:${Date.now()}`;
-    const senderName = senderUpdated.name || (senderUpdated.role === 'admin' ? 'Admin' : 'Mentor');
-    const accountType = senderUpdated.role === 'admin' ? 'admin' : 'mentor';
+    const cleanReason = String(reason || '').trim() || (isSystemReward ? 'Official Leaderboard Reward' : 'SR Bank Treasury Reward');
+    const refId = isSystemReward ? `leaderboard-reward:${Date.now()}` : `treasury-reward:${Date.now()}`;
+    const senderName = senderUpdated?.name || (senderUpdated?.role === 'admin' ? 'Admin' : 'Mentor');
+    const accountType = senderUpdated?.role === 'admin' ? 'admin' : 'mentor';
 
-    const namesPreview = students.slice(0, 3).map(s => s.name).join(', ')
-      + (students.length > 3 ? ` +${students.length - 3} more` : '');
+    if (!isSystemReward) {
+      const namesPreview = students.slice(0, 3).map(s => s.name).join(', ')
+        + (students.length > 3 ? ` +${students.length - 3} more` : '');
 
-    await recordBankTransaction({
-      userId: req.user._id,
-      accountType,
-      direction: 'debit',
-      category: 'pool_distribution',
-      amount: actualTotalCost,
-      balanceAfter: finalSenderCoins,
-      referenceId: refId,
-      counterpartyName: namesPreview,
-      description: `Sent Treasury Reward (${perStudent.toLocaleString()} x ${students.length} students): ${cleanReason}`
-    });
+      await recordBankTransaction({
+        userId: req.user._id,
+        accountType,
+        direction: 'debit',
+        category: 'pool_distribution',
+        amount: actualTotalCost,
+        balanceAfter: finalSenderCoins,
+        referenceId: refId,
+        counterpartyName: namesPreview,
+        description: `Sent Treasury Reward (${perStudent.toLocaleString()} x ${students.length} students): ${cleanReason}`
+      });
+    }
 
     await Promise.all(
       students.map(async (stu) => {
@@ -915,29 +927,29 @@ const sendTreasuryRewards = async (req, res) => {
             userId: stu._id,
             accountType: 'student',
             direction: 'credit',
-            category: 'pool_distribution',
+            category: isSystemReward ? 'leaderboard_dist' : 'pool_distribution',
             amount: perStudent,
             balanceAfter: nextBal,
             counterpartyUserId: req.user._id,
-            counterpartyName: `${senderName} (SR Bank Treasury)`,
+            counterpartyName: isSystemReward ? 'SRMS Official Leaderboard Reward' : `${senderName} (SR Bank Treasury)`,
             referenceId: `${refId}:${stu._id}`,
-            description: `SR Bank Treasury Reward: ${cleanReason}`
+            description: isSystemReward ? cleanReason : `SR Bank Treasury Reward: ${cleanReason}`
           }),
           GamificationEvent.create({
             userId: stu._id,
             eventType: 'coins_earned',
             coinsChange: perStudent,
-            reason: `SR Bank Treasury Reward: ${cleanReason}`,
-            metadata: { awardedBy: req.user._id, awardedByName: senderName }
+            reason: isSystemReward ? cleanReason : `SR Bank Treasury Reward: ${cleanReason}`,
+            metadata: { awardedBy: req.user._id, awardedByName: senderName, isSystemReward: Boolean(isSystemReward) }
           })
         ]);
 
         try {
           socketHandlers.emitToUser(String(stu._id), 'coins-received', {
-            sender: { _id: req.user._id, name: senderName },
+            sender: { _id: req.user._id, name: isSystemReward ? 'SRMS Rewards' : senderName },
             amount: perStudent,
             newCoins: nextBal,
-            reason: `SR Bank Treasury Reward: ${cleanReason}`
+            reason: isSystemReward ? cleanReason : `SR Bank Treasury Reward: ${cleanReason}`
           });
         } catch {}
       })
