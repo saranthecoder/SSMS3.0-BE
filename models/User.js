@@ -93,6 +93,8 @@ const userSchema = new mongoose.Schema({
   spinTickets: { type: Number, default: 0 },
   lastDailySpinDate: { type: Date, default: null },
   dailySpinCount: { type: Number, default: 0 },
+  lastMysteryBoxPurchaseWeek: { type: String, default: '' },
+  lastMysteryBoxPurchaseAt: { type: Date, default: null },
 
   // ─── Mentor Appreciation ───
   mentorPoints: { type: Number, default: 0 },

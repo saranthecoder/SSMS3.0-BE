@@ -45,6 +45,21 @@ const SHOP_ITEMS = [
   { name: 'Phineas Flynn', category: 'avatar', rarity: 'Rare', cost: 48000, value: '/avatars/phineas.svg', description: 'Summer inventor building impossible projects every day.' },
   { name: 'Dexter', category: 'avatar', rarity: 'Rare', cost: 56000, value: '/avatars/dexter.svg', description: 'Boy genius running a secret coding laboratory.' },
 
+  // Cartoon Network Legends (Nano Banana HD Portraits)
+  { name: 'Johnny Bravo', category: 'avatar', rarity: 'Rare', cost: 42000, value: '/avatars/johnny_bravo.png', description: 'Shades, pompadour, and unstoppable confidence energy.' },
+  { name: 'Courage', category: 'avatar', rarity: 'Rare', cost: 46000, value: '/avatars/courage.png', description: 'The brave little pink dog who conquers every fear.' },
+  { name: 'Blossom', category: 'avatar', rarity: 'Rare', cost: 48000, value: '/avatars/blossom.png', description: 'Commander and the leader of the Powerpuff Girls.' },
+  { name: 'Buttercup', category: 'avatar', rarity: 'Rare', cost: 50000, value: '/avatars/buttercup.png', description: 'The toughest fighter with emerald energy.' },
+  { name: 'Samurai Jack', category: 'avatar', rarity: 'Epic', cost: 88000, value: '/avatars/samurai_jack.png', description: 'Disciplined samurai wielding the sacred magic katana.' },
+  { name: 'Jake the Dog', category: 'avatar', rarity: 'Rare', cost: 58000, value: '/avatars/jake.png', description: 'Shape-shifting best friend ready for every quest.' },
+
+  // Pogo & Indian Cartoon Favorites (Nano Banana HD Portraits)
+  { name: 'Chutki', category: 'avatar', rarity: 'Common', cost: 24000, value: '/avatars/chutki.png', description: 'The smart and loyal best friend of Chhota Bheem.' },
+  { name: 'Mighty Raju', category: 'avatar', rarity: 'Epic', cost: 82000, value: '/avatars/mighty_raju.png', description: 'Super-powered young defender flying over Aryanagar.' },
+  { name: 'Patlu', category: 'avatar', rarity: 'Common', cost: 34000, value: '/avatars/patlu.png', description: 'The clever strategist and Motu best friend.' },
+  { name: 'Kris (Roll No. 21)', category: 'avatar', rarity: 'Rare', cost: 62000, value: '/avatars/kris.png', description: 'Cool blue-skinned hero outsmarting Kanishk every day.' },
+  { name: 'Little Singham', category: 'avatar', rarity: 'Epic', cost: 90000, value: '/avatars/little_singham.png', description: 'Youngest super-cop protecting Mirchi Nagar.' },
+
   // ============================================
   // ANIME AVATARS (Nano Banana HD Portraits + Hyped Pricing)
   // ============================================

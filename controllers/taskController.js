@@ -1651,6 +1651,7 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     return buildDailyWorkloadBonusSummary({ onsiteTasks: [], wfhTasks: [], now, dateStr });
   }
 
+  const BatchModel = require('../models/Batch');
   const [rawTasks, memberships, submissions, allocationCtx, claims, batches] = await Promise.all([
     Task.find({ batchId: { $in: myBatchIds }, status: { $ne: 'draft' } })
       .populate('clusterId', 'name color isDeleted')
@@ -1660,7 +1661,7 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     Submission.find({ studentId }).select('taskId status submittedAt createdAt').lean(),
     loadStudentAllocationVisibilityContext({ studentId, batchIds: myBatchIds }),
     WorkloadBonusClaim.find({ studentId, dateStr }).lean(),
-    Batch.find({ _id: { $in: myBatchIds } }).select('festivalDates').lean()
+    BatchModel.find({ _id: { $in: myBatchIds } }).select('festivalDates').lean()
   ]);
 
   const allFestivalDates = [];

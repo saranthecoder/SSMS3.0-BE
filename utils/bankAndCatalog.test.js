@@ -73,7 +73,7 @@ test('Gamification catalog has unique category+value entries, elevated prices, a
     }
   }
 
-  assert.equal(SHOP_ITEMS.length, 154);
+  assert.equal(SHOP_ITEMS.length, 165);
   assert.equal(seenThemes.size, 16);
   const goku = SHOP_ITEMS.find(i => i.name === 'Son Goku');
   const gojo = SHOP_ITEMS.find(i => i.name === 'Satoru Gojo');

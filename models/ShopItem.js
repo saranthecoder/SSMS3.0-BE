@@ -20,7 +20,15 @@ const shopItemSchema = new mongoose.Schema({
   availableUntil: { type: Date, default: null },
   isActive: { type: Boolean, default: true },
   requiredLevel: { type: Number, default: 1 },
-  sortOrder: { type: Number, default: 0 }
+  sortOrder: { type: Number, default: 0 },
+  themeConfig: {
+    primary: { type: String, default: '' },
+    accent: { type: String, default: '' },
+    surfaceTint: { type: String, default: '' },
+    glow: { type: String, default: '' },
+    festivalThemeId: { type: mongoose.Schema.Types.ObjectId, ref: 'FestivalTheme', default: null },
+    isFestivalEdition: { type: Boolean, default: false }
+  }
 }, {
   timestamps: true
 });

@@ -112,6 +112,13 @@ const getGamificationStatus = async (req, res) => {
         ? DAILY_FREE_SPINS
         : Math.max(0, DAILY_FREE_SPINS - (isSameDay(user.lastDailySpinDate, new Date()) ? (user.dailySpinCount || 0) : 0)),
       mysteryBoxPrices: MYSTERY_BOX_PRICES,
+      weeklyMysteryBoxLimit: 1,
+      mysteryBoxPurchasedThisWeek: (user.role === 'admin' || user.role === 'mentor')
+        ? false
+        : (user.lastMysteryBoxPurchaseWeek === getISTWeekKey(new Date())),
+      weeklyMysteryBoxLeft: (user.role === 'admin' || user.role === 'mentor')
+        ? 1
+        : (user.lastMysteryBoxPurchaseWeek === getISTWeekKey(new Date()) ? 0 : 1),
       spinSegments: SPIN_WHEEL_SEGMENTS.map(s => ({ label: s.label, color: s.color })),
       canClaimDailyLogin: (user.role === 'admin' || user.role === 'mentor') ? true : !isSameDay(user.lastLoginReward, new Date()),
       hasCheckedInToday,
@@ -618,7 +625,19 @@ const openChestEndpoint = async (req, res) => {
   }
 };
 
-// @desc    Buy a treasure chest / Mystery Box (coins deposited into Mentor account)
+// Monday-based IST week key (e.g. "2026-W51") for weekly Mystery Box limit
+const getISTWeekKey = (date = new Date()) => {
+  const istStr = date.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); // YYYY-MM-DD
+  const [y, m, d] = istStr.split('-').map(Number);
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = utc.getUTCDay() || 7; // Mon=1 .. Sun=7
+  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum); // Thursday of current ISO week
+  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((utc - yearStart) / 86400000) + 1) / 7);
+  return `${utc.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+};
+
+// @desc    Buy a treasure chest / Mystery Box (coins deposited into Mentor account; 1 per week per student)
 // @route   POST /api/gamification/buy-chest
 const buyChestEndpoint = async (req, res) => {
   try {
@@ -633,6 +652,14 @@ const buyChestEndpoint = async (req, res) => {
     }
 
     const isStaff = user.role === 'admin' || user.role === 'mentor';
+    const currentWeekKey = getISTWeekKey(new Date());
+    if (!isStaff && user.lastMysteryBoxPurchaseWeek === currentWeekKey) {
+      return res.status(400).json({
+        message: 'Weekly limit reached! You can purchase only 1 Mystery Box per week. Resets Monday 12:00 AM IST.',
+        weeklyLimitReached: true
+      });
+    }
+
     const basePrice = MYSTERY_BOX_PRICES[chestType];
     if (basePrice === undefined) {
       return res.status(400).json({ message: 'Invalid chest type' });
@@ -644,24 +671,41 @@ const buyChestEndpoint = async (req, res) => {
     }
 
     const chestObj = { type: chestType, earnedAt: new Date(), opened: false };
+    const filter = isStaff
+      ? { _id: user._id }
+      : {
+          _id: user._id,
+          coins: { $gte: cost },
+          isBankFrozen: { $ne: true },
+          lastMysteryBoxPurchaseWeek: { $ne: currentWeekKey }
+        };
+    const updateDoc = {
+      ...(cost > 0 ? { $inc: { coins: -cost } } : {}),
+      $push: { treasureChests: chestObj },
+      ...(!isStaff ? { $set: { lastMysteryBoxPurchaseWeek: currentWeekKey, lastMysteryBoxPurchaseAt: new Date() } } : {})
+    };
     const updatedUser = await User.findOneAndUpdate(
-      cost > 0 ? { _id: user._id, coins: { $gte: cost }, isBankFrozen: { $ne: true } } : { _id: user._id },
-      {
-        ...(cost > 0 ? { $inc: { coins: -cost } } : {}),
-        $push: { treasureChests: chestObj }
-      },
+      filter,
+      updateDoc,
       { returnDocument: 'after' }
     );
     if (!updatedUser) {
-      const fresh = await User.findById(user._id).select('role isBankFrozen bankFrozenReason').lean();
+      const fresh = await User.findById(user._id).select('role isBankFrozen bankFrozenReason lastMysteryBoxPurchaseWeek').lean();
       if (fresh?.role === 'student' && fresh?.isBankFrozen) {
         return res.status(403).json({ message: buildBankFrozenMessage(fresh), bankFrozen: true });
+      }
+      if (fresh?.role === 'student' && fresh?.lastMysteryBoxPurchaseWeek === currentWeekKey) {
+        return res.status(400).json({
+          message: 'Weekly limit reached! You can purchase only 1 Mystery Box per week. Resets Monday 12:00 AM IST.',
+          weeklyLimitReached: true
+        });
       }
       return res.status(400).json({ message: `Insufficient coins. Need ${cost.toLocaleString()} coins.` });
     }
 
     user.coins = updatedUser.coins;
     user.treasureChests = updatedUser.treasureChests;
+    user.lastMysteryBoxPurchaseWeek = updatedUser.lastMysteryBoxPurchaseWeek;
 
     const logTasks = [
       GamificationEvent.create({
@@ -690,7 +734,9 @@ const buyChestEndpoint = async (req, res) => {
       success: true,
       message: `Successfully purchased a ${chestType} Mystery Box!`,
       coins: user.coins,
-      chestsCount: user.treasureChests.filter(c => !c.opened).length
+      chestsCount: user.treasureChests.filter(c => !c.opened).length,
+      mysteryBoxPurchasedThisWeek: !isStaff,
+      weeklyMysteryBoxLeft: isStaff ? 1 : 0
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -1746,6 +1792,13 @@ const getGamificationGuide = async (req, res) => {
       ...guide,
       spinTicketPrice: SPIN_TICKET_PRICE,
       mysteryBoxPrices: MYSTERY_BOX_PRICES,
+      weeklyMysteryBoxLimit: 1,
+      mysteryBoxPurchasedThisWeek: (user.role === 'admin' || user.role === 'mentor')
+        ? false
+        : (user.lastMysteryBoxPurchaseWeek === getISTWeekKey(new Date())),
+      weeklyMysteryBoxLeft: (user.role === 'admin' || user.role === 'mentor')
+        ? 1
+        : (user.lastMysteryBoxPurchaseWeek === getISTWeekKey(new Date()) ? 0 : 1),
       festivalBonusMultiplier: FESTIVAL_SPECIAL_BONUS_MULTIPLIER,
       isSundaySpecial: special.isSundaySpecial,
       isFestivalSpecial: special.isFestivalSpecial,
