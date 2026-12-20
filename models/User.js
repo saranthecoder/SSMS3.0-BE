@@ -92,6 +92,7 @@ const userSchema = new mongoose.Schema({
   // ─── Spin Wheel ───
   spinTickets: { type: Number, default: 0 },
   lastDailySpinDate: { type: Date, default: null },
+  dailySpinCount: { type: Number, default: 0 },
 
   // ─── Mentor Appreciation ───
   mentorPoints: { type: Number, default: 0 },
@@ -99,6 +100,7 @@ const userSchema = new mongoose.Schema({
   // ─── Milestones Claimed ───
   claimedCodingMilestones: { type: [Number], default: [] },
   claimedAttendanceMilestones: { type: [Number], default: [] },
+  claimedAchievementBonuses: { type: [String], default: [] },
 
   // ─── Last Seen (Chat) ───
   lastSeen: { type: Date, default: null },

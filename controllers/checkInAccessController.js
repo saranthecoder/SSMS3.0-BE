@@ -12,7 +12,7 @@ const {
   resolveAutoScheduleTargetIds
 } = require('../utils/autoWfhScheduler');
 const { buildClusterKey, normalizeIdStr, attachClusterStudentCounts, resolveClusterTier, isBatchMentorOrAdmin } = require('../utils/clusterHelper');
-const { isSundayIST } = require('../utils/workloadBonusHelper');
+const { isSundayIST, resolveSpecialDayContext } = require('../utils/workloadBonusHelper');
 const {
   normalizeWorkloadFields,
   dedupeBulkWorkloads,
@@ -1301,7 +1301,10 @@ const getMyStatus = async (req, res) => {
       ? (activeGrants.length > 0 ? (activeGrants.find(g => g.accessType === 'wfh') || activeGrants[0]) : grants[0])
       : null;
 
-    const isSundayToday = isSundayIST(dateStr);
+    const specialDay = resolveSpecialDayContext({ dateStr, festivalDates: primaryBatch?.festivalDates });
+    const isSundayToday = specialDay.isSundaySpecial;
+    const isFestivalToday = specialDay.isFestivalSpecial;
+    const isWfhOnlySpecial = specialDay.wfhOnly;
     const mobBatchId = primaryGrant?.batchId || primaryBatch?._id || null;
     let mobileCollection = {
       enforced: false,
@@ -1309,6 +1312,10 @@ const getMyStatus = async (req, res) => {
       status: 'none',
       checkInBlocked: false,
       sundayExempt: isSundayToday,
+      festivalExempt: isFestivalToday,
+      festivalName: specialDay.festivalName,
+      specialType: specialDay.specialType,
+      specialTheme: specialDay.theme,
       message: ''
     };
     if (mobBatchId) {
@@ -1316,7 +1323,7 @@ const getMyStatus = async (req, res) => {
         MobileCollectionSession.findOne({ batchId: mobBatchId, dateStr }).select('sessionCode isActive isEnforced autoEnableCheckInOnConfirm qrRotatedAt').lean(),
         MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: mobBatchId, dateStr }).select('status scannedAt confirmedAt returnedAt depositCount initialCheckInGranted checkInOnHold checkInHoldAt checkInHoldReason notBroughtReason notBroughtRequestedAt adminReviewNote deviceTag').lean()
       ]);
-      const resolvedMobAccessType = isSundayToday
+      const resolvedMobAccessType = isWfhOnlySpecial
         ? 'wfh'
         : (primaryGrant?.accessType || ((!effectiveDw.onsiteAllocated && effectiveDw.wfhAllocated) ? 'wfh' : 'on-site'));
       const gate = evaluateMobileCheckInRestriction({
@@ -1326,7 +1333,7 @@ const getMyStatus = async (req, res) => {
         accessType: resolvedMobAccessType,
         isTempAccessWithoutCheckIn: tempAccess.withoutCheckIn,
         dateStr,
-        isSunday: isSundayToday
+        isSunday: isWfhOnlySpecial
       });
       mobileCollection = {
         enforced: Boolean(gate.enforced),
@@ -1336,6 +1343,10 @@ const getMyStatus = async (req, res) => {
         status: mobRecord?.status || (gate.enforced ? 'not_submitted' : 'none'),
         checkInBlocked: Boolean(gate.enforced && !gate.allowed),
         sundayExempt: Boolean(gate.sundayExempt || isSundayToday),
+        festivalExempt: isFestivalToday,
+        festivalName: specialDay.festivalName,
+        specialType: specialDay.specialType,
+        specialTheme: specialDay.theme,
         checkInOnHold: Boolean(mobRecord?.checkInOnHold || gate.onHold),
         checkInHoldAt: mobRecord?.checkInHoldAt || null,
         checkInHoldReason: mobRecord?.checkInHoldReason || '',
@@ -1353,17 +1364,24 @@ const getMyStatus = async (req, res) => {
     }
 
     if (grants.length === 0) {
-      const hasSavedSundayWfhLoad = Boolean(
-        isSundayToday &&
+      const hasSavedSpecialWfhLoad = Boolean(
+        isWfhOnlySpecial &&
         (dailyWl || sourceWlForStudent) &&
         !effectiveDw.holidayExempt &&
         effectiveDw.wfhAllocated
       );
-      if (hasSavedSundayWfhLoad) {
+      if (hasSavedSpecialWfhLoad) {
         return res.status(200).json({
           hasAccess: true,
-          sundayAutoUnlocked: true,
-          isSundaySpecial: true,
+          sundayAutoUnlocked: isSundayToday,
+          festivalAutoUnlocked: isFestivalToday,
+          isSundaySpecial: isSundayToday,
+          isFestivalSpecial: isFestivalToday,
+          festivalName: specialDay.festivalName,
+          specialType: specialDay.specialType,
+          specialTheme: specialDay.theme,
+          bonusMultiplier: specialDay.multiplier,
+          specialDateStr: dateStr,
           accessType: 'wfh',
           workHours: policy.wfhMinHours,
           minHours: policy.wfhMinHours,
@@ -1396,6 +1414,12 @@ const getMyStatus = async (req, res) => {
       return res.status(200).json({
         hasAccess: false,
         isSundaySpecial: isSundayToday,
+        isFestivalSpecial: isFestivalToday,
+        festivalName: specialDay.festivalName,
+        specialType: specialDay.specialType,
+        specialTheme: specialDay.theme,
+        bonusMultiplier: specialDay.multiplier,
+        specialDateStr: dateStr,
         tempAccess,
         mobileCollection,
         policy,
@@ -1431,6 +1455,12 @@ const getMyStatus = async (req, res) => {
     res.status(200).json({
       hasAccess: effectiveHasAccess,
       isSundaySpecial: isSundayToday,
+      isFestivalSpecial: isFestivalToday,
+      festivalName: specialDay.festivalName,
+      specialType: specialDay.specialType,
+      specialTheme: specialDay.theme,
+      bonusMultiplier: specialDay.multiplier,
+      specialDateStr: dateStr,
       tempAccess,
       mobileCollection,
       accessType: primaryGrant.accessType,

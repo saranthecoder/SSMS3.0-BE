@@ -38,7 +38,8 @@ const bankTransactionSchema = new mongoose.Schema({
       'vault_deposit',
       'vault_withdraw',
       'admin_adjustment',
-      'pool_distribution'
+      'pool_distribution',
+      'achievement_bonus'
     ],
     required: true
   },

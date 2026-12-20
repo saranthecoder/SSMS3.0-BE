@@ -72,16 +72,38 @@ const addGrade = async (req, res) => {
     // Gamification rewards for student (respecting 10x marks coins rule, Sunday 2x bonus, and avoiding duplicate awards)
     let gradedCoinsAwarded = 0;
     let gradedIsSundaySpecial = false;
+    let gradedIsFestivalSpecial = false;
+    let gradedFestivalName = null;
+    let gradedSpecialTheme = null;
     let gradedCoinMultiplier = 1;
     let gradedNewCoins;
     if (studentUser) {
-      const { percentage, targetCoins, targetXP, isSundaySpecial, coinMultiplier } = computeTaskRewardTargets({
+      let taskFestivalDates = [];
+      if (submission.taskId?.batchId) {
+        const BatchModel = require('../models/Batch');
+        const bDoc = await BatchModel.findById(submission.taskId.batchId).select('festivalDates').lean();
+        taskFestivalDates = Array.isArray(bDoc?.festivalDates) ? bDoc.festivalDates : [];
+      }
+      const {
+        percentage,
+        targetCoins,
+        targetXP,
+        isSundaySpecial,
+        isFestivalSpecial,
+        festivalName,
+        specialTheme,
+        coinMultiplier
+      } = computeTaskRewardTargets({
         task: submission.taskId || {},
         rawMarks: Number(marksObtained),
         finalMarks,
-        rewardDate: submission.submittedAt || submission.createdAt || new Date()
+        rewardDate: submission.submittedAt || submission.createdAt || new Date(),
+        festivalDates: taskFestivalDates
       });
       gradedIsSundaySpecial = isSundaySpecial;
+      gradedIsFestivalSpecial = isFestivalSpecial;
+      gradedFestivalName = festivalName;
+      gradedSpecialTheme = specialTheme;
       gradedCoinMultiplier = coinMultiplier;
       const alreadyAwarded = submission.coinsAwarded || 0;
       const alreadyAwardedXP = submission.xpAwarded || 0;
@@ -89,9 +111,11 @@ const addGrade = async (req, res) => {
       const pointsReward = Math.max(0, targetXP - alreadyAwardedXP);
       
       const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../utils/gamification');
-      const coinReason = isSundaySpecial
-        ? `Grade: ${percentage.toFixed(0)}% (Sunday 2x Double Coins)`
-        : `Grade: ${percentage.toFixed(0)}%`;
+      const coinReason = isFestivalSpecial
+        ? `Grade: ${percentage.toFixed(0)}% (Festival ${coinMultiplier}x • ${festivalName || 'Festival'})`
+        : isSundaySpecial
+          ? `Grade: ${percentage.toFixed(0)}% (Sunday 2x Double Coins)`
+          : `Grade: ${percentage.toFixed(0)}%`;
       const actualCoins = coinsReward > 0
         ? awardCoinsWithCap(studentUser, coinsReward, coinReason, true)
         : 0;
@@ -118,7 +142,7 @@ const addGrade = async (req, res) => {
           eventType: 'coins_earned',
           coinsChange: actualCoins,
           xpChange: actualXP.actual || 0,
-          reason: `Grade: ${percentage.toFixed(0)}% for "${submission.taskId?.title || 'Task'}"${isSundaySpecial ? ' (Sunday 2x Coins)' : ''}`
+          reason: `Grade: ${percentage.toFixed(0)}% for "${submission.taskId?.title || 'Task'}"${isFestivalSpecial ? ` (Festival ${coinMultiplier}x Coins)` : isSundaySpecial ? ' (Sunday 2x Coins)' : ''}`
         }));
       }
     }
@@ -141,6 +165,9 @@ const addGrade = async (req, res) => {
           coinsAwarded: gradedCoinsAwarded,
           ...(gradedNewCoins !== undefined ? { newCoins: gradedNewCoins } : {}),
           isSundaySpecial: gradedIsSundaySpecial,
+          isFestivalSpecial: gradedIsFestivalSpecial,
+          festivalName: gradedFestivalName,
+          specialTheme: gradedSpecialTheme,
           coinMultiplier: gradedCoinMultiplier,
           reviewedAt: grade.reviewedAt || new Date()
         });

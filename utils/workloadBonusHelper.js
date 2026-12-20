@@ -8,10 +8,17 @@ const WORKLOAD_BONUS_TIERS = Object.freeze([
 ]);
 
 const SUNDAY_SPECIAL_BONUS_MULTIPLIER = 2;
+const FESTIVAL_SPECIAL_BONUS_MULTIPLIER = 3;
 
 const WORKLOAD_BONUS_TRACKS = Object.freeze({
   onsite: { key: 'onsite', label: 'Daily Onsite Work', workloadCategory: 'regular_classroom' },
-  wfh: { key: 'wfh', label: 'Daily WFH Work', sundayLabel: 'Sunday Special WFH Work', workloadCategory: 'daily_wfh' }
+  wfh: {
+    key: 'wfh',
+    label: 'Daily WFH Work',
+    sundayLabel: 'Sunday Special WFH Work',
+    festivalLabel: 'Festival Special WFH Work',
+    workloadCategory: 'daily_wfh'
+  }
 });
 
 const getISTDateStr = (date = new Date()) => {
@@ -26,6 +33,74 @@ const isSundayIST = (dateStr = getISTDateStr()) => {
   if (!dateStr) return false;
   const d = new Date(`${String(dateStr).trim()}T12:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.getUTCDay() === 0;
+};
+
+/**
+ * Matches a YYYY-MM-DD IST date string against a batch's festivalDates array.
+ * Returns { dateStr, name } when matched, or null otherwise.
+ */
+const resolveFestivalDateEntry = (festivalDates = [], dateStr = getISTDateStr()) => {
+  const target = String(dateStr || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(target) || !Array.isArray(festivalDates)) return null;
+  for (const item of festivalDates) {
+    const ds = typeof item === 'string' ? item.trim() : String(item?.dateStr || '').trim();
+    if (ds === target) {
+      const name = typeof item === 'string'
+        ? 'Festival Holiday'
+        : (String(item?.name || '').trim() || 'Festival Holiday');
+      return { dateStr: ds, name };
+    }
+  }
+  return null;
+};
+
+/**
+ * Single source of truth for Special Day bonuses (IST).
+ * Priority: Festival Special (3x, Purple Gold) > Sunday Special (2x, Gold) > Normal (1x).
+ */
+const resolveSpecialDayContext = ({ dateStr = getISTDateStr(), festivalDates = [] } = {}) => {
+  const resolvedDateStr = String(dateStr || '').trim() || getISTDateStr();
+  const festivalEntry = resolveFestivalDateEntry(festivalDates, resolvedDateStr);
+  if (festivalEntry) {
+    return {
+      dateStr: resolvedDateStr,
+      specialType: 'festival',
+      isFestivalSpecial: true,
+      isSundaySpecial: false,
+      festivalName: festivalEntry.name,
+      multiplier: FESTIVAL_SPECIAL_BONUS_MULTIPLIER,
+      theme: 'purple-gold',
+      title: `SaRu Workload Bonus — Festival Special (${festivalEntry.name})`,
+      wfhOnly: true,
+      mobileExempt: true
+    };
+  }
+  if (isSundayIST(resolvedDateStr)) {
+    return {
+      dateStr: resolvedDateStr,
+      specialType: 'sunday',
+      isFestivalSpecial: false,
+      isSundaySpecial: true,
+      festivalName: null,
+      multiplier: SUNDAY_SPECIAL_BONUS_MULTIPLIER,
+      theme: 'gold',
+      title: 'SaRu Workload Bonus — Sunday Special',
+      wfhOnly: true,
+      mobileExempt: true
+    };
+  }
+  return {
+    dateStr: resolvedDateStr,
+    specialType: 'none',
+    isFestivalSpecial: false,
+    isSundaySpecial: false,
+    festivalName: null,
+    multiplier: 1,
+    theme: null,
+    title: 'SaRu Workload Bonus',
+    wfhOnly: false,
+    mobileExempt: false
+  };
 };
 
 const getPreviousISTDateStr = (dateStr = getISTDateStr()) => {
@@ -151,7 +226,7 @@ const buildTrackBonusStatus = ({
 
 /**
  * Evaluates daily bonus trackers for today.
- * On Sunday (IST), Onsite is closed and WFH-only runs as Sunday Special with 2x bonus coins.
+ * Priority: Festival Special (3x, WFH-only, Purple Gold) > Sunday Special (2x, WFH-only, Gold) > Normal (1x).
  */
 const buildDailyWorkloadBonusSummary = ({
   onsiteTasks = [],
@@ -159,11 +234,13 @@ const buildDailyWorkloadBonusSummary = ({
   completedTaskIdSet = new Set(),
   claims = [],
   now = new Date(),
-  dateStr = ''
+  dateStr = '',
+  festivalDates = []
 }) => {
   const resolvedDateStr = dateStr || getISTDateStr(now);
-  const sundaySpecial = isSundayIST(resolvedDateStr);
-  const wfhMultiplier = sundaySpecial ? SUNDAY_SPECIAL_BONUS_MULTIPLIER : 1;
+  const special = resolveSpecialDayContext({ dateStr: resolvedDateStr, festivalDates });
+  const wfhOnly = special.wfhOnly;
+  const wfhMultiplier = special.multiplier;
   const expiresAt = getTodayBonusExpiryIST(resolvedDateStr);
   const msRemainingToday = Math.max(0, expiresAt.getTime() - now.getTime());
 
@@ -178,19 +255,25 @@ const buildDailyWorkloadBonusSummary = ({
   const onsite = buildTrackBonusStatus({
     track: 'onsite',
     label: WORKLOAD_BONUS_TRACKS.onsite.label,
-    tasks: sundaySpecial ? [] : onsiteTasks,
+    tasks: wfhOnly ? [] : onsiteTasks,
     completedTaskIdSet,
     claimedMilestonesSet: claimedOnsite,
     now,
     expiresAt,
     dateStr: resolvedDateStr,
     multiplier: 1,
-    enabled: !sundaySpecial
+    enabled: !wfhOnly
   });
+
+  const wfhLabel = special.isFestivalSpecial
+    ? WORKLOAD_BONUS_TRACKS.wfh.festivalLabel
+    : special.isSundaySpecial
+      ? WORKLOAD_BONUS_TRACKS.wfh.sundayLabel
+      : WORKLOAD_BONUS_TRACKS.wfh.label;
 
   const wfh = buildTrackBonusStatus({
     track: 'wfh',
-    label: sundaySpecial ? WORKLOAD_BONUS_TRACKS.wfh.sundayLabel : WORKLOAD_BONUS_TRACKS.wfh.label,
+    label: wfhLabel,
     tasks: wfhTasks,
     completedTaskIdSet,
     claimedMilestonesSet: claimedWfh,
@@ -202,8 +285,12 @@ const buildDailyWorkloadBonusSummary = ({
   });
 
   return {
-    title: sundaySpecial ? 'SaRu Workload Bonus — Sunday Special' : 'SaRu Workload Bonus',
-    isSundaySpecial: sundaySpecial,
+    title: special.title,
+    specialType: special.specialType,
+    specialTheme: special.theme,
+    isFestivalSpecial: special.isFestivalSpecial,
+    festivalName: special.festivalName,
+    isSundaySpecial: special.isSundaySpecial,
     bonusMultiplier: wfhMultiplier,
     dateStr: resolvedDateStr,
     expiresAtIso: expiresAt.toISOString(),
@@ -219,9 +306,12 @@ const buildDailyWorkloadBonusSummary = ({
 module.exports = {
   WORKLOAD_BONUS_TIERS,
   SUNDAY_SPECIAL_BONUS_MULTIPLIER,
+  FESTIVAL_SPECIAL_BONUS_MULTIPLIER,
   WORKLOAD_BONUS_TRACKS,
   getISTDateStr,
   isSundayIST,
+  resolveFestivalDateEntry,
+  resolveSpecialDayContext,
   getPreviousISTDateStr,
   getTodayBonusExpiryIST,
   isSubmissionCompletedBeforeExpiry,

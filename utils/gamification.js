@@ -29,7 +29,7 @@ const LEVEL_THRESHOLDS = [
 (() => {
   let current = 86000;
   let diff = 12000;
-  for (let i = 21; i <= 100; i++) {
+  for (let i = 21; i <= 500; i++) {
     current += diff;
     LEVEL_THRESHOLDS.push(current);
     diff += 1000;
@@ -51,16 +51,28 @@ const calculateLevel = (points) => {
   return { level, points, currentLevelXP, nextLevelXP, xpInLevel, levelTargetXP, pct };
 };
 
-// ─── League Thresholds (based on level) ───
+// ─── League Thresholds (20 Tiers, Levels 1 to 500) ───
 const LEAGUES = [
-  { name: 'Bronze',       minLevel: 1,  icon: '🥉', color: '#CD7F32' },
-  { name: 'Silver',       minLevel: 6,  icon: '🥈', color: '#C0C0C0' },
-  { name: 'Gold',         minLevel: 11, icon: '🥇', color: '#FFD700' },
-  { name: 'Platinum',     minLevel: 15, icon: '💎', color: '#E5E4E2' }, // adjusted for new level scale
-  { name: 'Diamond',      minLevel: 20, icon: '💠', color: '#B9F2FF' }, // Diamond starts at level 20 now (cap)
-  { name: 'Master',       minLevel: 30, icon: '🏆', color: '#9B59B6' },
-  { name: 'Grandmaster',  minLevel: 45, icon: '⚡', color: '#E74C3C' },
-  { name: 'Legend',       minLevel: 60, icon: '👑', color: '#FF6B35' }
+  { name: 'Bronze',      minLevel: 1,   icon: '🥉', color: '#CD7F32' },
+  { name: 'Silver',      minLevel: 6,   icon: '🥈', color: '#C0C0C0' },
+  { name: 'Gold',        minLevel: 11,  icon: '🥇', color: '#FFD700' },
+  { name: 'Platinum',    minLevel: 15,  icon: '💎', color: '#67E8F9' },
+  { name: 'Diamond',     minLevel: 20,  icon: '💠', color: '#38BDF8' },
+  { name: 'Master',      minLevel: 30,  icon: '🏆', color: '#9B59B6' },
+  { name: 'Grandmaster', minLevel: 45,  icon: '⚡', color: '#F43F5E' },
+  { name: 'Legend',      minLevel: 60,  icon: '👑', color: '#FF6B35' },
+  { name: 'Mythic',      minLevel: 80,  icon: '🌟', color: '#EC4899' },
+  { name: 'Champion',    minLevel: 100, icon: '🏅', color: '#10B981' },
+  { name: 'Celestial',   minLevel: 120, icon: '🌌', color: '#6366F1' },
+  { name: 'Immortal',    minLevel: 140, icon: '🔥', color: '#A855F7' },
+  { name: 'Titan',       minLevel: 160, icon: '🛡️', color: '#0EA5E9' },
+  { name: 'Vanguard',    minLevel: 185, icon: '⚔️', color: '#14B8A6' },
+  { name: 'Ascendant',   minLevel: 210, icon: '✨', color: '#22C55E' },
+  { name: 'Ethereal',    minLevel: 240, icon: '💫', color: '#C084FC' },
+  { name: 'Sovereign',   minLevel: 270, icon: '🔱', color: '#E11D48' },
+  { name: 'Paragon',     minLevel: 310, icon: '💠', color: '#3B82F6' },
+  { name: 'Eternal',     minLevel: 360, icon: '♾️', color: '#D946EF' },
+  { name: 'Apex',        minLevel: 450, icon: '☄️', color: '#FBBF24' }
 ];
 
 const getLeagueForLevel = (level) => {
@@ -84,22 +96,47 @@ const DAILY_LOGIN_REWARDS = [
 
 // ─── Coding Streak Milestones ───
 const CODING_STREAK_MILESTONES = [
-  { days: 3,   coins: 50,   xp: 100 },
-  { days: 7,   coins: 100,  xp: 250 },
-  { days: 14,  coins: 250,  xp: 500 },
-  { days: 21,  coins: 400,  xp: 900 },
-  { days: 30,  coins: 700,  xp: 1500, badge: { name: 'Coding Legend', icon: '🔥', description: '30-day coding streak!', rarity: 'Epic' } },
-  { days: 45,  coins: 1200, xp: 2500 },
-  { days: 60,  coins: 2500, xp: 5000, badge: { name: 'Coding Master', icon: '💻', description: '60-day coding streak!', rarity: 'Legendary' } }
+  { days: 3,   coins: 250,   xp: 500 },
+  { days: 7,   coins: 600,   xp: 1200 },
+  { days: 14,  coins: 1400,  xp: 2800,  chest: 'Silver' },
+  { days: 21,  coins: 2250,  xp: 4500,  chest: 'Silver' },
+  { days: 30,  coins: 4000,  xp: 8000,  chest: 'Gold',      badge: { name: 'Coding Legend', icon: '🔥', description: '30-day coding streak!', rarity: 'Epic' } },
+  { days: 45,  coins: 6500,  xp: 13000, chest: 'Gold' },
+  { days: 60,  coins: 10000, xp: 20000, chest: 'Diamond',   badge: { name: 'Coding Master', icon: '💻', description: '60-day coding streak!', rarity: 'Legendary' } },
+  { days: 90,  coins: 15000, xp: 30000, chest: 'Diamond',   badge: { name: 'Code Centurion', icon: '⚔️', description: '90-day coding streak!', rarity: 'Legendary' } },
+  { days: 120, coins: 25000, xp: 50000, chest: 'Legendary', badge: { name: 'Algorithm Titan', icon: '🏆', description: '120-day coding streak!', rarity: 'Mythic' } },
+  { days: 180, coins: 45000, xp: 90000, chest: 'Legendary', badge: { name: 'Grandmaster Coder', icon: '👑', description: '180-day coding streak!', rarity: 'Mythic' } }
 ];
 
 // ─── Attendance Milestones ───
 const ATTENDANCE_MILESTONES = [
-  { days: 7,  coins: 100,  xp: 200,  badge: { name: 'Punctual Student', icon: '⏰', description: '7-day attendance streak!' } },
-  { days: 15, coins: 250,  xp: 500 },
-  { days: 30, coins: 500,  xp: 1200, badge: { name: 'Perfect Attendance', icon: '📋', description: '30-day attendance streak!', rarity: 'Rare' } },
-  { days: 60, coins: 1500, xp: 3000, badge: { name: 'Attendance Sovereign', icon: '👑', description: '60-day attendance streak!', rarity: 'Legendary' } }
+  { days: 7,   coins: 600,   xp: 1200,  badge: { name: 'Punctual Student', icon: '⏰', description: '7-day attendance streak!', rarity: 'Common' } },
+  { days: 15,  coins: 1500,  xp: 3000,  chest: 'Silver' },
+  { days: 30,  coins: 3500,  xp: 7000,  chest: 'Gold',      badge: { name: 'Perfect Attendance', icon: '📋', description: '30-day attendance streak!', rarity: 'Rare' } },
+  { days: 45,  coins: 6000,  xp: 12000, chest: 'Gold' },
+  { days: 60,  coins: 9000,  xp: 18000, chest: 'Diamond',   badge: { name: 'Attendance Sovereign', icon: '👑', description: '60-day attendance streak!', rarity: 'Legendary' } },
+  { days: 90,  coins: 14000, xp: 28000, chest: 'Diamond',   badge: { name: 'Ironclad Presence', icon: '🛡️', description: '90-day attendance streak!', rarity: 'Legendary' } },
+  { days: 120, coins: 21000, xp: 42000, chest: 'Legendary', badge: { name: 'Discipline Champion', icon: '🏅', description: '120-day attendance streak!', rarity: 'Mythic' } },
+  { days: 180, coins: 32000, xp: 64000, chest: 'Legendary', badge: { name: 'SRSMS Immortal', icon: '🌟', description: '180-day attendance streak!', rarity: 'Mythic' } }
 ];
+
+// ─── Mock Drive Performance Rewards (by % / Letter Grade) ───
+const MOCK_DRIVE_REWARDS = [
+  { grade: 'S+',            range: '>= 95%',          coins: 10000, xp: 20000 },
+  { grade: 'S',             range: '90–94%',          coins: 7500,  xp: 15000 },
+  { grade: 'A+',            range: '85–89%',          coins: 5500,  xp: 11000 },
+  { grade: 'A',             range: '80–84%',          coins: 4000,  xp: 8000 },
+  { grade: 'B',             range: '70–79%',          coins: 2500,  xp: 5000 },
+  { grade: 'C',             range: '60–69%',          coins: 1500,  xp: 3000 },
+  { grade: 'D',             range: '50–59%',          coins: 800,   xp: 1600 },
+  { grade: 'Participation', range: '< 50% / Attended', coins: 400,  xp: 800 }
+];
+
+const getMockDriveReward = (letterGrade) => {
+  const normalized = (letterGrade || '').toString().trim().toUpperCase();
+  const match = MOCK_DRIVE_REWARDS.find((r) => r.grade.toUpperCase() === normalized);
+  return match || MOCK_DRIVE_REWARDS[MOCK_DRIVE_REWARDS.length - 1];
+};
 
 // ─── Daily Caps (Anti-Cheat adjusted to daily activity maximums) ───
 const DAILY_COIN_CAP = 300;
@@ -182,20 +219,24 @@ const addRewardHistory = (user, type, amount, reason) => {
   }
 };
 
-// ─── Treasure Chests / Mystery Boxes ───
+// ─── Treasure Chests / Mystery Boxes (Boosted Rewards) ───
 const CHEST_TYPES = {
-  Bronze:    { coins: [250, 600],    xp: [80, 180],    rareDrop: 0.15 },
-  Silver:    { coins: [1200, 2800],  xp: [250, 500],   rareDrop: 0.25 },
-  Gold:      { coins: [4000, 9000],  xp: [600, 1200],  rareDrop: 0.40 },
-  Diamond:   { coins: [9000, 18000], xp: [1200, 2500], rareDrop: 0.65 },
-  Legendary: { coins: [18000, 35000], xp: [2500, 5000], rareDrop: 1.00 }
+  Bronze:    { coins: [500, 1500],    xp: [150, 350],    rareDrop: 0.20 },
+  Silver:    { coins: [2200, 6000],   xp: [400, 900],    rareDrop: 0.30 },
+  Gold:      { coins: [7000, 18000],  xp: [1000, 2200],  rareDrop: 0.45 },
+  Diamond:   { coins: [15000, 40000], xp: [2000, 4500],  rareDrop: 0.70 },
+  Legendary: { coins: [35000, 90000], xp: [4000, 9000],  rareDrop: 1.00 }
 };
 
 const openChest = (chestType) => {
   const chest = CHEST_TYPES[chestType] || CHEST_TYPES.Bronze;
-  const coins = randomInRange(chest.coins[0], chest.coins[1]);
+  const isJackpot = Math.random() < 0.10;
+  const jackpotMinCoins = Math.floor(chest.coins[0] + (chest.coins[1] - chest.coins[0]) * 0.75);
+  const coins = isJackpot
+    ? randomInRange(jackpotMinCoins, chest.coins[1])
+    : randomInRange(chest.coins[0], chest.coins[1]);
   const xp = randomInRange(chest.xp[0], chest.xp[1]);
-  const rewards = { coins, xp, items: [] };
+  const rewards = { coins, xp, isJackpot, items: [] };
 
   if (chestType === 'Legendary' || chestType === 'Diamond') {
     const eliteItems = [
@@ -234,16 +275,18 @@ const getRandomBorder = () => {
   return borders[Math.floor(Math.random() * borders.length)];
 };
 
-// ─── Spin Wheel ───
+// ─── Spin Wheel (Boosted High-Value Rewards • 3 Free Spins/Day) ───
+const DAILY_FREE_SPINS = 3;
+
 const SPIN_WHEEL_SEGMENTS = [
-  { label: '150 Coins',  reward: { coins: 150 },   weight: 22, color: '#3B82F6' },
-  { label: '350 Coins',  reward: { coins: 350 },   weight: 16, color: '#8B5CF6' },
-  { label: '750 Coins',  reward: { coins: 750 },   weight: 9,  color: '#F59E0B' },
-  { label: '1500 Coins', reward: { coins: 1500 },  weight: 4,  color: '#EF4444' },
-  { label: '100 XP',     reward: { xp: 100 },      weight: 18, color: '#10B981' },
-  { label: '250 XP',     reward: { xp: 250 },      weight: 10, color: '#06B6D4' },
-  { label: 'Spin Ticket', reward: { spinTicket: 1 }, weight: 10, color: '#EC4899' },
-  { label: 'Mystery Box', reward: { chest: 'Bronze' }, weight: 11, color: '#6366F1' }
+  { label: '500 Coins',       reward: { coins: 500 },       weight: 18, color: '#3B82F6' },
+  { label: '1,500 Coins',     reward: { coins: 1500 },      weight: 16, color: '#8B5CF6' },
+  { label: '3,000 Coins',     reward: { coins: 3000 },      weight: 12, color: '#F59E0B' },
+  { label: '10,000 Coins',    reward: { coins: 10000 },     weight: 6,  color: '#EF4444' },
+  { label: '500 XP',          reward: { xp: 500 },          weight: 14, color: '#10B981' },
+  { label: '1,500 XP',        reward: { xp: 1500 },         weight: 10, color: '#06B6D4' },
+  { label: '2 Spin Tickets',  reward: { spinTicket: 2 },    weight: 10, color: '#EC4899' },
+  { label: 'Gold Box',        reward: { chest: 'Gold' },    weight: 14, color: '#6366F1' }
 ];
 
 const spinWheel = () => {
@@ -256,6 +299,142 @@ const spinWheel = () => {
     }
   }
   return { segmentIndex: 0, ...SPIN_WHEEL_SEGMENTS[0] };
+};
+
+// ─── Achievement Unlock Bonus Rewards (by rarity) ───
+const ACHIEVEMENT_BONUS_BY_RARITY = Object.freeze({
+  Common:    { coins: 100,  xp: 150 },
+  Rare:      { coins: 300,  xp: 400 },
+  Epic:      { coins: 750,  xp: 1000 },
+  Legendary: { coins: 2000, xp: 2500 },
+  Mythic:    { coins: 3500, xp: 5000 }
+});
+
+const getAchievementReward = (rarity = 'Common') => {
+  return ACHIEVEMENT_BONUS_BY_RARITY[rarity] || ACHIEVEMENT_BONUS_BY_RARITY.Common;
+};
+
+const BADGE_META_MAP = {
+  'First Login':        { category: 'login',      iconKey: 'login_first',       getProgress: (u) => ({ current: u.dailyLoginStreak || 0, target: 1 }) },
+  'Weekly Warrior':     { category: 'login',      iconKey: 'login_week',        getProgress: (u) => ({ current: u.dailyLoginStreak || 0, target: 7 }) },
+  'Monthly Devotee':    { category: 'login',      iconKey: 'login_month',       getProgress: (u) => ({ current: u.dailyLoginStreak || 0, target: 30 }) },
+  'First Code':         { category: 'coding',     iconKey: 'code_first',        getProgress: (u) => ({ current: u.totalProblemsSolved || u.totalLeetcodeSubmissions || 0, target: 1 }) },
+  'Problem Solver':     { category: 'coding',     iconKey: 'code_puzzle',       getProgress: (u) => ({ current: u.totalProblemsSolved || u.totalLeetcodeSubmissions || 0, target: 10 }) },
+  'Century Coder':      { category: 'coding',     iconKey: 'code_century',      getProgress: (u) => ({ current: u.totalProblemsSolved || u.totalLeetcodeSubmissions || 0, target: 100 }) },
+  'Code Warrior':       { category: 'coding',     iconKey: 'code_warrior',      getProgress: (u) => ({ current: u.totalProblemsSolved || u.totalLeetcodeSubmissions || 0, target: 500 }) },
+  'Coding Titan':       { category: 'coding',     iconKey: 'code_titan',        getProgress: (u) => ({ current: u.totalProblemsSolved || u.totalLeetcodeSubmissions || 0, target: 1000 }) },
+  'Streak Rookie':      { category: 'streak',     iconKey: 'streak_rookie',     getProgress: (u) => ({ current: u.codingStreak || u.leetcodeStreak || 0, target: 5 }) },
+  'Streak Master':      { category: 'streak',     iconKey: 'streak_master',     getProgress: (u) => ({ current: u.codingStreak || u.leetcodeStreak || 0, target: 15 }) },
+  'Coding Legend':      { category: 'streak',     iconKey: 'streak_legend',     getProgress: (u) => ({ current: u.codingStreak || u.leetcodeStreak || 0, target: 30 }) },
+  'Coding Master':      { category: 'streak',     iconKey: 'streak_master_100', getProgress: (u) => ({ current: u.codingStreak || u.leetcodeStreak || 0, target: 100 }) },
+  'Punctual Student':   { category: 'attendance', iconKey: 'att_7',             getProgress: (u) => ({ current: u.attendanceStreak || 0, target: 7 }) },
+  'Perfect Attendance': { category: 'attendance', iconKey: 'att_30',            getProgress: (u) => ({ current: u.attendanceStreak || 0, target: 30 }) },
+  'Coin Collector':     { category: 'wealth',     iconKey: 'wealth_100',        getProgress: (u) => ({ current: u.coins || 0, target: 100 }) },
+  'Rich Student':       { category: 'wealth',     iconKey: 'wealth_500',        getProgress: (u) => ({ current: u.coins || 0, target: 500 }) },
+  'Treasure Hunter':    { category: 'wealth',     iconKey: 'wealth_2000',       getProgress: (u) => ({ current: u.coins || 0, target: 2000 }) },
+  'Millionaire':        { category: 'wealth',     iconKey: 'wealth_10000',      getProgress: (u) => ({ current: u.coins || 0, target: 10000 }) },
+  'Level 5':            { category: 'level',      iconKey: 'level_5',           getProgress: (u) => ({ current: u.level || 1, target: 5 }) },
+  'Level 10':           { category: 'level',      iconKey: 'level_10',          getProgress: (u) => ({ current: u.level || 1, target: 10 }) },
+  'Level 25':           { category: 'level',      iconKey: 'level_25',          getProgress: (u) => ({ current: u.level || 1, target: 25 }) },
+  'Level 50':           { category: 'level',      iconKey: 'level_50',          getProgress: (u) => ({ current: u.level || 1, target: 50 }) },
+  'Shopaholic':         { category: 'shop',       iconKey: 'shop_5',            getProgress: (u) => ({ current: (u.unlockedAvatars || []).length, target: 5 }) },
+  'Collector':          { category: 'shop',       iconKey: 'shop_15',           getProgress: (u) => ({ current: (u.unlockedAvatars || []).length + (u.unlockedBorders || []).length + (u.unlockedTitles || []).length, target: 15 }) },
+  'Appreciated':        { category: 'mentor',     iconKey: 'mentor_10',         getProgress: (u) => ({ current: u.mentorPoints || 0, target: 10 }) },
+  "Mentor's Choice":    { category: 'mentor',     iconKey: 'mentor_50',         getProgress: (u) => ({ current: u.mentorPoints || 0, target: 50 }) },
+  'Silver League':      { category: 'league',     iconKey: 'league_silver',     getProgress: (u) => ({ current: u.level || 1, target: 6 }) },
+  'Gold League':        { category: 'league',     iconKey: 'league_gold',       getProgress: (u) => ({ current: u.level || 1, target: 11 }) },
+  'Diamond League':     { category: 'league',     iconKey: 'league_diamond',    getProgress: (u) => ({ current: u.level || 1, target: 20 }) },
+  'Legend League':      { category: 'league',     iconKey: 'league_legend',     getProgress: (u) => ({ current: u.level || 1, target: 60 }) }
+};
+
+const getBadgeProgress = (badgeName, user = {}) => {
+  const meta = BADGE_META_MAP[badgeName];
+  if (!meta) return { category: 'special', iconKey: 'badge_default', current: 0, target: 1 };
+  const p = meta.getProgress(user);
+  return {
+    category: meta.category,
+    iconKey: meta.iconKey,
+    current: Math.max(0, Math.min(p.target, Number(p.current) || 0)),
+    target: Math.max(1, Number(p.target) || 1)
+  };
+};
+
+const buildGamificationGuideData = () => {
+  const { WORKLOAD_BONUS_TIERS, SUNDAY_SPECIAL_BONUS_MULTIPLIER } = require('./workloadBonusHelper');
+  const leagues = LEAGUES.map((l, idx) => {
+    const nextLeague = LEAGUES[idx + 1];
+    const minLevel = l.minLevel;
+    const maxLevel = nextLeague ? nextLeague.minLevel - 1 : null;
+    const minXP = LEVEL_THRESHOLDS[minLevel - 1] || 0;
+    const maxXP = nextLeague ? (LEVEL_THRESHOLDS[nextLeague.minLevel - 1] || 0) - 1 : null;
+    return {
+      name: l.name,
+      color: l.color,
+      minLevel,
+      maxLevel,
+      minXP,
+      maxXP
+    };
+  });
+
+  return {
+    dailyCoinCap: DAILY_COIN_CAP,
+    dailyXpCap: DAILY_XP_CAP,
+    attendanceBase: { coins: 10, xp: 20, sundayMultiplier: 2 },
+    dailyLoginRewards: DAILY_LOGIN_REWARDS.map(r => ({
+      day: r.day,
+      coins: r.coins,
+      xp: r.xp,
+      chest: r.chest || null
+    })),
+    leetcodeReward: { coins: 40, xp: 100 },
+    taskReward: { coinsPerMark: 10, xpPerMark: 15, sundayMultiplier: 2, latePenaltyMarksPerHr: 1 },
+    workloadBonusTiers: WORKLOAD_BONUS_TIERS,
+    sundayBonusMultiplier: SUNDAY_SPECIAL_BONUS_MULTIPLIER,
+    codingMilestones: CODING_STREAK_MILESTONES.map(m => ({
+      days: m.days,
+      coins: m.coins,
+      xp: m.xp,
+      chest: m.chest || null,
+      badge: m.badge?.name || null
+    })),
+    attendanceMilestones: ATTENDANCE_MILESTONES.map(m => ({
+      days: m.days,
+      coins: m.coins,
+      xp: m.xp,
+      chest: m.chest || null,
+      badge: m.badge?.name || null
+    })),
+    achievementBonuses: Object.entries(ACHIEVEMENT_BONUS_BY_RARITY).map(([rarity, reward]) => ({
+      rarity,
+      coins: reward.coins,
+      xp: reward.xp
+    })),
+    dailyFreeSpins: DAILY_FREE_SPINS,
+    spinWheelSegments: SPIN_WHEEL_SEGMENTS.map(s => ({
+      label: s.label,
+      color: s.color,
+      reward: s.reward
+    })),
+    chestRanges: Object.entries(CHEST_TYPES).map(([type, cfg]) => ({
+      type,
+      minCoins: cfg.coins[0],
+      maxCoins: cfg.coins[1],
+      minXP: cfg.xp[0],
+      maxXP: cfg.xp[1],
+      rareDropPct: Math.round(cfg.rareDrop * 100)
+    })),
+    mockDriveRewards: MOCK_DRIVE_REWARDS,
+    dailyQuests: [
+      { key: 'daily_attendance', title: 'Daily Check-In Hero', coins: 250, xp: 100 },
+      { key: 'daily_task', title: 'Daily Task Finisher', coins: 350, xp: 150 },
+      { key: 'daily_leetcode', title: 'LeetCode Grind', coins: 400, xp: 180 },
+      { key: 'daily_spin', title: 'Lucky Wheel Spinner', coins: 150, xp: 80, chest: 'Bronze' },
+      { key: 'daily_quiz', title: 'Quiz / Consistency Star', coins: 300, xp: 150 },
+      { key: 'daily_combo', title: 'All-Clear Daily Combo', coins: 500, xp: 250, chest: 'Silver' }
+    ],
+    leagues
+  };
 };
 
 // ─── Expanded Badge Definitions ───
@@ -395,10 +574,9 @@ const checkAndAwardStreakMilestones = (user) => {
       }
 
       // Award a chest
-      if (milestone.days >= 14) {
-        const chestType = milestone.days >= 60 ? 'Legendary' : milestone.days >= 30 ? 'Gold' : 'Silver';
-        user.treasureChests.push({ type: chestType, earnedAt: now, opened: false });
-        newItems.push(`${chestType} Chest`);
+      if (milestone.chest) {
+        user.treasureChests.push({ type: milestone.chest, earnedAt: now, opened: false });
+        newItems.push(`${milestone.chest} Chest`);
       }
       
       // Create Event
@@ -435,6 +613,11 @@ const checkAndAwardStreakMilestones = (user) => {
         }
       }
 
+      if (milestone.chest) {
+        user.treasureChests.push({ type: milestone.chest, earnedAt: now, opened: false });
+        newItems.push(`${milestone.chest} Chest`);
+      }
+
       // Create Event
       GamificationEvent.create({
         userId: user._id,
@@ -458,6 +641,8 @@ module.exports = {
   DAILY_LOGIN_REWARDS,
   CODING_STREAK_MILESTONES,
   ATTENDANCE_MILESTONES,
+  MOCK_DRIVE_REWARDS,
+  getMockDriveReward,
   DAILY_COIN_CAP,
   DAILY_XP_CAP,
   isSameDay,
@@ -467,6 +652,7 @@ module.exports = {
   addRewardHistory,
   CHEST_TYPES,
   openChest,
+  DAILY_FREE_SPINS,
   SPIN_WHEEL_SEGMENTS,
   spinWheel,
   badgesList,
@@ -474,5 +660,9 @@ module.exports = {
   checkAndAwardBadges,
   ALL_TITLES,
   ALL_BORDERS,
-  checkAndAwardStreakMilestones
+  checkAndAwardStreakMilestones,
+  ACHIEVEMENT_BONUS_BY_RARITY,
+  getAchievementReward,
+  getBadgeProgress,
+  buildGamificationGuideData
 };

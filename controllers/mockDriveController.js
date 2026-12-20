@@ -260,33 +260,8 @@ const saveMockDrive = async (req, res) => {
                 letterGrade = 'PARTICIPATION';
               }
 
-            let coinsReward = 100;
-            let pointsReward = 300;
-
-            if (letterGrade === 'S+') {
-              coinsReward = 1200;
-              pointsReward = 2500;
-            } else if (letterGrade === 'S') {
-              coinsReward = 1000;
-              pointsReward = 2200;
-            } else if (letterGrade === 'A+') {
-              coinsReward = 850;
-              pointsReward = 1900;
-            } else if (letterGrade === 'A') {
-              coinsReward = 700;
-              pointsReward = 1700;
-            } else if (letterGrade === 'B') {
-              coinsReward = 500;
-              pointsReward = 1300;
-            } else if (letterGrade === 'C') {
-              coinsReward = 350;
-              pointsReward = 900;
-            } else if (letterGrade === 'D') {
-              coinsReward = 200;
-              pointsReward = 600;
-            }
-            
-            const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../utils/gamification');
+            const { getMockDriveReward, awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../utils/gamification');
+            const { coins: coinsReward, xp: pointsReward } = getMockDriveReward(letterGrade);
             const actualCoins = awardCoinsWithCap(studentUser, coinsReward, `Mock drive grade: ${letterGrade}`, true);
             const actualXP = awardXPWithCap(studentUser, pointsReward, `Mock drive grade: ${letterGrade}`, true);
             checkAndAwardBadges(studentUser);

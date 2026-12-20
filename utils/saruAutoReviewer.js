@@ -1,4 +1,4 @@
-const { getISTDateStr, isSundayIST } = require('./workloadBonusHelper');
+const { getISTDateStr, resolveSpecialDayContext } = require('./workloadBonusHelper');
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'have', 'are', 'was',
@@ -225,20 +225,24 @@ const evaluateTaskSubmissionWithSaruAI = ({
 };
 
 /**
- * Resolve Sunday Special 2x coin multiplier for a task completion timestamp in IST.
+ * Resolve Special Day coin multiplier for a task completion timestamp in IST.
+ * Priority: Festival Special (3x, Purple Gold) > Sunday Special (2x, Gold) > Normal (1x).
  */
-const resolveTaskCoinMultiplier = (rewardDate = null) => {
+const resolveTaskCoinMultiplier = (rewardDate = null, festivalDates = []) => {
   if (!rewardDate) {
-    return { multiplier: 1, isSundaySpecial: false };
+    return { multiplier: 1, isSundaySpecial: false, isFestivalSpecial: false, festivalName: null, specialTheme: null };
   }
   const parsed = new Date(rewardDate);
   if (Number.isNaN(parsed.getTime())) {
-    return { multiplier: 1, isSundaySpecial: false };
+    return { multiplier: 1, isSundaySpecial: false, isFestivalSpecial: false, festivalName: null, specialTheme: null };
   }
-  const isSundaySpecial = isSundayIST(getISTDateStr(parsed));
+  const special = resolveSpecialDayContext({ dateStr: getISTDateStr(parsed), festivalDates });
   return {
-    multiplier: isSundaySpecial ? 2 : 1,
-    isSundaySpecial
+    multiplier: special.multiplier,
+    isSundaySpecial: special.isSundaySpecial,
+    isFestivalSpecial: special.isFestivalSpecial,
+    festivalName: special.festivalName,
+    specialTheme: special.theme
   };
 };
 
@@ -251,14 +255,21 @@ const computeTaskRewardTargets = ({
   rawMarks = 0,
   finalMarks = 0,
   rewardDate = null,
-  coinMultiplier = null
+  coinMultiplier = null,
+  festivalDates = []
 } = {}) => {
   const maxMarks = Number(task?.maxMarks) > 0 ? Number(task.maxMarks) : 100;
   const percentage = maxMarks > 0 ? (Number(rawMarks) / maxMarks) * 100 : 0;
   const isProject = task?.category === 'Project';
   const coinMeta = coinMultiplier != null
-    ? { multiplier: Math.max(1, Number(coinMultiplier) || 1), isSundaySpecial: Number(coinMultiplier) > 1 }
-    : resolveTaskCoinMultiplier(rewardDate);
+    ? {
+      multiplier: Math.max(1, Number(coinMultiplier) || 1),
+      isSundaySpecial: Number(coinMultiplier) === 2,
+      isFestivalSpecial: Number(coinMultiplier) >= 3,
+      festivalName: null,
+      specialTheme: Number(coinMultiplier) >= 3 ? 'purple-gold' : Number(coinMultiplier) === 2 ? 'gold' : null
+    }
+    : resolveTaskCoinMultiplier(rewardDate, festivalDates);
 
   if (!isProject) {
     return {
@@ -266,6 +277,9 @@ const computeTaskRewardTargets = ({
       percentage,
       coinMultiplier: coinMeta.multiplier,
       isSundaySpecial: coinMeta.isSundaySpecial,
+      isFestivalSpecial: coinMeta.isFestivalSpecial,
+      festivalName: coinMeta.festivalName,
+      specialTheme: coinMeta.specialTheme,
       targetCoins: Math.max(0, Math.round(Number(finalMarks) * 10 * coinMeta.multiplier)),
       targetXP: Math.max(0, Math.round(Number(finalMarks) * 15))
     };
@@ -295,6 +309,9 @@ const computeTaskRewardTargets = ({
     percentage,
     coinMultiplier: coinMeta.multiplier,
     isSundaySpecial: coinMeta.isSundaySpecial,
+    isFestivalSpecial: coinMeta.isFestivalSpecial,
+    festivalName: coinMeta.festivalName,
+    specialTheme: coinMeta.specialTheme,
     targetCoins: Math.max(0, Math.round(baseCoins * multiplier * coinMeta.multiplier)),
     targetXP: Math.max(0, Math.round(baseXP * multiplier))
   };

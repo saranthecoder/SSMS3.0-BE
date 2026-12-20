@@ -106,11 +106,26 @@ const finalizeCodingSubmissionGrade = async ({
   const primaryFile = cleanFiles.find((f) => f.filename === entryFile) || cleanFiles[0];
   const resolvedTitle = effectiveTaskTitle || task.title || 'Coding Challenge';
 
-  const { targetCoins, targetXP, isSundaySpecial, coinMultiplier } = computeTaskRewardTargets({
+  let codingFestivalDates = [];
+  if (task?.batchId) {
+    const BatchModel = require('../models/Batch');
+    const bDoc = await BatchModel.findById(task.batchId).select('festivalDates').lean();
+    codingFestivalDates = Array.isArray(bDoc?.festivalDates) ? bDoc.festivalDates : [];
+  }
+  const {
+    targetCoins,
+    targetXP,
+    isSundaySpecial,
+    isFestivalSpecial,
+    festivalName,
+    specialTheme,
+    coinMultiplier
+  } = computeTaskRewardTargets({
     task,
     rawMarks: autoGrade.rawMarks,
     finalMarks: autoGrade.finalMarks,
-    rewardDate: submitTime
+    rewardDate: submitTime,
+    festivalDates: codingFestivalDates
   });
   const priorCoins = existingSub?.coinsAwarded || 0;
   const priorXP = existingSub?.xpAwarded || 0;
@@ -119,8 +134,12 @@ const finalizeCodingSubmissionGrade = async ({
 
   let actualCoinsGiven = 0;
   let actualXpGiven = 0;
-  const sundayNote = isSundaySpecial ? ' • Sunday 2x Double Coins' : '';
-  const rewardReason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases${sundayNote}): "${resolvedTitle}"`;
+  const specialNote = isFestivalSpecial
+    ? ` • Festival ${coinMultiplier}x (${festivalName || 'Festival'})`
+    : isSundaySpecial
+      ? ' • Sunday 2x Double Coins'
+      : '';
+  const rewardReason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases${specialNote}): "${resolvedTitle}"`;
   if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
     if (deltaCoins > 0) actualCoinsGiven = awardCoinsWithCap(studentUser, deltaCoins, rewardReason, true);
     if (deltaXP > 0) actualXpGiven = (awardXPWithCap(studentUser, deltaXP, rewardReason, true))?.actual || 0;
@@ -247,6 +266,9 @@ const finalizeCodingSubmissionGrade = async ({
       xpAwarded: actualXpGiven,
       newCoins: studentUser?.coins,
       isSundaySpecial,
+      isFestivalSpecial,
+      festivalName,
+      specialTheme,
       coinMultiplier,
       gradedBy: 'SaRu AI'
     });
@@ -259,6 +281,9 @@ const finalizeCodingSubmissionGrade = async ({
     coinsAwarded: actualCoinsGiven,
     xpAwarded: actualXpGiven,
     isSundaySpecial,
+    isFestivalSpecial,
+    festivalName,
+    specialTheme,
     coinMultiplier
   };
 };

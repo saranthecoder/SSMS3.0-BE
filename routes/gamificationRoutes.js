@@ -14,8 +14,11 @@ const {
   equipItem,
   getMissions,
   claimMissionReward,
+  claimAllDailyQuests,
   getLeaderboard,
   getAchievements,
+  claimAchievementBonus,
+  getGamificationGuide,
   setCustomAvatar,
   getPublicStudentProfile,
   getAdminShopCatalog,
@@ -45,6 +48,8 @@ router.get('/profile/:id', protect, getPublicStudentProfile);
 router.get('/streaks', protect, getStreaks);
 router.get('/reward-history', protect, getRewardHistory);
 router.get('/achievements', protect, getAchievements);
+router.post('/achievements/claim', protect, claimAchievementBonus);
+router.get('/guide', protect, getGamificationGuide);
 
 // SR Bank of India & Mentor Treasury
 router.get('/bank', protect, getBankAccount);
@@ -84,6 +89,7 @@ router.get('/admin/events', protect, admin, getAdminGamificationEvents);
 router.get('/missions', protect, getMissions);
 router.post('/missions/:id/claim', protect, claimMissionReward);
 router.get('/daily-quests', protect, getMissions);
+router.post('/daily-quests/claim-all', protect, claimAllDailyQuests);
 router.post('/daily-quests/:id/claim', protect, claimMissionReward);
 
 // Leaderboards

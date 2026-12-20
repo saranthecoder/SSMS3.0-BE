@@ -127,11 +127,26 @@ const submitTask = async (req, res) => {
       delayHours
     });
     const effectiveMarks = saruReview.finalMarks;
-    const { targetCoins, targetXP, isSundaySpecial, coinMultiplier } = computeTaskRewardTargets({
+    let taskFestivalDates = [];
+    if (task?.batchId) {
+      const BatchModel = require('../models/Batch');
+      const bDoc = await BatchModel.findById(task.batchId).select('festivalDates').lean();
+      taskFestivalDates = Array.isArray(bDoc?.festivalDates) ? bDoc.festivalDates : [];
+    }
+    const {
+      targetCoins,
+      targetXP,
+      isSundaySpecial,
+      isFestivalSpecial,
+      festivalName,
+      specialTheme,
+      coinMultiplier
+    } = computeTaskRewardTargets({
       task,
       rawMarks: saruReview.rawMarks,
       finalMarks: saruReview.finalMarks,
-      rewardDate: submitTime
+      rewardDate: submitTime,
+      festivalDates: taskFestivalDates
     });
 
     const awardDeltaRewardsForUser = async ({ priorCoins = 0, priorXP = 0 }) => {
@@ -141,10 +156,14 @@ const submitTask = async (req, res) => {
         return { deltaCoins: 0, deltaXP: 0, newCoins: undefined };
       }
 
-      const sundayLabel = isSundaySpecial ? ' • Sunday 2x Double Coins' : '';
+      const specialLabel = isFestivalSpecial
+        ? ` • Festival ${coinMultiplier}x (${festivalName || 'Festival'})`
+        : isSundaySpecial
+          ? ' • Sunday 2x Double Coins'
+          : '';
       const coinReason = latePenalty > 0
-        ? `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks after -${latePenalty} late penalty${sundayLabel})`
-        : `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks${sundayLabel})`;
+        ? `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks after -${latePenalty} late penalty${specialLabel})`
+        : `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks${specialLabel})`;
 
       let givenCoins = 0;
       let givenXP = 0;
@@ -177,21 +196,33 @@ const submitTask = async (req, res) => {
           coinsAwarded: givenCoins,
           xpAwarded: givenXP,
           isSundaySpecial,
+          isFestivalSpecial,
+          festivalName,
+          specialTheme,
           coinMultiplier
         }
       });
 
       try {
         socketHandlers.emitToUser(studentUser._id.toString(), 'coins-received', {
-          sender: { name: isSundaySpecial ? 'SaRu AI • 2x Sunday Bonus' : 'SaRu AI Review' },
+          sender: {
+            name: isFestivalSpecial
+              ? `SaRu AI • ${coinMultiplier}x Festival Bonus`
+              : isSundaySpecial
+                ? 'SaRu AI • 2x Sunday Bonus'
+                : 'SaRu AI Review'
+          },
           amount: givenCoins,
           xpAmount: givenXP,
           newCoins: studentUser.coins,
           isSundaySpecial,
+          isFestivalSpecial,
+          festivalName,
+          specialTheme,
           coinMultiplier,
           reason: latePenalty > 0
-            ? `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins${isSundaySpecial ? ' (Sunday 2x!)' : ''} & +${givenXP} XP.`
-            : `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins${isSundaySpecial ? ' (Sunday 2x!)' : ''} & +${givenXP} XP!`
+            ? `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins${isFestivalSpecial ? ` (Festival ${coinMultiplier}x!)` : isSundaySpecial ? ' (Sunday 2x!)' : ''} & +${givenXP} XP.`
+            : `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins${isFestivalSpecial ? ` (Festival ${coinMultiplier}x!)` : isSundaySpecial ? ' (Sunday 2x!)' : ''} & +${givenXP} XP!`
         });
       } catch (sockErr) {
         console.warn('Real-time coins-received socket warning:', sockErr.message);
@@ -213,6 +244,9 @@ const submitTask = async (req, res) => {
           xpAwarded: xpGiven,
           ...(newCoins !== undefined ? { newCoins } : {}),
           isSundaySpecial,
+          isFestivalSpecial,
+          festivalName,
+          specialTheme,
           coinMultiplier,
           gradedBy: 'SaRu AI',
           reviewedAt: gradeDoc.reviewedAt || submitTime
@@ -339,6 +373,9 @@ const submitTask = async (req, res) => {
       xpAwarded: actualXpAwarded,
       ...(newCoins !== undefined ? { newCoins } : {}),
       isSundaySpecial,
+      isFestivalSpecial,
+      festivalName,
+      specialTheme,
       coinMultiplier,
       effectiveMarks,
       rawMarks: saruReview.rawMarks,
@@ -789,6 +826,9 @@ const submitCodingTask = async (req, res) => {
       coinsAwarded: actualCoinsGiven,
       xpAwarded: actualXpGiven,
       isSundaySpecial: codingSundaySpecial,
+      isFestivalSpecial: codingFestivalSpecial,
+      festivalName: codingFestivalName,
+      specialTheme: codingSpecialTheme,
       coinMultiplier: codingCoinMultiplier
     } = await finalizeCodingSubmissionGrade({
       existingSub,
@@ -841,6 +881,9 @@ const submitCodingTask = async (req, res) => {
       xpAwarded: actualXpGiven,
       ...(studentUser?.coins !== undefined ? { newCoins: studentUser.coins } : {}),
       isSundaySpecial: codingSundaySpecial,
+      isFestivalSpecial: codingFestivalSpecial,
+      festivalName: codingFestivalName,
+      specialTheme: codingSpecialTheme,
       coinMultiplier: codingCoinMultiplier
     });
   } catch (error) {

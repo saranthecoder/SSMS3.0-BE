@@ -140,3 +140,70 @@ test('Sunday Special disables Onsite and doubles WFH bonus coins (2000/4000/1000
   );
   assert.equal(summary.totalUnlockedCoins, 36000);
 });
+
+test('Festival Special disables Onsite, triples WFH bonus coins (3000/6000/15000/30000), and takes precedence over Sunday', () => {
+  const mondayDate = '2026-12-21';
+  const sundayDate = '2026-12-20';
+  const festivalDates = [
+    { dateStr: mondayDate, name: 'Pongal' },
+    { dateStr: sundayDate, name: 'Diwali' }
+  ];
+
+  // Weekday festival -> 3x Purple Gold
+  const festSummary = buildDailyWorkloadBonusSummary({
+    onsiteTasks: [{ _id: 'o1' }],
+    wfhTasks: [{ _id: 'w1' }, { _id: 'w2' }],
+    completedTaskIdSet: new Set(['w1', 'w2']),
+    claims: [],
+    now: new Date('2026-12-21T12:00:00+05:30'),
+    dateStr: mondayDate,
+    festivalDates
+  });
+  assert.equal(festSummary.specialType, 'festival');
+  assert.equal(festSummary.specialTheme, 'purple-gold');
+  assert.equal(festSummary.isFestivalSpecial, true);
+  assert.equal(festSummary.isSundaySpecial, false);
+  assert.equal(festSummary.festivalName, 'Pongal');
+  assert.equal(festSummary.bonusMultiplier, 3);
+  assert.equal(festSummary.tracks.onsite.enabled, false);
+  assert.equal(festSummary.tracks.wfh.label, 'Festival Special WFH Work');
+  assert.deepEqual(
+    festSummary.tracks.wfh.milestones.map(m => [m.milestone, m.coins, m.status]),
+    [
+      [25, 3000, 'unlocked'],
+      [50, 6000, 'unlocked'],
+      [75, 15000, 'unlocked'],
+      [100, 30000, 'unlocked']
+    ]
+  );
+  assert.equal(festSummary.totalUnlockedCoins, 54000);
+
+  // Festival falling on Sunday -> Festival 3x takes precedence over Sunday 2x
+  const festOnSun = buildDailyWorkloadBonusSummary({
+    onsiteTasks: [{ _id: 'o1' }],
+    wfhTasks: [{ _id: 'w1' }],
+    completedTaskIdSet: new Set(['w1']),
+    claims: [],
+    now: new Date('2026-12-20T12:00:00+05:30'),
+    dateStr: sundayDate,
+    festivalDates
+  });
+  assert.equal(festOnSun.specialType, 'festival');
+  assert.equal(festOnSun.bonusMultiplier, 3);
+  assert.equal(festOnSun.festivalName, 'Diwali');
+
+  // Non-festival weekday -> normal 1x
+  const normalSummary = buildDailyWorkloadBonusSummary({
+    onsiteTasks: [{ _id: 'o1' }],
+    wfhTasks: [{ _id: 'w1' }],
+    completedTaskIdSet: new Set(['w1']),
+    claims: [],
+    now: new Date('2026-12-22T12:00:00+05:30'),
+    dateStr: '2026-12-22',
+    festivalDates
+  });
+  assert.equal(normalSummary.specialType, 'none');
+  assert.equal(normalSummary.specialTheme, null);
+  assert.equal(normalSummary.bonusMultiplier, 1);
+  assert.equal(normalSummary.tracks.onsite.enabled, true);
+});

@@ -1,5 +1,6 @@
 const { normalizeIdStr } = require('./clusterHelper');
 const { normalizeMockDrivePercentage } = require('./mockDriveParser');
+const { getLeagueForLevel } = require('./gamification');
 
 const roundTwo = (val) => Math.round(((Number(val) || 0) + Number.EPSILON) * 100) / 100;
 
@@ -70,6 +71,7 @@ const computeLeaderboardEntries = ({
       equippedEffect: student.equippedEffect || '',
       coins: student.coins || 0,
       level: student.level || 1,
+      league: student.league || getLeagueForLevel(student.level || 1).name,
       totalTaskScore,
       totalMockDriveScore,
       totalMaxMockMarks: effectiveMaxMockMarks,
@@ -210,6 +212,7 @@ const computeClusterLeaderboardEntries = ({
       equippedEffect: student.equippedEffect || '',
       coins: student.coins || 0,
       level: student.level || 1,
+      league: student.league || getLeagueForLevel(student.level || 1).name,
       totalTaskScore,
       leetcodeStreak,
       leetcodeCount,

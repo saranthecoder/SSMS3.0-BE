@@ -18,6 +18,7 @@ const { formatClusterBTaskTitle, CLUSTER_B_TITLE_SUFFIX_BY_PERCENT } = require('
 const {
   getISTDateStr,
   isSundayIST,
+  resolveSpecialDayContext,
   getPreviousISTDateStr,
   getTodayBonusExpiryIST,
   isSubmissionCompletedBeforeExpiry,
@@ -1650,7 +1651,7 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     return buildDailyWorkloadBonusSummary({ onsiteTasks: [], wfhTasks: [], now, dateStr });
   }
 
-  const [rawTasks, memberships, submissions, allocationCtx, claims] = await Promise.all([
+  const [rawTasks, memberships, submissions, allocationCtx, claims, batches] = await Promise.all([
     Task.find({ batchId: { $in: myBatchIds }, status: { $ne: 'draft' } })
       .populate('clusterId', 'name color isDeleted')
       .select('title workloadCategory category scheduledAt createdAt dueDate batchId clusterId clusterNameSnapshot isOptional')
@@ -1658,8 +1659,16 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     ClusterMembership.find({ studentId }).select('batchId clusterId joinedAt leftAt shiftReason').lean(),
     Submission.find({ studentId }).select('taskId status submittedAt createdAt').lean(),
     loadStudentAllocationVisibilityContext({ studentId, batchIds: myBatchIds }),
-    WorkloadBonusClaim.find({ studentId, dateStr }).lean()
+    WorkloadBonusClaim.find({ studentId, dateStr }).lean(),
+    Batch.find({ _id: { $in: myBatchIds } }).select('festivalDates').lean()
   ]);
+
+  const allFestivalDates = [];
+  for (const b of batches || []) {
+    if (Array.isArray(b?.festivalDates)) {
+      allFestivalDates.push(...b.festivalDates);
+    }
+  }
 
   const submittedTaskIds = submissions.map(s => s.taskId);
   const visibleTasks = filterTasksForStudentClusters({
@@ -1678,7 +1687,8 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     }
   }
 
-  const sundaySpecial = isSundayIST(dateStr);
+  const special = resolveSpecialDayContext({ dateStr, festivalDates: allFestivalDates });
+  const sundaySpecial = special.isSundaySpecial;
   const onsiteTasks = [];
   const wfhTasks = [];
   for (const task of visibleTasks) {
@@ -1686,7 +1696,10 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     const effectiveSched = (alloc && alloc.scheduledAt) ? alloc.scheduledAt : task.scheduledAt;
     if (!isTaskScheduledForTodayIST(task, dateStr, effectiveSched)) continue;
     const wCat = alloc?.workloadCategory || task.workloadCategory || 'regular_classroom';
-    if (sundaySpecial) {
+    if (special.isFestivalSpecial) {
+      // Festival Special has no Onsite; all scheduled tasks feed the Festival 3x WFH track
+      wfhTasks.push(task);
+    } else if (sundaySpecial) {
       // Sunday has no Onsite; WFH/Sunday/Sunday-scheduled tasks feed the Sunday Special 2x WFH bonus track
       if (wCat !== 'festival_holiday') {
         wfhTasks.push(task);
@@ -1704,7 +1717,8 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     completedTaskIdSet,
     claims,
     now,
-    dateStr
+    dateStr,
+    festivalDates: allFestivalDates
   });
 };
 

@@ -436,13 +436,17 @@ const checkIn = async (req, res) => {
     const MobileCollectionSession = require('../models/MobileCollectionSession');
     const MobileCollectionRecord = require('../models/MobileCollectionRecord');
     const { evaluateMobileCheckInRestriction } = require('../utils/mobileCollectionHelper');
-    const { isSundayIST } = require('../utils/workloadBonusHelper');
+    const { resolveSpecialDayContext } = require('../utils/workloadBonusHelper');
 
     const checkBatchId = access?.batchId || allowedBatchId || (myEnrollments[0]?.batchId?._id || myEnrollments[0]?.batchId || null);
-    const effectiveCheckType = access?.accessType || 'on-site';
-    if (checkBatchId && effectiveCheckType !== 'wfh' && !isSundayIST(dateStr)) {
+    const checkBatchDoc = checkBatchId
+      ? await Batch.findById(checkBatchId).select('requireMobileCollection festivalDates').lean()
+      : null;
+    const specialDay = resolveSpecialDayContext({ dateStr, festivalDates: checkBatchDoc?.festivalDates });
+    const effectiveCheckType = access?.accessType || (specialDay.wfhOnly ? 'wfh' : 'on-site');
+    if (checkBatchId && effectiveCheckType !== 'wfh' && !specialDay.mobileExempt) {
       const [mobBatch, mobSession, mobRecord] = await Promise.all([
-        Batch.findById(checkBatchId).select('requireMobileCollection').lean(),
+        Promise.resolve(checkBatchDoc),
         MobileCollectionSession.findOne({ batchId: checkBatchId, dateStr }).select('isActive isEnforced').lean(),
         MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: checkBatchId, dateStr }).select('status scannedAt confirmedAt depositCount initialCheckInGranted returnedAt checkInOnHold checkInHoldReason').lean()
       ]);
@@ -463,7 +467,7 @@ const checkIn = async (req, res) => {
       }
     }
 
-    if (!access && checkBatchId && isSundayIST(dateStr)) {
+    if (!access && checkBatchId && specialDay.wfhOnly) {
       const targetEnrollment = myEnrollments.find(e => e.batchId && e.batchId._id.toString() === checkBatchId.toString()) || myEnrollments[0];
       const targetClusterObj = targetEnrollment?.clusterId && typeof targetEnrollment.clusterId === 'object' && !targetEnrollment.clusterId.isDeleted
         ? targetEnrollment.clusterId
@@ -689,10 +693,11 @@ const checkIn = async (req, res) => {
       }
     }
 
-    const isSundayCheckIn = istTime.getDay() === 0;
+    const isSundayCheckIn = specialDay.isSundaySpecial;
+    const isFestivalCheckIn = specialDay.isFestivalSpecial;
     const baseCheckInCoins = 10;
     const baseCheckInXp = 20;
-    const checkInMultiplier = isSundayCheckIn ? 2 : 1;
+    const checkInMultiplier = specialDay.multiplier;
     let checkInCoinsAwarded = 0;
     let updatedStudentCoins;
     let alreadyAwardedToday = false;
@@ -726,10 +731,12 @@ const checkIn = async (req, res) => {
             studentUser.attendanceStreak = 1;
           }
 
-          // Award base attendance coins & XP (2x on Sundays!)
-          const coinReason = isSundayCheckIn
-            ? 'Sunday Special 2x attendance check-in'
-            : 'Daily attendance check-in';
+          // Award base attendance coins & XP (3x on Festivals, 2x on Sundays!)
+          const coinReason = isFestivalCheckIn
+            ? `Festival Special (${specialDay.festivalName}) 3x attendance check-in`
+            : isSundayCheckIn
+              ? 'Sunday Special 2x attendance check-in'
+              : 'Daily attendance check-in';
           checkInCoinsAwarded = awardCoinsWithCap(studentUser, baseCheckInCoins * checkInMultiplier, coinReason);
           awardXPWithCap(studentUser, baseCheckInXp * checkInMultiplier, coinReason);
 
@@ -761,6 +768,10 @@ const checkIn = async (req, res) => {
         baseCoins: baseCheckInCoins,
         multiplier: checkInMultiplier,
         isSundaySpecial: isSundayCheckIn,
+        isFestivalSpecial: isFestivalCheckIn,
+        festivalName: specialDay.festivalName,
+        specialType: specialDay.specialType,
+        specialTheme: specialDay.theme,
         alreadyAwardedToday,
         totalCoins: updatedStudentCoins !== undefined ? updatedStudentCoins : req.user?.coins
       }
