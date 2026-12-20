@@ -221,11 +221,11 @@ const addRewardHistory = (user, type, amount, reason) => {
 
 // ─── Treasure Chests / Mystery Boxes (Boosted Rewards) ───
 const CHEST_TYPES = {
-  Bronze:    { coins: [500, 1500],    xp: [150, 350],    rareDrop: 0.20 },
-  Silver:    { coins: [2200, 6000],   xp: [400, 900],    rareDrop: 0.30 },
-  Gold:      { coins: [7000, 18000],  xp: [1000, 2200],  rareDrop: 0.45 },
-  Diamond:   { coins: [15000, 40000], xp: [2000, 4500],  rareDrop: 0.70 },
-  Legendary: { coins: [35000, 90000], xp: [4000, 9000],  rareDrop: 1.00 }
+  Bronze:    { coins: [500, 1500],    xp: [0, 0], rareDrop: 0.20 },
+  Silver:    { coins: [2200, 6000],   xp: [0, 0], rareDrop: 0.30 },
+  Gold:      { coins: [7000, 18000],  xp: [0, 0], rareDrop: 0.45 },
+  Diamond:   { coins: [15000, 40000], xp: [0, 0], rareDrop: 0.70 },
+  Legendary: { coins: [35000, 90000], xp: [0, 0], rareDrop: 1.00 }
 };
 
 const openChest = (chestType) => {
@@ -235,7 +235,7 @@ const openChest = (chestType) => {
   const coins = isJackpot
     ? randomInRange(jackpotMinCoins, chest.coins[1])
     : randomInRange(chest.coins[0], chest.coins[1]);
-  const xp = randomInRange(chest.xp[0], chest.xp[1]);
+  const xp = 0; // Mystery Boxes award coins & rare items only (no XP)
   const rewards = { coins, xp, isJackpot, items: [] };
 
   if (chestType === 'Legendary' || chestType === 'Diamond') {
