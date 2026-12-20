@@ -95,6 +95,16 @@ const userSchema = new mongoose.Schema({
   dailySpinCount: { type: Number, default: 0 },
   lastMysteryBoxPurchaseWeek: { type: String, default: '' },
   lastMysteryBoxPurchaseAt: { type: Date, default: null },
+  lastDailySrstDateKey: { type: String, default: '' },
+  pendingSrstPopup: {
+    dateKey: { type: String, default: '' },
+    previousBalance: { type: Number, default: 0 },
+    slabs: { type: Number, default: 0 },
+    taxAmount: { type: Number, default: 0 },
+    newBalance: { type: Number, default: 0 },
+    chargedAt: { type: Date, default: null },
+    seen: { type: Boolean, default: true }
+  },
 
   // ─── Mentor Appreciation ───
   mentorPoints: { type: Number, default: 0 },

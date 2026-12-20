@@ -565,6 +565,21 @@ cron.schedule('0 * * * *', async () => {
   });
 });
 
+// Daily 10:00 AM IST SRST (SaRu Service Tax) — 10% for every full 5 lakh slab paid automatically to Mentor
+const { processDailySrstCollection } = require('./utils/dailySrstHelper');
+cron.schedule('0 10 * * *', async () => {
+  await runDistributedJob('daily_10am_srst_cron', 120000, 3600000, async () => {
+    try {
+      const summary = await processDailySrstCollection({ now: new Date(), force: false });
+      if (summary.processedCount > 0) {
+        console.log(`[Daily SRST] Collected ${summary.totalCollected.toLocaleString()} coins from ${summary.processedCount} student(s) for ${summary.dateKey}`);
+      }
+    } catch (err) {
+      console.error('[Daily SRST] cron error:', err.message);
+    }
+  });
+}, { timezone: 'Asia/Kolkata' });
+
 // Auto-Schedule WFH Access & On-Site Auto-Checkout Check - runs every minute coordinated across replicas
 cron.schedule('* * * * *', async () => {
   await runDistributedJob('minute_workload_maintenance_cron', 55000, 45000, async () => {

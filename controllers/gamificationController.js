@@ -119,6 +119,14 @@ const getGamificationStatus = async (req, res) => {
       weeklyMysteryBoxLeft: (user.role === 'admin' || user.role === 'mentor')
         ? 1
         : (user.lastMysteryBoxPurchaseWeek === getISTWeekKey(new Date()) ? 0 : 1),
+      pendingSrstPopup: (
+        user.role === 'student' &&
+        user.pendingSrstPopup &&
+        user.pendingSrstPopup.seen === false &&
+        Number(user.pendingSrstPopup.taxAmount || 0) > 0
+      )
+        ? user.pendingSrstPopup
+        : null,
       spinSegments: SPIN_WHEEL_SEGMENTS.map(s => ({ label: s.label, color: s.color })),
       canClaimDailyLogin: (user.role === 'admin' || user.role === 'mentor') ? true : !isSameDay(user.lastLoginReward, new Date()),
       hasCheckedInToday,
@@ -1799,6 +1807,14 @@ const getGamificationGuide = async (req, res) => {
       weeklyMysteryBoxLeft: (user.role === 'admin' || user.role === 'mentor')
         ? 1
         : (user.lastMysteryBoxPurchaseWeek === getISTWeekKey(new Date()) ? 0 : 1),
+      pendingSrstPopup: (
+        user.role === 'student' &&
+        user.pendingSrstPopup &&
+        user.pendingSrstPopup.seen === false &&
+        Number(user.pendingSrstPopup.taxAmount || 0) > 0
+      )
+        ? user.pendingSrstPopup
+        : null,
       festivalBonusMultiplier: FESTIVAL_SPECIAL_BONUS_MULTIPLIER,
       isSundaySpecial: special.isSundaySpecial,
       isFestivalSpecial: special.isFestivalSpecial,
@@ -2154,6 +2170,34 @@ const getAdminGamificationEvents = async (req, res) => {
   }
 };
 
+// @desc    Acknowledge daily 10 AM SRST (SaRu Service Tax) student popup
+// @route   POST /api/gamification/ack-srst-popup
+const ackSrstPopup = async (req, res) => {
+  try {
+    await User.findByIdAndUpdate(req.user._id, {
+      $set: { 'pendingSrstPopup.seen': true }
+    });
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Admin manual trigger / test for daily 10 AM SRST collection
+// @route   POST /api/gamification/admin/run-daily-srst
+const runDailySrstNow = async (req, res) => {
+  try {
+    const { processDailySrstCollection } = require('../utils/dailySrstHelper');
+    const summary = await processDailySrstCollection({
+      now: new Date(),
+      force: Boolean(req.body?.force)
+    });
+    res.json({ success: true, ...summary });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getGamificationStatus,
   claimDailyLogin,
@@ -2180,5 +2224,7 @@ module.exports = {
   editShopItem,
   deleteShopItem,
   allocateCoinsAndXP,
-  getAdminGamificationEvents
+  getAdminGamificationEvents,
+  ackSrstPopup,
+  runDailySrstNow
 };

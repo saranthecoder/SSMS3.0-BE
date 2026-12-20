@@ -26,7 +26,9 @@ const {
   editShopItem,
   deleteShopItem,
   allocateCoinsAndXP,
-  getAdminGamificationEvents
+  getAdminGamificationEvents,
+  ackSrstPopup,
+  runDailySrstNow
 } = require('../controllers/gamificationController');
 const {
   getBankAccount,
@@ -70,6 +72,7 @@ router.post('/daily-spin', protect, dailySpin);
 router.post('/buy-spin-ticket', protect, buySpinTicket);
 router.post('/open-chest', protect, openChestEndpoint);
 router.post('/buy-chest', protect, buyChestEndpoint);
+router.post('/ack-srst-popup', protect, ackSrstPopup);
 
 // Shop
 router.get('/shop', protect, getShopCatalog);
@@ -84,6 +87,7 @@ router.put('/admin/shop/:id', protect, admin, editShopItem);
 router.delete('/admin/shop/:id', protect, admin, deleteShopItem);
 router.post('/admin/allocate-coins', protect, admin, allocateCoinsAndXP);
 router.get('/admin/events', protect, admin, getAdminGamificationEvents);
+router.post('/admin/run-daily-srst', protect, admin, runDailySrstNow);
 
 // Missions & Daily Quests
 router.get('/missions', protect, getMissions);
