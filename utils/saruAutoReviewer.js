@@ -1,3 +1,5 @@
+const { getISTDateStr, isSundayIST } = require('./workloadBonusHelper');
+
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'have', 'are', 'was',
   'were', 'will', 'what', 'when', 'where', 'which', 'about', 'task', 'write', 'create', 'make',
@@ -223,19 +225,48 @@ const evaluateTaskSubmissionWithSaruAI = ({
 };
 
 /**
+ * Resolve Sunday Special 2x coin multiplier for a task completion timestamp in IST.
+ */
+const resolveTaskCoinMultiplier = (rewardDate = null) => {
+  if (!rewardDate) {
+    return { multiplier: 1, isSundaySpecial: false };
+  }
+  const parsed = new Date(rewardDate);
+  if (Number.isNaN(parsed.getTime())) {
+    return { multiplier: 1, isSundaySpecial: false };
+  }
+  const isSundaySpecial = isSundayIST(getISTDateStr(parsed));
+  return {
+    multiplier: isSundaySpecial ? 2 : 1,
+    isSundaySpecial
+  };
+};
+
+/**
  * Shared Coin & XP calculation for graded task submissions (single source of truth across
  * auto-review on submit, batch SaRu AI evaluation, and manual mentor grading).
  */
-const computeTaskRewardTargets = ({ task = {}, rawMarks = 0, finalMarks = 0 } = {}) => {
+const computeTaskRewardTargets = ({
+  task = {},
+  rawMarks = 0,
+  finalMarks = 0,
+  rewardDate = null,
+  coinMultiplier = null
+} = {}) => {
   const maxMarks = Number(task?.maxMarks) > 0 ? Number(task.maxMarks) : 100;
   const percentage = maxMarks > 0 ? (Number(rawMarks) / maxMarks) * 100 : 0;
   const isProject = task?.category === 'Project';
+  const coinMeta = coinMultiplier != null
+    ? { multiplier: Math.max(1, Number(coinMultiplier) || 1), isSundaySpecial: Number(coinMultiplier) > 1 }
+    : resolveTaskCoinMultiplier(rewardDate);
 
   if (!isProject) {
     return {
       maxMarks,
       percentage,
-      targetCoins: Math.max(0, Math.round(Number(finalMarks) * 10)),
+      coinMultiplier: coinMeta.multiplier,
+      isSundaySpecial: coinMeta.isSundaySpecial,
+      targetCoins: Math.max(0, Math.round(Number(finalMarks) * 10 * coinMeta.multiplier)),
       targetXP: Math.max(0, Math.round(Number(finalMarks) * 15))
     };
   }
@@ -262,7 +293,9 @@ const computeTaskRewardTargets = ({ task = {}, rawMarks = 0, finalMarks = 0 } = 
   return {
     maxMarks,
     percentage,
-    targetCoins: Math.max(0, Math.round(baseCoins * multiplier)),
+    coinMultiplier: coinMeta.multiplier,
+    isSundaySpecial: coinMeta.isSundaySpecial,
+    targetCoins: Math.max(0, Math.round(baseCoins * multiplier * coinMeta.multiplier)),
     targetXP: Math.max(0, Math.round(baseXP * multiplier))
   };
 };
@@ -308,6 +341,7 @@ module.exports = {
   extractTopicKeywords,
   evaluateTaskSubmissionWithSaruAI,
   computeTaskRewardTargets,
+  resolveTaskCoinMultiplier,
   getGradeSortTimestampMs,
   sortGradesLatestFirst,
   filterGradesWithExistingTasks

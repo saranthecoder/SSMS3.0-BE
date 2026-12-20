@@ -369,11 +369,24 @@ describe('Daily Mobile Collection Helper & Security Suite', () => {
       batch: { requireMobileCollection: true },
       session: null,
       record: null,
-      accessType: 'on-site'
+      accessType: 'on-site',
+      dateStr: '2026-12-21' // Monday IST
     });
     assert.equal(preQrLocked.enforced, true);
     assert.equal(preQrLocked.allowed, false);
     assert.equal(preQrLocked.code, 'MOBILE_DEPOSIT_REQUIRED');
+
+    // Sundays have no On-Site session (WFH only) — mobile collection is exempted
+    const sundayExemptCheck = evaluateMobileCheckInRestriction({
+      batch: { requireMobileCollection: true },
+      session: activeSession,
+      record: null,
+      accessType: 'on-site',
+      dateStr: '2026-12-20' // Sunday IST
+    });
+    assert.equal(sundayExemptCheck.allowed, true);
+    assert.equal(sundayExemptCheck.enforced, false);
+    assert.equal(sundayExemptCheck.sundayExempt, true);
   });
 
   it('rejects non-student callers in appSubmitMobile and enforces physical confirmation gate', async () => {

@@ -10,6 +10,7 @@ const socketHandlers = require('../sockets/socketHandlers');
 const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('./gamification');
 const { computeCodingAutoGrade } = require('./codingAutoGrade');
 const { analyzeStudentCodeComplexity } = require('./saruCodeAnalyzer');
+const { computeTaskRewardTargets } = require('./saruAutoReviewer');
 const { formatClusterBTaskTitle } = require('./saruWorkloadEngine');
 const {
   runAgainstTestCases,
@@ -105,8 +106,12 @@ const finalizeCodingSubmissionGrade = async ({
   const primaryFile = cleanFiles.find((f) => f.filename === entryFile) || cleanFiles[0];
   const resolvedTitle = effectiveTaskTitle || task.title || 'Coding Challenge';
 
-  const targetCoins = Math.round(autoGrade.finalMarks * 10);
-  const targetXP = Math.round(autoGrade.finalMarks * 15);
+  const { targetCoins, targetXP, isSundaySpecial, coinMultiplier } = computeTaskRewardTargets({
+    task,
+    rawMarks: autoGrade.rawMarks,
+    finalMarks: autoGrade.finalMarks,
+    rewardDate: submitTime
+  });
   const priorCoins = existingSub?.coinsAwarded || 0;
   const priorXP = existingSub?.xpAwarded || 0;
   const deltaCoins = Math.max(0, targetCoins - priorCoins);
@@ -114,7 +119,8 @@ const finalizeCodingSubmissionGrade = async ({
 
   let actualCoinsGiven = 0;
   let actualXpGiven = 0;
-  const rewardReason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases): "${resolvedTitle}"`;
+  const sundayNote = isSundaySpecial ? ' • Sunday 2x Double Coins' : '';
+  const rewardReason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases${sundayNote}): "${resolvedTitle}"`;
   if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
     if (deltaCoins > 0) actualCoinsGiven = awardCoinsWithCap(studentUser, deltaCoins, rewardReason, true);
     if (deltaXP > 0) actualXpGiven = (awardXPWithCap(studentUser, deltaXP, rewardReason, true))?.actual || 0;
@@ -239,6 +245,9 @@ const finalizeCodingSubmissionGrade = async ({
       totalCount: execRes.totalCount,
       coinsAwarded: actualCoinsGiven,
       xpAwarded: actualXpGiven,
+      newCoins: studentUser?.coins,
+      isSundaySpecial,
+      coinMultiplier,
       gradedBy: 'SaRu AI'
     });
   } catch {}
@@ -248,7 +257,9 @@ const finalizeCodingSubmissionGrade = async ({
     gradeDoc,
     autoGrade,
     coinsAwarded: actualCoinsGiven,
-    xpAwarded: actualXpGiven
+    xpAwarded: actualXpGiven,
+    isSundaySpecial,
+    coinMultiplier
   };
 };
 

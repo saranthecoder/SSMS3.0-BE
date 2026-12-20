@@ -127,27 +127,29 @@ const submitTask = async (req, res) => {
       delayHours
     });
     const effectiveMarks = saruReview.finalMarks;
-    const { targetCoins, targetXP } = computeTaskRewardTargets({
+    const { targetCoins, targetXP, isSundaySpecial, coinMultiplier } = computeTaskRewardTargets({
       task,
       rawMarks: saruReview.rawMarks,
-      finalMarks: saruReview.finalMarks
+      finalMarks: saruReview.finalMarks,
+      rewardDate: submitTime
     });
 
     const awardDeltaRewardsForUser = async ({ priorCoins = 0, priorXP = 0 }) => {
       const deltaCoins = Math.max(0, targetCoins - priorCoins);
       const deltaXP = Math.max(0, targetXP - priorXP);
       if (deltaCoins <= 0 && deltaXP <= 0) {
-        return { deltaCoins: 0, deltaXP: 0 };
+        return { deltaCoins: 0, deltaXP: 0, newCoins: undefined };
       }
 
+      const sundayLabel = isSundaySpecial ? ' • Sunday 2x Double Coins' : '';
       const coinReason = latePenalty > 0
-        ? `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks after -${latePenalty} late penalty)`
-        : `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks)`;
+        ? `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks after -${latePenalty} late penalty${sundayLabel})`
+        : `SaRu AI Grade & Submission: "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks} marks${sundayLabel})`;
 
       let givenCoins = 0;
       let givenXP = 0;
       const studentUser = await User.findById(req.user._id);
-      if (!studentUser) return { deltaCoins: 0, deltaXP: 0 };
+      if (!studentUser) return { deltaCoins: 0, deltaXP: 0, newCoins: undefined };
 
       if (deltaCoins > 0) {
         givenCoins = awardCoinsWithCap(studentUser, deltaCoins, coinReason, true);
@@ -173,28 +175,32 @@ const submitTask = async (req, res) => {
           effectiveMarks,
           latePenalty,
           coinsAwarded: givenCoins,
-          xpAwarded: givenXP
+          xpAwarded: givenXP,
+          isSundaySpecial,
+          coinMultiplier
         }
       });
 
       try {
         socketHandlers.emitToUser(studentUser._id.toString(), 'coins-received', {
-          sender: { name: 'SaRu AI Review' },
+          sender: { name: isSundaySpecial ? 'SaRu AI • 2x Sunday Bonus' : 'SaRu AI Review' },
           amount: givenCoins,
           xpAmount: givenXP,
           newCoins: studentUser.coins,
+          isSundaySpecial,
+          coinMultiplier,
           reason: latePenalty > 0
-            ? `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins & +${givenXP} XP.`
-            : `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins & +${givenXP} XP!`
+            ? `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins${isSundaySpecial ? ' (Sunday 2x!)' : ''} & +${givenXP} XP.`
+            : `SaRu AI graded "${effectiveTaskTitle}" (${effectiveMarks}/${taskMarks}): +${givenCoins} coins${isSundaySpecial ? ' (Sunday 2x!)' : ''} & +${givenXP} XP!`
         });
       } catch (sockErr) {
         console.warn('Real-time coins-received socket warning:', sockErr.message);
       }
 
-      return { deltaCoins: givenCoins, deltaXP: givenXP };
+      return { deltaCoins: givenCoins, deltaXP: givenXP, newCoins: studentUser.coins };
     };
 
-    const emitSaruGradedNotification = (gradeDoc, subId, coinsGiven, xpGiven) => {
+    const emitSaruGradedNotification = (gradeDoc, subId, coinsGiven, xpGiven, newCoins) => {
       try {
         socketHandlers.emitToUser(String(req.user._id), 'task-graded', {
           gradeId: gradeDoc?._id || null,
@@ -205,6 +211,9 @@ const submitTask = async (req, res) => {
           maxMarks: taskMarks,
           coinsAwarded: coinsGiven,
           xpAwarded: xpGiven,
+          ...(newCoins !== undefined ? { newCoins } : {}),
+          isSundaySpecial,
+          coinMultiplier,
           gradedBy: 'SaRu AI',
           reviewedAt: gradeDoc.reviewedAt || submitTime
         });
@@ -217,7 +226,7 @@ const submitTask = async (req, res) => {
       if (submissionExists.status === 'resubmit') {
         const priorCoins = submissionExists.coinsAwarded || 0;
         const priorXP = submissionExists.xpAwarded || 0;
-        const { deltaCoins, deltaXP } = await awardDeltaRewardsForUser({ priorCoins, priorXP });
+        const { deltaCoins, deltaXP, newCoins } = await awardDeltaRewardsForUser({ priorCoins, priorXP });
 
         submissionExists.submissionType = submissionType;
         submissionExists.textContent = textContent;
@@ -256,7 +265,7 @@ const submitTask = async (req, res) => {
 
         invalidateStudentAnalyticsCache(req.user._id);
         invalidateLeaderboardCache(task.batchId);
-        emitSaruGradedNotification(gradeDoc, submissionExists._id, deltaCoins, deltaXP);
+        emitSaruGradedNotification(gradeDoc, submissionExists._id, deltaCoins, deltaXP, newCoins);
 
         return res.status(200).json({
           ...submissionExists.toObject(),
@@ -264,6 +273,9 @@ const submitTask = async (req, res) => {
           saruReview,
           coinsAwarded: deltaCoins,
           xpAwarded: deltaXP,
+          ...(newCoins !== undefined ? { newCoins } : {}),
+          isSundaySpecial,
+          coinMultiplier,
           totalCoinsAwarded: submissionExists.coinsAwarded,
           totalXpAwarded: submissionExists.xpAwarded,
           effectiveMarks,
@@ -276,7 +288,7 @@ const submitTask = async (req, res) => {
       }
     }
 
-    const { deltaCoins: actualCoinsAwarded, deltaXP: actualXpAwarded } = await awardDeltaRewardsForUser({ priorCoins: 0, priorXP: 0 });
+    const { deltaCoins: actualCoinsAwarded, deltaXP: actualXpAwarded, newCoins } = await awardDeltaRewardsForUser({ priorCoins: 0, priorXP: 0 });
 
     const submission = await Submission.create({
       taskId,
@@ -317,7 +329,7 @@ const submitTask = async (req, res) => {
 
     invalidateStudentAnalyticsCache(req.user._id);
     invalidateLeaderboardCache(task.batchId);
-    emitSaruGradedNotification(gradeDoc, submission._id, actualCoinsAwarded, actualXpAwarded);
+    emitSaruGradedNotification(gradeDoc, submission._id, actualCoinsAwarded, actualXpAwarded, newCoins);
 
     res.status(201).json({
       ...submission.toObject(),
@@ -325,6 +337,9 @@ const submitTask = async (req, res) => {
       saruReview,
       coinsAwarded: actualCoinsAwarded,
       xpAwarded: actualXpAwarded,
+      ...(newCoins !== undefined ? { newCoins } : {}),
+      isSundaySpecial,
+      coinMultiplier,
       effectiveMarks,
       rawMarks: saruReview.rawMarks,
       latePenalty,
@@ -772,7 +787,9 @@ const submitCodingTask = async (req, res) => {
       gradeDoc,
       autoGrade,
       coinsAwarded: actualCoinsGiven,
-      xpAwarded: actualXpGiven
+      xpAwarded: actualXpGiven,
+      isSundaySpecial: codingSundaySpecial,
+      coinMultiplier: codingCoinMultiplier
     } = await finalizeCodingSubmissionGrade({
       existingSub,
       task,
@@ -821,7 +838,10 @@ const submitCodingTask = async (req, res) => {
       },
       saruComplexity,
       coinsAwarded: actualCoinsGiven,
-      xpAwarded: actualXpGiven
+      xpAwarded: actualXpGiven,
+      ...(studentUser?.coins !== undefined ? { newCoins: studentUser.coins } : {}),
+      isSundaySpecial: codingSundaySpecial,
+      coinMultiplier: codingCoinMultiplier
     });
   } catch (error) {
     if (error?.overloaded) {

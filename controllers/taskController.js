@@ -17,6 +17,7 @@ const { loadStudentAllocationVisibilityContext } = require('../utils/allocationQ
 const { formatClusterBTaskTitle, CLUSTER_B_TITLE_SUFFIX_BY_PERCENT } = require('../utils/saruWorkloadEngine');
 const {
   getISTDateStr,
+  isSundayIST,
   getPreviousISTDateStr,
   getTodayBonusExpiryIST,
   isSubmissionCompletedBeforeExpiry,
@@ -1677,6 +1678,7 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     }
   }
 
+  const sundaySpecial = isSundayIST(dateStr);
   const onsiteTasks = [];
   const wfhTasks = [];
   for (const task of visibleTasks) {
@@ -1684,7 +1686,12 @@ const computeStudentWorkloadBonusStateForDate = async (studentId, dateStr, now =
     const effectiveSched = (alloc && alloc.scheduledAt) ? alloc.scheduledAt : task.scheduledAt;
     if (!isTaskScheduledForTodayIST(task, dateStr, effectiveSched)) continue;
     const wCat = alloc?.workloadCategory || task.workloadCategory || 'regular_classroom';
-    if (wCat === 'daily_wfh') {
+    if (sundaySpecial) {
+      // Sunday has no Onsite; WFH/Sunday/Sunday-scheduled tasks feed the Sunday Special 2x WFH bonus track
+      if (wCat !== 'festival_holiday') {
+        wfhTasks.push(task);
+      }
+    } else if (wCat === 'daily_wfh') {
       wfhTasks.push(task);
     } else if (wCat === 'regular_classroom') {
       onsiteTasks.push(task);
@@ -1724,18 +1731,23 @@ const claimStudentWorkloadBonusForDate = async ({
     err.statusCode = 400;
     throw err;
   }
+  if (currentBonus.isSundaySpecial && requestedTrack === 'onsite') {
+    const err = new Error('No Onsite bonus on Sunday — only Sunday Special (2x WFH) bonus is active.');
+    err.statusCode = 400;
+    throw err;
+  }
 
   const toClaim = [];
   for (const trackKey of candidateTracks) {
     const trackState = currentBonus.tracks[trackKey];
-    if (!trackState) continue;
+    if (!trackState || trackState.enabled === false) continue;
     for (const m of trackState.milestones) {
       const eligible = allowPastDateAutoClaim ? m.autoClaimEligible : m.unlocked;
       if (!eligible) continue;
       if (milestone !== null && m.milestone !== milestone) continue;
       toClaim.push({
         track: trackKey,
-        trackLabel: WORKLOAD_BONUS_TRACKS[trackKey].label,
+        trackLabel: trackState.label || WORKLOAD_BONUS_TRACKS[trackKey].label,
         milestone: m.milestone,
         coins: m.coins,
         completed: trackState.completed,
@@ -1784,7 +1796,7 @@ const claimStudentWorkloadBonusForDate = async ({
     const historyEntries = claimedItems.map(item => ({
       type: autoClaimed ? 'SaRu Workload Bonus (Auto EOD)' : 'SaRu Workload Bonus',
       amount: item.coins,
-      reason: `${item.trackLabel} ${item.milestone}% Milestone (${dateStr})`,
+      reason: `${item.trackLabel}${currentBonus.isSundaySpecial ? ' [2x]' : ''} ${item.milestone}% Milestone (${dateStr})`,
       date: now
     }));
 

@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const { normalizeIdStr } = require('./clusterHelper');
+const { isSundayIST } = require('./workloadBonusHelper');
 
 const MOBILE_STATUS = {
   AWAITING_DEPOSIT: 'awaiting_deposit',
@@ -280,10 +281,18 @@ const evaluateMobileCheckInRestriction = ({
   session = null,
   record = null,
   accessType = 'on-site',
-  isTempAccessWithoutCheckIn = false
+  isTempAccessWithoutCheckIn = false,
+  dateStr = null,
+  isSunday = null
 }) => {
   if (isTempAccessWithoutCheckIn) {
     return { allowed: true, bypassed: true, enforced: false, status: record?.status || 'none', message: '' };
+  }
+
+  const sundayBypass = isSunday !== null ? Boolean(isSunday) : Boolean(dateStr && isSundayIST(dateStr));
+  // On Sundays there is only WFH (no On-Site session) — mobile submission is never required
+  if (sundayBypass) {
+    return { allowed: true, bypassed: true, enforced: false, sundayExempt: true, status: record?.status || 'none', message: '' };
   }
 
   // WFH mode does not require front-bench physical mobile handover

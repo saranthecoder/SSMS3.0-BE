@@ -13,6 +13,7 @@ const { ACTIVE_COMMAND_STATUSES } = require('../utils/mobileDepositHelper');
 const User = require('../models/User');
 const socketHandlers = require('../sockets/socketHandlers');
 const { getISTDateStr } = require('../utils/checkinEligibility');
+const { isSundayIST } = require('../utils/workloadBonusHelper');
 const { buildClusterKey, normalizeIdStr, resolveClusterTier, isBatchMentorOrAdmin } = require('../utils/clusterHelper');
 const { buildFestivalDateSet, resolveStudentEffectiveDailyWorkload } = require('../utils/workloadPayload');
 const {
@@ -1882,17 +1883,25 @@ const getMyMobileCollectionStatus = async (req, res) => {
       }
     }
 
+    const isSundayToday = isSundayIST(dateStr);
+    if (isSundayToday) {
+      resolvedAccessMode = 'wfh';
+    }
+
     const restriction = evaluateMobileCheckInRestriction({
       batch: primaryBatch,
       session,
       record,
       accessType: resolvedAccessMode || 'on-site',
-      isTempAccessWithoutCheckIn: Boolean(req.user.tempAccessWithoutCheckIn)
+      isTempAccessWithoutCheckIn: Boolean(req.user.tempAccessWithoutCheckIn),
+      dateStr,
+      isSunday: isSundayToday
     });
 
     res.status(200).json({
       dateStr,
       hasBatch: true,
+      isSundaySpecial: isSundayToday,
       batch: {
         _id: primaryBatch._id,
         batchName: primaryBatch.batchName,

@@ -12,6 +12,7 @@ const {
   resolveAutoScheduleTargetIds
 } = require('../utils/autoWfhScheduler');
 const { buildClusterKey, normalizeIdStr, attachClusterStudentCounts, resolveClusterTier, isBatchMentorOrAdmin } = require('../utils/clusterHelper');
+const { isSundayIST } = require('../utils/workloadBonusHelper');
 const {
   normalizeWorkloadFields,
   dedupeBulkWorkloads,
@@ -498,7 +499,7 @@ const grantAccess = async (req, res) => {
         MobileCollectionSession.findOne({ batchId, dateStr }).select('isEnforced').lean()
       ]);
 
-      const mobileEnforcedToday = Boolean(mobBatch?.requireMobileCollection || (mobSession && mobSession.isEnforced !== false));
+      const mobileEnforcedToday = !isSundayIST(dateStr) && Boolean(mobBatch?.requireMobileCollection || (mobSession && mobSession.isEnforced !== false));
       if (mobileEnforcedToday) {
         const clearedRecords = await MobileCollectionRecord.find({
           batchId,
@@ -1300,12 +1301,14 @@ const getMyStatus = async (req, res) => {
       ? (activeGrants.length > 0 ? (activeGrants.find(g => g.accessType === 'wfh') || activeGrants[0]) : grants[0])
       : null;
 
+    const isSundayToday = isSundayIST(dateStr);
     const mobBatchId = primaryGrant?.batchId || primaryBatch?._id || null;
     let mobileCollection = {
       enforced: false,
       sessionActive: false,
       status: 'none',
       checkInBlocked: false,
+      sundayExempt: isSundayToday,
       message: ''
     };
     if (mobBatchId) {
@@ -1313,13 +1316,17 @@ const getMyStatus = async (req, res) => {
         MobileCollectionSession.findOne({ batchId: mobBatchId, dateStr }).select('sessionCode isActive isEnforced autoEnableCheckInOnConfirm qrRotatedAt').lean(),
         MobileCollectionRecord.findOne({ studentId: req.user._id, batchId: mobBatchId, dateStr }).select('status scannedAt confirmedAt returnedAt depositCount initialCheckInGranted checkInOnHold checkInHoldAt checkInHoldReason notBroughtReason notBroughtRequestedAt adminReviewNote deviceTag').lean()
       ]);
-      const resolvedMobAccessType = primaryGrant?.accessType || ((!effectiveDw.onsiteAllocated && effectiveDw.wfhAllocated) ? 'wfh' : 'on-site');
+      const resolvedMobAccessType = isSundayToday
+        ? 'wfh'
+        : (primaryGrant?.accessType || ((!effectiveDw.onsiteAllocated && effectiveDw.wfhAllocated) ? 'wfh' : 'on-site'));
       const gate = evaluateMobileCheckInRestriction({
         batch: primaryBatch,
         session: mobSession,
         record: mobRecord,
         accessType: resolvedMobAccessType,
-        isTempAccessWithoutCheckIn: tempAccess.withoutCheckIn
+        isTempAccessWithoutCheckIn: tempAccess.withoutCheckIn,
+        dateStr,
+        isSunday: isSundayToday
       });
       mobileCollection = {
         enforced: Boolean(gate.enforced),
@@ -1328,6 +1335,7 @@ const getMyStatus = async (req, res) => {
         batchId: mobBatchId,
         status: mobRecord?.status || (gate.enforced ? 'not_submitted' : 'none'),
         checkInBlocked: Boolean(gate.enforced && !gate.allowed),
+        sundayExempt: Boolean(gate.sundayExempt || isSundayToday),
         checkInOnHold: Boolean(mobRecord?.checkInOnHold || gate.onHold),
         checkInHoldAt: mobRecord?.checkInHoldAt || null,
         checkInHoldReason: mobRecord?.checkInHoldReason || '',
@@ -1347,6 +1355,7 @@ const getMyStatus = async (req, res) => {
     if (grants.length === 0) {
       return res.status(200).json({
         hasAccess: false,
+        isSundaySpecial: isSundayToday,
         tempAccess,
         mobileCollection,
         policy,
@@ -1381,6 +1390,7 @@ const getMyStatus = async (req, res) => {
 
     res.status(200).json({
       hasAccess: effectiveHasAccess,
+      isSundaySpecial: isSundayToday,
       tempAccess,
       mobileCollection,
       accessType: primaryGrant.accessType,
@@ -2170,7 +2180,7 @@ const activateDailyWorkload = async (req, res) => {
       Batch.findById(batchId).select('requireMobileCollection').lean(),
       MobileCollectionSession.findOne({ batchId, dateStr }).select('isEnforced').lean()
     ]);
-    const mobileEnforcedToday = Boolean(mobBatchDoc?.requireMobileCollection || (mobSessionDoc && mobSessionDoc.isEnforced !== false));
+    const mobileEnforcedToday = !isSundayIST(dateStr) && Boolean(mobBatchDoc?.requireMobileCollection || (mobSessionDoc && mobSessionDoc.isEnforced !== false));
     let mobileClearedSet = null;
     if (mobileEnforcedToday) {
       const clearedRecs = await MobileCollectionRecord.find({

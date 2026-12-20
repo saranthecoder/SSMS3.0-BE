@@ -96,6 +96,29 @@ describe('SaRu AI Automatic Task Review & Grading', () => {
     assert.equal(project.targetXP, 1500);
   });
 
+  it('doubles task coins on Sundays (IST) while preserving weekday rewards', () => {
+    const sundayReward = computeTaskRewardTargets({
+      task: { maxMarks: 10, category: 'CW' },
+      rawMarks: 10,
+      finalMarks: 8,
+      rewardDate: '2026-12-20T04:00:00.000Z' // Sunday 09:30 AM IST
+    });
+    assert.equal(sundayReward.isSundaySpecial, true);
+    assert.equal(sundayReward.coinMultiplier, 2);
+    assert.equal(sundayReward.targetCoins, 160);
+    assert.equal(sundayReward.targetXP, 120);
+
+    const mondayReward = computeTaskRewardTargets({
+      task: { maxMarks: 10, category: 'CW' },
+      rawMarks: 10,
+      finalMarks: 8,
+      rewardDate: '2026-12-21T04:00:00.000Z' // Monday 09:30 AM IST
+    });
+    assert.equal(mondayReward.isSundaySpecial, false);
+    assert.equal(mondayReward.coinMultiplier, 1);
+    assert.equal(mondayReward.targetCoins, 80);
+  });
+
   it('sorts student grades newest submission or grading timestamp first', () => {
     const ordered = sortGradesLatestFirst([
       { _id: 'g1', createdAt: '2026-12-15T16:27:00.000Z', submissionId: { submittedAt: '2026-12-15T16:27:00.000Z' } },

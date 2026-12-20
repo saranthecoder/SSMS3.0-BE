@@ -69,26 +69,38 @@ const addGrade = async (req, res) => {
     submission.status = 'graded';
     const savePromises = [];
 
-    // Gamification rewards for student (respecting 10x marks coins rule and avoiding duplicate awards)
+    // Gamification rewards for student (respecting 10x marks coins rule, Sunday 2x bonus, and avoiding duplicate awards)
+    let gradedCoinsAwarded = 0;
+    let gradedIsSundaySpecial = false;
+    let gradedCoinMultiplier = 1;
+    let gradedNewCoins;
     if (studentUser) {
-      const { percentage, targetCoins, targetXP } = computeTaskRewardTargets({
+      const { percentage, targetCoins, targetXP, isSundaySpecial, coinMultiplier } = computeTaskRewardTargets({
         task: submission.taskId || {},
         rawMarks: Number(marksObtained),
-        finalMarks
+        finalMarks,
+        rewardDate: submission.submittedAt || submission.createdAt || new Date()
       });
+      gradedIsSundaySpecial = isSundaySpecial;
+      gradedCoinMultiplier = coinMultiplier;
       const alreadyAwarded = submission.coinsAwarded || 0;
       const alreadyAwardedXP = submission.xpAwarded || 0;
       const coinsReward = Math.max(0, targetCoins - alreadyAwarded);
       const pointsReward = Math.max(0, targetXP - alreadyAwardedXP);
       
       const { awardCoinsWithCap, awardXPWithCap, checkAndAwardBadges } = require('../utils/gamification');
+      const coinReason = isSundaySpecial
+        ? `Grade: ${percentage.toFixed(0)}% (Sunday 2x Double Coins)`
+        : `Grade: ${percentage.toFixed(0)}%`;
       const actualCoins = coinsReward > 0
-        ? awardCoinsWithCap(studentUser, coinsReward, `Grade: ${percentage.toFixed(0)}%`, true)
+        ? awardCoinsWithCap(studentUser, coinsReward, coinReason, true)
         : 0;
       const actualXP = pointsReward > 0
         ? awardXPWithCap(studentUser, pointsReward, `Grade: ${percentage.toFixed(0)}%`, true)
         : { actual: 0 };
       checkAndAwardBadges(studentUser);
+      gradedCoinsAwarded = actualCoins;
+      gradedNewCoins = studentUser.coins;
       
       if (actualCoins > 0) {
         submission.coinsAwarded = alreadyAwarded + actualCoins;
@@ -106,7 +118,7 @@ const addGrade = async (req, res) => {
           eventType: 'coins_earned',
           coinsChange: actualCoins,
           xpChange: actualXP.actual || 0,
-          reason: `Grade: ${percentage.toFixed(0)}% for "${submission.taskId?.title || 'Task'}"`
+          reason: `Grade: ${percentage.toFixed(0)}% for "${submission.taskId?.title || 'Task'}"${isSundaySpecial ? ' (Sunday 2x Coins)' : ''}`
         }));
       }
     }
@@ -126,6 +138,10 @@ const addGrade = async (req, res) => {
           title: submission.taskId?.title || 'Task',
           marksObtained: grade.marksObtained,
           maxMarks: submission.taskId?.maxMarks || 100,
+          coinsAwarded: gradedCoinsAwarded,
+          ...(gradedNewCoins !== undefined ? { newCoins: gradedNewCoins } : {}),
+          isSundaySpecial: gradedIsSundaySpecial,
+          coinMultiplier: gradedCoinMultiplier,
           reviewedAt: grade.reviewedAt || new Date()
         });
       } catch (sockErr) {
@@ -350,29 +366,41 @@ const runPendingSaruAutoEvaluation = async ({
     let newXpAwarded = submission.xpAwarded || 0;
     let deltaCoins = 0;
     let deltaXp = 0;
+    let batchSundaySpecial = false;
+    let batchCoinMultiplier = 1;
+    let batchNewCoins;
 
     // 3. Award Gamification Rewards in memory (saved once per student)
     try {
       const studentUser = submission.studentId ? studentMap.get(submission.studentId.toString()) : null;
       if (studentUser) {
-        const { percentage, targetCoins, targetXP } = computeTaskRewardTargets({
+        const { percentage, targetCoins, targetXP, isSundaySpecial, coinMultiplier } = computeTaskRewardTargets({
           task,
           rawMarks,
-          finalMarks: marksObtained
+          finalMarks: marksObtained,
+          rewardDate: submission.submittedAt || submission.createdAt || new Date()
         });
+        batchSundaySpecial = isSundaySpecial;
+        batchCoinMultiplier = coinMultiplier;
         const alreadyAwarded = submission.coinsAwarded || 0;
         const alreadyAwardedXP = submission.xpAwarded || 0;
         const coinsReward = Math.max(0, targetCoins - alreadyAwarded);
         const pointsReward = Math.max(0, targetXP - alreadyAwardedXP);
 
         const actualCoins = coinsReward > 0
-          ? awardCoinsWithCap(studentUser, coinsReward, `SaRu AI Grading: ${percentage.toFixed(0)}%`, true)
+          ? awardCoinsWithCap(
+              studentUser,
+              coinsReward,
+              `SaRu AI Grading: ${percentage.toFixed(0)}%${isSundaySpecial ? ' (Sunday 2x Double Coins)' : ''}`,
+              true
+            )
           : 0;
         const actualXP = pointsReward > 0
           ? awardXPWithCap(studentUser, pointsReward, `SaRu AI Grading: ${percentage.toFixed(0)}%`, true)
           : { actual: 0 };
         checkAndAwardBadges(studentUser);
         touchedStudents.add(studentUser._id.toString());
+        batchNewCoins = studentUser.coins;
 
         if (actualCoins > 0) {
           deltaCoins = actualCoins;
@@ -389,7 +417,7 @@ const runPendingSaruAutoEvaluation = async ({
             eventType: 'coins_earned',
             coinsChange: deltaCoins,
             xpChange: deltaXp,
-            reason: `SaRu AI Grading: ${percentage.toFixed(0)}% for "${task.title || 'Task'}"`
+            reason: `SaRu AI Grading: ${percentage.toFixed(0)}% for "${task.title || 'Task'}"${isSundaySpecial ? ' (Sunday 2x Coins)' : ''}`
           });
         }
       }
@@ -407,7 +435,10 @@ const runPendingSaruAutoEvaluation = async ({
         marksObtained,
         maxMarks: task.maxMarks || 100,
         coinsAwarded: deltaCoins,
-        xpAwarded: deltaXp
+        xpAwarded: deltaXp,
+        ...(batchNewCoins !== undefined ? { newCoins: batchNewCoins } : {}),
+        isSundaySpecial: batchSundaySpecial,
+        coinMultiplier: batchCoinMultiplier
       });
     }
 
@@ -465,6 +496,9 @@ const runPendingSaruAutoEvaluation = async ({
           maxMarks: n.maxMarks,
           coinsAwarded: n.coinsAwarded,
           xpAwarded: n.xpAwarded,
+          ...(n.newCoins !== undefined ? { newCoins: n.newCoins } : {}),
+          isSundaySpecial: Boolean(n.isSundaySpecial),
+          coinMultiplier: n.coinMultiplier || 1,
           gradedBy: 'SaRu AI',
           reviewedAt: new Date()
         });

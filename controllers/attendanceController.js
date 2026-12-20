@@ -436,10 +436,11 @@ const checkIn = async (req, res) => {
     const MobileCollectionSession = require('../models/MobileCollectionSession');
     const MobileCollectionRecord = require('../models/MobileCollectionRecord');
     const { evaluateMobileCheckInRestriction } = require('../utils/mobileCollectionHelper');
+    const { isSundayIST } = require('../utils/workloadBonusHelper');
 
     const checkBatchId = access?.batchId || allowedBatchId || (myEnrollments[0]?.batchId?._id || myEnrollments[0]?.batchId || null);
     const effectiveCheckType = access?.accessType || 'on-site';
-    if (checkBatchId && effectiveCheckType !== 'wfh') {
+    if (checkBatchId && effectiveCheckType !== 'wfh' && !isSundayIST(dateStr)) {
       const [mobBatch, mobSession, mobRecord] = await Promise.all([
         Batch.findById(checkBatchId).select('requireMobileCollection').lean(),
         MobileCollectionSession.findOne({ batchId: checkBatchId, dateStr }).select('isActive isEnforced').lean(),
@@ -450,7 +451,8 @@ const checkIn = async (req, res) => {
         session: mobSession,
         record: mobRecord,
         accessType: effectiveCheckType,
-        isTempAccessWithoutCheckIn: false
+        isTempAccessWithoutCheckIn: false,
+        dateStr
       });
       if (!mobGate.allowed) {
         return res.status(403).json({
@@ -610,6 +612,14 @@ const checkIn = async (req, res) => {
       }
     }
 
+    const isSundayCheckIn = istTime.getDay() === 0;
+    const baseCheckInCoins = 10;
+    const baseCheckInXp = 20;
+    const checkInMultiplier = isSundayCheckIn ? 2 : 1;
+    let checkInCoinsAwarded = 0;
+    let updatedStudentCoins;
+    let alreadyAwardedToday = false;
+
     // ─── Attendance Streak Tracking (Concurrency-Safe) ───
     try {
       const User = require('../models/User');
@@ -639,15 +649,21 @@ const checkIn = async (req, res) => {
             studentUser.attendanceStreak = 1;
           }
 
-          // Award base attendance XP
-          awardCoinsWithCap(studentUser, 10, 'Daily attendance check-in');
-          awardXPWithCap(studentUser, 20, 'Daily attendance check-in');
+          // Award base attendance coins & XP (2x on Sundays!)
+          const coinReason = isSundayCheckIn
+            ? 'Sunday Special 2x attendance check-in'
+            : 'Daily attendance check-in';
+          checkInCoinsAwarded = awardCoinsWithCap(studentUser, baseCheckInCoins * checkInMultiplier, coinReason);
+          awardXPWithCap(studentUser, baseCheckInXp * checkInMultiplier, coinReason);
 
           // Check milestones & badges
           checkAndAwardStreakMilestones(studentUser);
           checkAndAwardBadges(studentUser);
           await studentUser.save();
+          updatedStudentCoins = studentUser.coins;
         }
+      } else {
+        alreadyAwardedToday = true;
       }
     } catch (streakErr) {
       console.error('Attendance streak tracking error:', streakErr);
@@ -657,7 +673,21 @@ const checkIn = async (req, res) => {
       require('./analyticsController').invalidateStudentAnalyticsCache(req.user._id);
     } catch {}
 
-    res.status(201).json(attendance);
+    const attendancePayload = attendance && typeof attendance.toObject === 'function'
+      ? attendance.toObject()
+      : { ...attendance };
+
+    res.status(201).json({
+      ...attendancePayload,
+      checkInReward: {
+        coinsAwarded: checkInCoinsAwarded,
+        baseCoins: baseCheckInCoins,
+        multiplier: checkInMultiplier,
+        isSundaySpecial: isSundayCheckIn,
+        alreadyAwardedToday,
+        totalCoins: updatedStudentCoins !== undefined ? updatedStudentCoins : req.user?.coins
+      }
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }

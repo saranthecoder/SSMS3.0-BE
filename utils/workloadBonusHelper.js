@@ -7,9 +7,11 @@ const WORKLOAD_BONUS_TIERS = Object.freeze([
   { milestone: 100, coins: 10000 }
 ]);
 
+const SUNDAY_SPECIAL_BONUS_MULTIPLIER = 2;
+
 const WORKLOAD_BONUS_TRACKS = Object.freeze({
   onsite: { key: 'onsite', label: 'Daily Onsite Work', workloadCategory: 'regular_classroom' },
-  wfh: { key: 'wfh', label: 'Daily WFH Work', workloadCategory: 'daily_wfh' }
+  wfh: { key: 'wfh', label: 'Daily WFH Work', sundayLabel: 'Sunday Special WFH Work', workloadCategory: 'daily_wfh' }
 });
 
 const getISTDateStr = (date = new Date()) => {
@@ -18,6 +20,12 @@ const getISTDateStr = (date = new Date()) => {
   const m = String(istTime.getMonth() + 1).padStart(2, '0');
   const d = String(istTime.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+};
+
+const isSundayIST = (dateStr = getISTDateStr()) => {
+  if (!dateStr) return false;
+  const d = new Date(`${String(dateStr).trim()}T12:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.getUTCDay() === 0;
 };
 
 const getPreviousISTDateStr = (dateStr = getISTDateStr()) => {
@@ -61,10 +69,30 @@ const buildTrackBonusStatus = ({
   claimedMilestonesSet = new Set(),
   now = new Date(),
   expiresAt = null,
-  dateStr = ''
+  dateStr = '',
+  multiplier = 1,
+  enabled = true
 }) => {
   const resolvedDateStr = dateStr || getISTDateStr(now);
   const resolvedExpiry = expiresAt || getTodayBonusExpiryIST(resolvedDateStr);
+  const effectiveMultiplier = Math.max(1, Number(multiplier) || 1);
+
+  if (!enabled) {
+    return {
+      track,
+      label,
+      enabled: false,
+      multiplier: 0,
+      total: 0,
+      completed: 0,
+      pending: 0,
+      percent: 0,
+      unlockedCoins: 0,
+      claimedCoins: 0,
+      milestones: []
+    };
+  }
+
   const total = Array.isArray(tasks) ? tasks.length : 0;
 
   let completed = 0;
@@ -81,7 +109,8 @@ const buildTrackBonusStatus = ({
   let unlockedCoins = 0;
   let claimedCoins = 0;
 
-  const milestones = WORKLOAD_BONUS_TIERS.map(({ milestone, coins }) => {
+  const milestones = WORKLOAD_BONUS_TIERS.map(({ milestone, coins: baseCoins }) => {
+    const coins = baseCoins * effectiveMultiplier;
     const claimed = claimedMilestonesSet.has(milestone);
     const eligible = total > 0 && percent >= milestone;
     const unlocked = eligible && isBeforeCutoff && !claimed;
@@ -95,6 +124,7 @@ const buildTrackBonusStatus = ({
     return {
       milestone,
       coins,
+      baseCoins,
       status,
       eligible,
       unlocked,
@@ -107,6 +137,8 @@ const buildTrackBonusStatus = ({
   return {
     track,
     label,
+    enabled: true,
+    multiplier: effectiveMultiplier,
     total,
     completed,
     pending,
@@ -118,7 +150,8 @@ const buildTrackBonusStatus = ({
 };
 
 /**
- * Evaluates both Daily Onsite Work and Daily WFH Work bonus trackers for today.
+ * Evaluates daily bonus trackers for today.
+ * On Sunday (IST), Onsite is closed and WFH-only runs as Sunday Special with 2x bonus coins.
  */
 const buildDailyWorkloadBonusSummary = ({
   onsiteTasks = [],
@@ -129,6 +162,8 @@ const buildDailyWorkloadBonusSummary = ({
   dateStr = ''
 }) => {
   const resolvedDateStr = dateStr || getISTDateStr(now);
+  const sundaySpecial = isSundayIST(resolvedDateStr);
+  const wfhMultiplier = sundaySpecial ? SUNDAY_SPECIAL_BONUS_MULTIPLIER : 1;
   const expiresAt = getTodayBonusExpiryIST(resolvedDateStr);
   const msRemainingToday = Math.max(0, expiresAt.getTime() - now.getTime());
 
@@ -143,27 +178,33 @@ const buildDailyWorkloadBonusSummary = ({
   const onsite = buildTrackBonusStatus({
     track: 'onsite',
     label: WORKLOAD_BONUS_TRACKS.onsite.label,
-    tasks: onsiteTasks,
+    tasks: sundaySpecial ? [] : onsiteTasks,
     completedTaskIdSet,
     claimedMilestonesSet: claimedOnsite,
     now,
     expiresAt,
-    dateStr: resolvedDateStr
+    dateStr: resolvedDateStr,
+    multiplier: 1,
+    enabled: !sundaySpecial
   });
 
   const wfh = buildTrackBonusStatus({
     track: 'wfh',
-    label: WORKLOAD_BONUS_TRACKS.wfh.label,
+    label: sundaySpecial ? WORKLOAD_BONUS_TRACKS.wfh.sundayLabel : WORKLOAD_BONUS_TRACKS.wfh.label,
     tasks: wfhTasks,
     completedTaskIdSet,
     claimedMilestonesSet: claimedWfh,
     now,
     expiresAt,
-    dateStr: resolvedDateStr
+    dateStr: resolvedDateStr,
+    multiplier: wfhMultiplier,
+    enabled: true
   });
 
   return {
-    title: 'SaRu Workload Bonus',
+    title: sundaySpecial ? 'SaRu Workload Bonus — Sunday Special' : 'SaRu Workload Bonus',
+    isSundaySpecial: sundaySpecial,
+    bonusMultiplier: wfhMultiplier,
     dateStr: resolvedDateStr,
     expiresAtIso: expiresAt.toISOString(),
     cutoffLabel: '11:59 PM IST',
@@ -177,8 +218,10 @@ const buildDailyWorkloadBonusSummary = ({
 
 module.exports = {
   WORKLOAD_BONUS_TIERS,
+  SUNDAY_SPECIAL_BONUS_MULTIPLIER,
   WORKLOAD_BONUS_TRACKS,
   getISTDateStr,
+  isSundayIST,
   getPreviousISTDateStr,
   getTodayBonusExpiryIST,
   isSubmissionCompletedBeforeExpiry,

@@ -5,6 +5,7 @@ import {
   getPreviousISTDateStr,
   getTodayBonusExpiryIST,
   isSubmissionCompletedBeforeExpiry,
+  isSundayIST,
   isTaskScheduledForTodayIST
 } from './workloadBonusHelper.js';
 
@@ -102,4 +103,40 @@ test('auto-claim eligibility respects 11:59 PM IST submission timestamp cutoff a
   const pendingWfhAutoClaims = summary.tracks.wfh.milestones.filter(m => m.autoClaimEligible);
   assert.deepEqual(pendingOnsiteAutoClaims.map(m => m.milestone), [50, 75, 100]);
   assert.deepEqual(pendingWfhAutoClaims.map(m => m.milestone), [25, 50]);
+});
+
+test('Sunday Special disables Onsite and doubles WFH bonus coins (2000/4000/10000/20000)', () => {
+  const sundayDate = '2026-12-20';
+  const mondayDate = '2026-12-21';
+  assert.equal(isSundayIST(sundayDate), true);
+  assert.equal(isSundayIST(mondayDate), false);
+
+  const summary = buildDailyWorkloadBonusSummary({
+    onsiteTasks: [{ _id: 'o1' }],
+    wfhTasks: [{ _id: 'w1' }, { _id: 'w2' }, { _id: 'w3' }, { _id: 'w4' }],
+    completedTaskIdSet: new Set(['o1', 'w1', 'w2', 'w3', 'w4']),
+    claims: [],
+    now: new Date('2026-12-20T14:00:00+05:30'),
+    dateStr: sundayDate
+  });
+
+  assert.equal(summary.isSundaySpecial, true);
+  assert.equal(summary.bonusMultiplier, 2);
+  assert.equal(summary.tracks.onsite.enabled, false);
+  assert.equal(summary.tracks.onsite.unlockedCoins, 0);
+  assert.deepEqual(summary.tracks.onsite.milestones, []);
+
+  assert.equal(summary.tracks.wfh.enabled, true);
+  assert.equal(summary.tracks.wfh.label, 'Sunday Special WFH Work');
+  assert.equal(summary.tracks.wfh.multiplier, 2);
+  assert.deepEqual(
+    summary.tracks.wfh.milestones.map(m => [m.milestone, m.coins, m.status]),
+    [
+      [25, 2000, 'unlocked'],
+      [50, 4000, 'unlocked'],
+      [75, 10000, 'unlocked'],
+      [100, 20000, 'unlocked']
+    ]
+  );
+  assert.equal(summary.totalUnlockedCoins, 36000);
 });
