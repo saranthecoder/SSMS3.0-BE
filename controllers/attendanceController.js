@@ -390,7 +390,7 @@ const checkIn = async (req, res) => {
     // Verify against batch allowed times
     const myEnrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
       .populate('batchId')
-      .populate('clusterId', 'name color isDeleted');
+      .populate('clusterId', 'name color workloadType isDeleted');
     const activeBatches = myEnrollments.map(e => e.batchId).filter(b => b && b.status === 'Active');
 
     let allowedBatchId = null;
@@ -431,7 +431,7 @@ const checkIn = async (req, res) => {
     if (allowedBatchId) {
       accessQuery.batchId = allowedBatchId;
     }
-    const access = await CheckInAccess.findOne(accessQuery);
+    let access = await CheckInAccess.findOne(accessQuery);
 
     const MobileCollectionSession = require('../models/MobileCollectionSession');
     const MobileCollectionRecord = require('../models/MobileCollectionRecord');
@@ -460,6 +460,83 @@ const checkIn = async (req, res) => {
           code: mobGate.code,
           mobileStatus: mobGate.status
         });
+      }
+    }
+
+    if (!access && checkBatchId && isSundayIST(dateStr)) {
+      const targetEnrollment = myEnrollments.find(e => e.batchId && e.batchId._id.toString() === checkBatchId.toString()) || myEnrollments[0];
+      const targetClusterObj = targetEnrollment?.clusterId && typeof targetEnrollment.clusterId === 'object' && !targetEnrollment.clusterId.isDeleted
+        ? targetEnrollment.clusterId
+        : null;
+      const targetClusterId = targetClusterObj ? targetClusterObj._id : (targetEnrollment?.clusterId || null);
+      const targetClusterName = targetClusterObj ? targetClusterObj.name : (targetEnrollment?.clusterNameSnapshot || '');
+      const targetTier = resolveClusterTier(targetClusterObj || targetClusterName || '');
+      const targetClusterKey = buildClusterKey(targetClusterId);
+      const targetBatchDoc = targetEnrollment?.batchId || null;
+
+      let sourceWl = null;
+      if (targetTier === 'B') {
+        const Cluster = require('../models/Cluster');
+        const batchClusters = await Cluster.find({ batchId: checkBatchId, isDeleted: false }).select('_id name workloadType').lean();
+        const clusterADoc = batchClusters.find(c => resolveClusterTier(c) === 'A') || null;
+        if (clusterADoc) {
+          sourceWl = await DailyWorkload.findOne({ batchId: checkBatchId, clusterKey: buildClusterKey(clusterADoc._id), dateStr }).lean();
+        }
+        if (!sourceWl) {
+          sourceWl = await DailyWorkload.findOne({ batchId: checkBatchId, clusterKey: 'batch', dateStr }).lean();
+        }
+      }
+
+      let clusterWl = null;
+      if (targetClusterKey !== 'batch') {
+        clusterWl = await DailyWorkload.findOne({ batchId: checkBatchId, clusterKey: targetClusterKey, dateStr }).lean();
+      }
+      if (!clusterWl) {
+        clusterWl = await DailyWorkload.findOne({ batchId: checkBatchId, clusterKey: 'batch', dateStr }).lean();
+      }
+
+      const rawBase = (targetTier === 'B' && sourceWl)
+        ? sourceWl
+        : ((targetTier === 'B' && String(clusterWl?.notes || '').startsWith('Auto-calculated from Cluster A')) ? null : clusterWl);
+
+      if (rawBase) {
+        const festivalDateSet = buildFestivalDateSet(targetBatchDoc?.festivalDates || []);
+        const effectiveSundayDw = resolveStudentEffectiveDailyWorkload({
+          baseWorkload: rawBase,
+          enrollment: targetEnrollment,
+          clusterTier: targetClusterObj?.workloadType || '',
+          dateStr,
+          festivalDateSet
+        }) || rawBase;
+
+        if (!effectiveSundayDw.holidayExempt && effectiveSundayDw.wfhAllocated) {
+          const sunWfhMin = Number(effectiveSundayDw.wfhMinHours || 3);
+          const sunWfhMax = Number(effectiveSundayDw.wfhMaxHours || 10);
+          access = await CheckInAccess.findOneAndUpdate(
+            { studentId: req.user._id, batchId: checkBatchId, dateStr },
+            {
+              $setOnInsert: {
+                studentId: req.user._id,
+                batchId: checkBatchId,
+                dateStr,
+                grantedBy: clusterWl?.createdBy || sourceWl?.createdBy || req.user._id,
+                accessType: 'wfh',
+                workHours: sunWfhMin,
+                minHours: sunWfhMin,
+                maxHours: sunWfhMax,
+                onsiteAllocated: false,
+                wfhAllocated: true,
+                onsiteMinHours: Number(effectiveSundayDw.onsiteMinHours || 2),
+                onsiteMaxHours: Number(effectiveSundayDw.onsiteMaxHours || 10),
+                wfhMinHours: sunWfhMin,
+                wfhMaxHours: sunWfhMax,
+                clusterId: targetClusterId,
+                clusterNameSnapshot: targetClusterName
+              }
+            },
+            { upsert: true, returnDocument: 'after' }
+          );
+        }
       }
     }
 

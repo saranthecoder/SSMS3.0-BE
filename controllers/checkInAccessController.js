@@ -1353,6 +1353,46 @@ const getMyStatus = async (req, res) => {
     }
 
     if (grants.length === 0) {
+      const hasSavedSundayWfhLoad = Boolean(
+        isSundayToday &&
+        (dailyWl || sourceWlForStudent) &&
+        !effectiveDw.holidayExempt &&
+        effectiveDw.wfhAllocated
+      );
+      if (hasSavedSundayWfhLoad) {
+        return res.status(200).json({
+          hasAccess: true,
+          sundayAutoUnlocked: true,
+          isSundaySpecial: true,
+          accessType: 'wfh',
+          workHours: policy.wfhMinHours,
+          minHours: policy.wfhMinHours,
+          maxHours: policy.wfhMaxHours,
+          tempAccess,
+          mobileCollection,
+          policy,
+          cluster: studentCluster,
+          appliedWorkloadPercent: policy.appliedWorkloadPercent,
+          holidayExempt: policy.holidayExempt,
+          holidayReason: policy.holidayReason,
+          dailyWorkload: {
+            clusterId: dailyWl?.clusterId || null,
+            onsiteAllocated: false,
+            onsiteMinHours: policy.onsiteMinHours,
+            onsiteMaxHours: policy.onsiteMaxHours,
+            wfhAllocated: true,
+            wfhMinHours: policy.wfhMinHours,
+            wfhMaxHours: policy.wfhMaxHours,
+            autoWfhEnabled: Boolean(dailyWl?.autoWfhEnabled),
+            autoWfhTime: dailyWl?.autoWfhTime || '19:00',
+            autoWfhGranted: Boolean(dailyWl?.autoWfhGranted),
+            appliedWorkloadPercent: policy.appliedWorkloadPercent,
+            holidayExempt: policy.holidayExempt,
+            holidayReason: policy.holidayReason
+          }
+        });
+      }
+
       return res.status(200).json({
         hasAccess: false,
         isSundaySpecial: isSundayToday,
