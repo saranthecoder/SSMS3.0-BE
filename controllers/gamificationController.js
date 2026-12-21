@@ -29,6 +29,11 @@ const getISTDateStr = (date = new Date()) => {
 //  STATUS & PROFILE
 // ════════════════════════════════════════════════
 
+const getStartOfTodayIST = (date = new Date()) => {
+  const istKey = date.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); // YYYY-MM-DD
+  return new Date(`${istKey}T00:00:00+05:30`);
+};
+
 // @desc    Get full gamification status
 // @route   GET /api/gamification/status
 const getGamificationStatus = async (req, res) => {
@@ -104,8 +109,8 @@ const getGamificationStatus = async (req, res) => {
       attendanceStreak: user.attendanceStreak || 0,
       totalProblemsSolved: user.totalProblemsSolved || user.totalLeetcodeSubmissions || 0,
       treasureChests: (user.treasureChests || []).filter(c => !c.opened),
-      spinTickets: user.spinTickets || 0,
-      spinTicketPrice: SPIN_TICKET_PRICE,
+      spinTickets: 0,
+      spinTicketPrice: 0,
       dailySpinLimit: DAILY_FREE_SPINS,
       freeSpinsUsedToday: isSameDay(user.lastDailySpinDate, new Date()) ? (user.dailySpinCount || 0) : 0,
       freeSpinsLeft: (user.role === 'admin' || user.role === 'mentor')
@@ -129,13 +134,19 @@ const getGamificationStatus = async (req, res) => {
         : null,
       spinSegments: SPIN_WHEEL_SEGMENTS.map(s => ({ label: s.label, color: s.color })),
       canClaimDailyLogin: (user.role === 'admin' || user.role === 'mentor') ? true : !isSameDay(user.lastLoginReward, new Date()),
+      dailyLoginRewards: DAILY_LOGIN_REWARDS.map(r => ({
+        day: r.day,
+        coins: r.coins,
+        xp: r.xp,
+        chest: r.chest || null,
+        badge: r.badge?.name || null
+      })),
       hasCheckedInToday,
       canSpin: (user.role === 'admin' || user.role === 'mentor')
         ? true
         : (
             !isSameDay(user.lastDailySpinDate, new Date()) ||
-            (user.dailySpinCount || 0) < DAILY_FREE_SPINS ||
-            (user.spinTickets || 0) > 0
+            (user.dailySpinCount || 0) < DAILY_FREE_SPINS
           ),
       weeklyXP: user.weeklyXP || 0,
       monthlyXP: user.monthlyXP || 0,
@@ -172,10 +183,10 @@ const claimDailyLogin = async (req, res) => {
       return res.status(400).json({ message: 'Already claimed today', alreadyClaimed: true });
     }
 
-    // Atomic claim guard: atomically claim today's slot to prevent concurrent duplicate rewards
+    // Atomic claim guard: atomically claim today's IST slot to prevent concurrent duplicate rewards
     let previousLastReward = user.lastLoginReward;
     if (!isAdmin) {
-      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const startOfToday = getStartOfTodayIST(now);
       const claimLock = await User.findOneAndUpdate(
         {
           _id: user._id,
@@ -204,12 +215,12 @@ const claimDailyLogin = async (req, res) => {
     const dayIndex = ((user.dailyLoginStreak - 1) % 7); // 0-6 cyclic
     const reward = DAILY_LOGIN_REWARDS[dayIndex];
 
-    // Award base reward + bonus if student also completed physical check-in today
+    // Award base reward + bonus if student also completed physical check-in today (bypass daily cap so login reward is never 0)
     let bonusCoins = hasCheckedInToday ? 15 : 0;
     let bonusXP = hasCheckedInToday ? 30 : 0;
 
-    const coinsAwarded = awardCoinsWithCap(user, reward.coins + bonusCoins, `Daily login reward${hasCheckedInToday ? ' (+ Attendance Bonus)' : ''}`);
-    const xpResult = awardXPWithCap(user, reward.xp + bonusXP, `Daily login reward${hasCheckedInToday ? ' (+ Attendance Bonus)' : ''}`);
+    const coinsAwarded = awardCoinsWithCap(user, reward.coins + bonusCoins, `Daily login reward${hasCheckedInToday ? ' (+ Attendance Bonus)' : ''}`, true);
+    const xpResult = awardXPWithCap(user, reward.xp + bonusXP, `Daily login reward${hasCheckedInToday ? ' (+ Attendance Bonus)' : ''}`, true);
 
     user.lastLoginReward = now;
 
@@ -294,81 +305,61 @@ const dailySpin = async (req, res) => {
     const isFreeDailySpin = isStaff || !spunToday || usedTodayBefore < DAILY_FREE_SPINS;
     let updatedFreeSpinsUsed = isStaff ? 0 : usedTodayBefore;
 
-    // Atomic consumption guard to prevent race conditions during up to DAILY_FREE_SPINS (3) daily free spins
+    // Atomic consumption guard to enforce DAILY_FREE_SPINS (1) free spin per IST day
     if (!isStaff) {
-      if (isFreeDailySpin) {
-        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        let spinLock = null;
-        if (!spunToday) {
-          spinLock = await User.findOneAndUpdate(
-            {
-              _id: user._id,
-              $or: [
-                { lastDailySpinDate: { $exists: false } },
-                { lastDailySpinDate: null },
-                { lastDailySpinDate: { $lt: startOfToday } }
-              ]
-            },
-            { $set: { lastDailySpinDate: now, dailySpinCount: 1 } },
-            { returnDocument: 'after' }
-          );
-        }
-        if (!spinLock) {
-          spinLock = await User.findOneAndUpdate(
-            {
-              _id: user._id,
-              lastDailySpinDate: { $gte: startOfToday },
-              $or: [
-                { dailySpinCount: { $exists: false } },
-                { dailySpinCount: null },
-                { dailySpinCount: { $lt: DAILY_FREE_SPINS } }
-              ]
-            },
-            { $set: { lastDailySpinDate: now }, $inc: { dailySpinCount: 1 } },
-            { returnDocument: 'after' }
-          );
-        }
+      if (!isFreeDailySpin) {
+        return res.status(400).json({
+          message: `You have already used your daily free spin today! Come back tomorrow.`,
+          canSpin: false,
+          freeSpinsLeft: 0,
+          dailySpinLimit: DAILY_FREE_SPINS
+        });
+      }
 
-        if (!spinLock) {
-          // All 3 free daily spins used concurrently; fall back to consuming a ticket
-          const ticketLock = await User.findOneAndUpdate(
-            { _id: user._id, spinTickets: { $gt: 0 } },
-            { $inc: { spinTickets: -1 } },
-            { returnDocument: 'after' }
-          );
-          if (!ticketLock) {
-            return res.status(400).json({
-              message: `All ${DAILY_FREE_SPINS} free spins used today! Buy a ticket or come back tomorrow.`,
-              canSpin: false,
-              freeSpinsLeft: 0,
-              dailySpinLimit: DAILY_FREE_SPINS
-            });
-          }
-          user.spinTickets = ticketLock.spinTickets;
-          updatedFreeSpinsUsed = DAILY_FREE_SPINS;
-        } else {
-          user.lastDailySpinDate = now;
-          user.dailySpinCount = spinLock.dailySpinCount;
-          updatedFreeSpinsUsed = spinLock.dailySpinCount;
-        }
-      } else {
-        // Daily 3 free spins used; atomically consume a ticket
-        const ticketLock = await User.findOneAndUpdate(
-          { _id: user._id, spinTickets: { $gt: 0 } },
-          { $inc: { spinTickets: -1 } },
+      const startOfToday = getStartOfTodayIST(now);
+      let spinLock = null;
+      if (!spunToday) {
+        spinLock = await User.findOneAndUpdate(
+          {
+            _id: user._id,
+            $or: [
+              { lastDailySpinDate: { $exists: false } },
+              { lastDailySpinDate: null },
+              { lastDailySpinDate: { $lt: startOfToday } }
+            ]
+          },
+          { $set: { lastDailySpinDate: now, dailySpinCount: 1 } },
           { returnDocument: 'after' }
         );
-        if (!ticketLock) {
-          return res.status(400).json({
-            message: `All ${DAILY_FREE_SPINS} free spins used today! Buy a ticket or come back tomorrow.`,
-            canSpin: false,
-            freeSpinsLeft: 0,
-            dailySpinLimit: DAILY_FREE_SPINS
-          });
-        }
-        user.spinTickets = ticketLock.spinTickets;
-        updatedFreeSpinsUsed = DAILY_FREE_SPINS;
       }
+      if (!spinLock) {
+        spinLock = await User.findOneAndUpdate(
+          {
+            _id: user._id,
+            lastDailySpinDate: { $gte: startOfToday },
+            $or: [
+              { dailySpinCount: { $exists: false } },
+              { dailySpinCount: null },
+              { dailySpinCount: { $lt: DAILY_FREE_SPINS } }
+            ]
+          },
+          { $set: { lastDailySpinDate: now }, $inc: { dailySpinCount: 1 } },
+          { returnDocument: 'after' }
+        );
+      }
+
+      if (!spinLock) {
+        return res.status(400).json({
+          message: `You have already used your daily free spin today! Come back tomorrow.`,
+          canSpin: false,
+          freeSpinsLeft: 0,
+          dailySpinLimit: DAILY_FREE_SPINS
+        });
+      }
+
+      user.lastDailySpinDate = now;
+      user.dailySpinCount = spinLock.dailySpinCount;
+      updatedFreeSpinsUsed = spinLock.dailySpinCount;
     } else {
       user.lastDailySpinDate = now;
     }
@@ -383,10 +374,6 @@ const dailySpin = async (req, res) => {
     }
     if (result.reward.xp) {
       xpWon = awardXPWithCap(user, result.reward.xp, `Spin wheel: ${result.label}`, true).actual;
-    }
-    if (result.reward.spinTicket) {
-      user.spinTickets = (user.spinTickets || 0) + result.reward.spinTicket;
-      ticketWon = result.reward.spinTicket;
     }
     if (result.reward.chest) {
       user.treasureChests.push({ type: result.reward.chest, earnedAt: now, opened: false });
@@ -426,21 +413,27 @@ const dailySpin = async (req, res) => {
       xpWon,
       ticketWon,
       chestWon,
-      spinTickets: user.spinTickets || 0,
+      spinTickets: 0,
       freeSpinsLeft: freeSpinsLeftAfter,
       dailySpinLimit: DAILY_FREE_SPINS,
       totalCoins: user.coins,
       segments: SPIN_WHEEL_SEGMENTS.map(s => ({ label: s.label, color: s.color })),
-      canSpinAgain: freeSpinsLeftAfter > 0 || (user.spinTickets || 0) > 0 || isStaff
+      canSpinAgain: freeSpinsLeftAfter > 0 || isStaff
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
 };
 
-// @desc    Purchase an extra Spin Wheel Ticket (coins collected go to Mentor account)
+// @desc    Spin tickets disabled (1 free spin per day)
 // @route   POST /api/gamification/buy-spin-ticket
 const buySpinTicket = async (req, res) => {
+  return res.status(410).json({
+    message: 'Spin tickets have been removed. Enjoy 1 free spin every day!'
+  });
+};
+
+const _legacyBuySpinTicketDisabled = async (req, res) => {
   try {
     const qty = Math.min(10, Math.max(1, parseInt(req.body?.quantity, 10) || 1));
     const user = await User.findById(req.user._id);

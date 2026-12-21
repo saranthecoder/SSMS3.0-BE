@@ -57,11 +57,11 @@ describe('Gamification Achievement Bonuses & Guide Data', () => {
   });
 
   it('uses boosted Mystery Box coin & XP ranges and returns valid jackpot metadata', () => {
-    assert.deepEqual(CHEST_TYPES.Bronze.coins, [500, 1500]);
-    assert.deepEqual(CHEST_TYPES.Silver.coins, [2200, 6000]);
-    assert.deepEqual(CHEST_TYPES.Gold.coins, [7000, 18000]);
-    assert.deepEqual(CHEST_TYPES.Diamond.coins, [15000, 40000]);
-    assert.deepEqual(CHEST_TYPES.Legendary.coins, [35000, 90000]);
+    assert.deepEqual(CHEST_TYPES.Bronze.coins, [0, 1500]);
+    assert.deepEqual(CHEST_TYPES.Silver.coins, [0, 6000]);
+    assert.deepEqual(CHEST_TYPES.Gold.coins, [0, 18000]);
+    assert.deepEqual(CHEST_TYPES.Diamond.coins, [0, 40000]);
+    assert.deepEqual(CHEST_TYPES.Legendary.coins, [0, 90000]);
 
     for (const [tier, cfg] of Object.entries(CHEST_TYPES)) {
       const loot = openChest(tier);

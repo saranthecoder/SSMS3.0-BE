@@ -142,17 +142,26 @@ const getMockDriveReward = (letterGrade) => {
 const DAILY_COIN_CAP = 300;
 const DAILY_XP_CAP = 700;
 
+const toISTDateKey = (date) => {
+  if (!date) return '';
+  const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); // YYYY-MM-DD
+};
+
 const isSameDay = (d1, d2) => {
   if (!d1 || !d2) return false;
-  const a = new Date(d1); const b = new Date(d2);
-  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  return toISTDateKey(d1) === toISTDateKey(d2);
 };
 
 const isYesterday = (date) => {
   if (!date) return false;
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  return isSameDay(date, yesterday);
+  const nowKey = toISTDateKey(new Date());
+  const dateKey = toISTDateKey(date);
+  if (!nowKey || !dateKey) return false;
+  const nowUTC = new Date(`${nowKey}T00:00:00Z`);
+  const prevUTC = new Date(nowUTC.getTime() - 24 * 60 * 60 * 1000);
+  return dateKey === prevUTC.toISOString().slice(0, 10);
 };
 
 const awardCoinsWithCap = (user, amount, reason, bypassCap = false) => {
@@ -219,22 +228,34 @@ const addRewardHistory = (user, type, amount, reason) => {
   }
 };
 
-// ─── Treasure Chests / Mystery Boxes (Boosted Rewards) ───
+const { MYSTERY_BOX_PRICES } = require('./gamificationCatalog');
+
+// ─── Treasure Chests / Mystery Boxes (Min 0 • 75% <= Buy Price / 25% > Buy Price) ───
 const CHEST_TYPES = {
-  Bronze:    { coins: [500, 1500],    xp: [0, 0], rareDrop: 0.20 },
-  Silver:    { coins: [2200, 6000],   xp: [0, 0], rareDrop: 0.30 },
-  Gold:      { coins: [7000, 18000],  xp: [0, 0], rareDrop: 0.45 },
-  Diamond:   { coins: [15000, 40000], xp: [0, 0], rareDrop: 0.70 },
-  Legendary: { coins: [35000, 90000], xp: [0, 0], rareDrop: 1.00 }
+  Bronze:    { coins: [0, 1500],  xp: [0, 0], rareDrop: 0.20, buyPrice: MYSTERY_BOX_PRICES.Bronze },
+  Silver:    { coins: [0, 6000],  xp: [0, 0], rareDrop: 0.30, buyPrice: MYSTERY_BOX_PRICES.Silver },
+  Gold:      { coins: [0, 18000], xp: [0, 0], rareDrop: 0.45, buyPrice: MYSTERY_BOX_PRICES.Gold },
+  Diamond:   { coins: [0, 40000], xp: [0, 0], rareDrop: 0.70, buyPrice: MYSTERY_BOX_PRICES.Diamond },
+  Legendary: { coins: [0, 90000], xp: [0, 0], rareDrop: 1.00, buyPrice: MYSTERY_BOX_PRICES.Legendary }
 };
 
 const openChest = (chestType) => {
   const chest = CHEST_TYPES[chestType] || CHEST_TYPES.Bronze;
-  const isJackpot = Math.random() < 0.10;
-  const jackpotMinCoins = Math.floor(chest.coins[0] + (chest.coins[1] - chest.coins[0]) * 0.75);
-  const coins = isJackpot
-    ? randomInRange(jackpotMinCoins, chest.coins[1])
-    : randomInRange(chest.coins[0], chest.coins[1]);
+  const maxCoins = chest.coins[1];
+  const buyPrice = Math.min(maxCoins - 1, Math.max(0, Number(chest.buyPrice) || 0));
+
+  // 75% chance: 0 or <= buyPrice (with 20% of the low bucket returning exactly 0)
+  // 25% chance: strictly above buyPrice up to maxCoins
+  const isHighRoll = Math.random() >= 0.75;
+  let coins;
+  if (isHighRoll) {
+    coins = randomInRange(buyPrice + 1, maxCoins);
+  } else {
+    coins = Math.random() < 0.20 ? 0 : randomInRange(0, buyPrice);
+  }
+
+  const jackpotMinCoins = Math.floor(buyPrice + (maxCoins - buyPrice) * 0.75);
+  const isJackpot = isHighRoll && coins >= jackpotMinCoins;
   const xp = 0; // Mystery Boxes award coins & rare items only (no XP)
   const rewards = { coins, xp, isJackpot, items: [] };
 
@@ -253,7 +274,6 @@ const openChest = (chestType) => {
     }
   } else if (Math.random() < chest.rareDrop) {
     const rareItems = [
-      { type: 'spinTicket', name: 'Spin Ticket', icon: '🎟️' },
       { type: 'title', name: getRandomTitle(), icon: '🏷️' },
       { type: 'border', name: getRandomBorder(), icon: '🖼️' },
       { type: 'effect', name: 'Aurora Veil Aura', icon: '🌌', value: 'aurora-veil' }
@@ -275,8 +295,8 @@ const getRandomBorder = () => {
   return borders[Math.floor(Math.random() * borders.length)];
 };
 
-// ─── Spin Wheel (Boosted High-Value Rewards • 3 Free Spins/Day) ───
-const DAILY_FREE_SPINS = 3;
+// ─── Spin Wheel (Boosted High-Value Rewards • 1 Free Spin/Day) ───
+const DAILY_FREE_SPINS = 1;
 
 const SPIN_WHEEL_SEGMENTS = [
   { label: '500 Coins',       reward: { coins: 500 },       weight: 18, color: '#3B82F6' },
@@ -285,7 +305,7 @@ const SPIN_WHEEL_SEGMENTS = [
   { label: '10,000 Coins',    reward: { coins: 10000 },     weight: 6,  color: '#EF4444' },
   { label: '500 XP',          reward: { xp: 500 },          weight: 14, color: '#10B981' },
   { label: '1,500 XP',        reward: { xp: 1500 },         weight: 10, color: '#06B6D4' },
-  { label: '2 Spin Tickets',  reward: { spinTicket: 2 },    weight: 10, color: '#EC4899' },
+  { label: '2,000 Coins',     reward: { coins: 2000 },      weight: 10, color: '#EC4899' },
   { label: 'Gold Box',        reward: { chest: 'Gold' },    weight: 14, color: '#6366F1' }
 ];
 
