@@ -17,9 +17,9 @@ const connectDB = async () => {
       maxIdleTimeMS: 30000, // Reclaim idle pool sockets after 30 seconds
       waitQueueTimeoutMS: 8000, // Fail fast under pool saturation instead of hanging handlers
       family: 4, // Force IPv4 to prevent Node/macOS IPv6 handshake stalls against Atlas
-      socketTimeoutMS: 45000,
-      connectTimeoutMS: 10000,
-      serverSelectionTimeoutMS: 10000
+      socketTimeoutMS: 90000,
+      connectTimeoutMS: 15000,
+      serverSelectionTimeoutMS: 15000
     });
     console.log(`MongoDB Connected: ${conn.connection.host}`);
     return conn.connection;

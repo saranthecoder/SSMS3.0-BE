@@ -4,6 +4,7 @@ const {
   getMyReports,
   getReportById,
   generateReports,
+  getBatchReportStudents,
   getBatchReports,
   getStudentReportHistory,
   updateReportFeedback,
@@ -28,6 +29,7 @@ router.post('/generate', protect, mentorOrAdmin, generateReports);
 router.post('/release', protect, mentorOrAdmin, releaseReports);
 router.post('/bulk-delete', protect, mentorOrAdmin, deleteReportsBulk);
 router.get('/jobs/:jobId', protect, mentorOrAdmin, getReportJobStatus);
+router.get('/batch/:batchId/students', protect, mentorOrAdmin, getBatchReportStudents);
 router.get('/batch/:batchId/student/:studentId/history', protect, mentorOrAdmin, getStudentReportHistory);
 router.get('/batch/:batchId', protect, mentorOrAdmin, getBatchReports);
 router.put('/:id/feedback', protect, mentorOrAdmin, updateReportFeedback);

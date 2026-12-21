@@ -44,6 +44,18 @@ const safeInvalidateMonitorCache = (batchId = null) => {
 
 const INSTANCE_ID = `${os.hostname()}_${process.pid}`;
 
+// In-memory live progress cache so GET /api/reports/jobs/:jobId never hammers MongoDB during polling
+const activeReportJobs = new Map();
+const setActiveJobSnapshot = (jobId, snapshot) => {
+  const key = String(jobId);
+  activeReportJobs.set(key, { ...snapshot, _id: key, updatedAt: Date.now() });
+  if (snapshot.status === 'completed' || snapshot.status === 'failed') {
+    setTimeout(() => {
+      activeReportJobs.delete(key);
+    }, 5 * 60 * 1000).unref?.();
+  }
+};
+
 const verifyBatchAuthorization = async (user, batchId) => {
   if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
     return { ok: false, status: 400, message: 'Invalid batchId' };
@@ -236,7 +248,10 @@ const generateReports = async (req, res) => {
     return res.status(periodErr.statusCode || 400).json({ message: periodErr.message });
   }
 
-  const lockName = `report_gen_${batchId}_${reportType}_${period.periodKey}`;
+  const isSingleStudent = Array.isArray(studentIds) && studentIds.length === 1;
+  const lockName = isSingleStudent
+    ? `report_gen_${batchId}_${reportType}_${period.periodKey}_${String(studentIds[0])}`
+    : `report_gen_${batchId}_${reportType}_${period.periodKey}`;
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 120000); // 2 min distributed lease
 
@@ -281,65 +296,119 @@ const generateReports = async (req, res) => {
       }
     }
 
-    const { studentReports, batchSummary } = await computeBatchPerformanceReports({
-      batchId,
-      reportType,
-      startDate: period.startDate,
-      endDate: period.endDate,
-      weights,
-      studentIdsFilter: effectiveStudentIdsFilter
-    });
-
-    const job = await ReportJob.create({
-      jobKey: lockName,
-      batchId,
-      reportType,
-      periodKey: period.periodKey,
-      startDate: period.startDate,
-      endDate: period.endDate,
-      status: 'processing',
-      totalStudents: studentReports.length,
-      processedStudents: 0,
-      requestedBy: req.user._id,
-      instanceId: INSTANCE_ID,
-      startedAt: new Date()
-    });
-
-    // Fetch latest existing version per student in a single bulk query (eliminates N+1 round-trips)
-    const existingReports = await StudentReport.find({
-      batchId,
-      reportType,
-      periodKey: period.periodKey
-    })
-      .sort({ version: -1 })
-      .lean();
-
-    const latestByStudent = new Map();
-    for (const r of existingReports) {
-      const sid = String(r.studentId);
-      if (!latestByStudent.has(sid)) {
-        latestByStudent.set(sid, r);
-      }
-    }
-
     if (asyncJob) {
+      // Create job & hand off immediately so the HTTP request never hits a MongoDB timeout
+      const job = await ReportJob.create({
+        jobKey: lockName,
+        batchId,
+        reportType,
+        periodKey: period.periodKey,
+        startDate: period.startDate,
+        endDate: period.endDate,
+        status: 'processing',
+        totalStudents: effectiveStudentIdsFilter ? effectiveStudentIdsFilter.length : 0,
+        processedStudents: 0,
+        currentStudentName: 'Computing batch metrics & rankings...',
+        currentStudentRoll: '',
+        requestedBy: req.user._id,
+        instanceId: INSTANCE_ID,
+        startedAt: new Date()
+      });
+
       handoffToAsyncWorker = true;
       res.status(202).json({
         success: true,
         async: true,
         jobId: job._id,
         period,
-        totalStudents: studentReports.length
+        totalStudents: effectiveStudentIdsFilter ? effectiveStudentIdsFilter.length : 0
       });
 
-      // Run progressive student-by-student persistence in background on this worker
+      // Run computation + student-by-student persistence in background on this worker
       (async () => {
         try {
+          let studentReports = [];
+          let computeErr = null;
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const computed = await computeBatchPerformanceReports({
+                batchId,
+                reportType,
+                startDate: period.startDate,
+                endDate: period.endDate,
+                weights,
+                studentIdsFilter: effectiveStudentIdsFilter
+              });
+              studentReports = computed.studentReports || [];
+              computeErr = null;
+              break;
+            } catch (e) {
+              computeErr = e;
+              const isTimeout = /timed out|ETIMEDOUT|ECONNRESET|socket/i.test(e?.message || '');
+              if (attempt === 1 && isTimeout) {
+                await new Promise(r => setTimeout(r, 800));
+                continue;
+              }
+              throw e;
+            }
+          }
+          if (computeErr) throw computeErr;
+
+          const total = studentReports.length;
+          setActiveJobSnapshot(job._id, {
+            status: 'processing',
+            totalStudents: total,
+            processedStudents: 0,
+            createdCount: 0,
+            reusedCount: 0,
+            currentStudentName: total > 0 ? 'Saving student snapshots one by one...' : 'No students found',
+            currentStudentRoll: '',
+            recentEntries: []
+          });
+          await ReportJob.updateOne(
+            { _id: job._id },
+            {
+              $set: {
+                totalStudents: total,
+                currentStudentName: total > 0 ? 'Saving student snapshots one by one...' : 'No students found'
+              }
+            }
+          ).catch(() => {});
+          try {
+            socketHandlers.emitToUser(req.user._id.toString(), 'report-gen-progress', {
+              jobId: job._id.toString(),
+              status: 'processing',
+              totalStudents: total,
+              processedStudents: 0,
+              createdCount: 0,
+              reusedCount: 0,
+              currentStudentName: total > 0 ? 'Saving student snapshots one by one...' : 'No students found',
+              currentStudentRoll: '',
+              recentEntries: []
+            });
+          } catch {}
+
+          // Fetch latest existing version per student in a single bulk query
+          const existingReports = await StudentReport.find({
+            batchId,
+            reportType,
+            periodKey: period.periodKey
+          })
+            .sort({ version: -1 })
+            .lean();
+
+          const latestByStudent = new Map();
+          for (const r of existingReports) {
+            const sid = String(r.studentId);
+            if (!latestByStudent.has(sid)) {
+              latestByStudent.set(sid, r);
+            }
+          }
+
           let createdCount = 0;
           let reusedCount = 0;
           const recentEntries = [];
-          const total = studentReports.length;
-          const dbUpdateInterval = total > 120 ? 3 : 1;
+          const dbUpdateInterval = 5; // Socket + memory cache update every student; DB writes batched every 5 students to prevent Atlas pool exhaustion
 
           for (let i = 0; i < total; i++) {
             const sr = studentReports[i];
@@ -379,6 +448,17 @@ const generateReports = async (req, res) => {
             recentEntries.unshift({ name: studentName, rollNumber: studentRoll, action });
             if (recentEntries.length > 6) recentEntries.length = 6;
 
+            setActiveJobSnapshot(job._id, {
+              status: 'processing',
+              totalStudents: total,
+              processedStudents: i + 1,
+              createdCount,
+              reusedCount,
+              currentStudentName: studentName,
+              currentStudentRoll: studentRoll,
+              recentEntries: [...recentEntries]
+            });
+
             try {
               socketHandlers.emitToUser(req.user._id.toString(), 'report-gen-progress', {
                 jobId: job._id.toString(),
@@ -393,7 +473,7 @@ const generateReports = async (req, res) => {
               });
             } catch {}
 
-            if ((i + 1) % dbUpdateInterval === 0 || i + 1 === total) {
+            if ((i + 1) === 1 || (i + 1) % dbUpdateInterval === 0 || i + 1 === total) {
               await ReportJob.updateOne(
                 { _id: job._id },
                 {
@@ -406,10 +486,20 @@ const generateReports = async (req, res) => {
                     recentEntries
                   }
                 }
-              );
+              ).catch(() => {});
             }
           }
 
+          setActiveJobSnapshot(job._id, {
+            status: 'completed',
+            totalStudents: total,
+            processedStudents: total,
+            createdCount,
+            reusedCount,
+            currentStudentName: 'All reports generated!',
+            currentStudentRoll: '',
+            recentEntries: [...recentEntries]
+          });
           await ReportJob.updateOne(
             { _id: job._id },
             {
@@ -421,7 +511,7 @@ const generateReports = async (req, res) => {
                 completedAt: new Date()
               }
             }
-          );
+          ).catch(() => {});
 
           safeInvalidateMonitorCache();
 
@@ -437,6 +527,10 @@ const generateReports = async (req, res) => {
           } catch {}
         } catch (bgErr) {
           console.error('Async report generation failed:', bgErr);
+          setActiveJobSnapshot(job._id, {
+            status: 'failed',
+            error: bgErr.message || 'Generation failed'
+          });
           await ReportJob.updateOne(
             { _id: job._id },
             { $set: { status: 'failed', error: bgErr.message || 'Generation failed', completedAt: new Date() } }
@@ -453,6 +547,47 @@ const generateReports = async (req, res) => {
         }
       })();
       return;
+    }
+
+    const { studentReports, batchSummary } = await computeBatchPerformanceReports({
+      batchId,
+      reportType,
+      startDate: period.startDate,
+      endDate: period.endDate,
+      weights,
+      studentIdsFilter: effectiveStudentIdsFilter
+    });
+
+    const job = await ReportJob.create({
+      jobKey: lockName,
+      batchId,
+      reportType,
+      periodKey: period.periodKey,
+      startDate: period.startDate,
+      endDate: period.endDate,
+      status: 'processing',
+      totalStudents: studentReports.length,
+      processedStudents: 0,
+      requestedBy: req.user._id,
+      instanceId: INSTANCE_ID,
+      startedAt: new Date()
+    });
+
+    // Fetch latest existing version per student in a single bulk query (eliminates N+1 round-trips)
+    const existingReports = await StudentReport.find({
+      batchId,
+      reportType,
+      periodKey: period.periodKey
+    })
+      .sort({ version: -1 })
+      .lean();
+
+    const latestByStudent = new Map();
+    for (const r of existingReports) {
+      const sid = String(r.studentId);
+      if (!latestByStudent.has(sid)) {
+        latestByStudent.set(sid, r);
+      }
     }
 
     const reusedReports = [];
@@ -596,21 +731,24 @@ const getBatchReports = async (req, res) => {
       });
     });
 
-    const uniqueReports = summaryDocs.map(r => {
-      const sid = r.studentId ? String(r.studentId) : '';
-      const enrMeta = sid ? enrollmentClusterMap.get(sid) : null;
-      const resolvedClusterName = r.clusterNameSnapshot || r.dataSnapshot?.student?.clusterName || enrMeta?.clusterName || '';
-      const resolvedClusterId = r.clusterId || r.dataSnapshot?.student?.clusterId || enrMeta?.clusterId || null;
-      const resolvedClusterColor = enrMeta?.clusterColor || 'indigo';
-      return {
-        ...r,
-        clusterId: resolvedClusterId,
-        clusterNameSnapshot: resolvedClusterName,
-        clusterColor: resolvedClusterColor,
-        studentId: r.studentId ? (userMap.get(sid) || r.studentId) : null,
-        releasedBy: r.releasedBy ? (userMap.get(String(r.releasedBy)) || r.releasedBy) : null
-      };
-    });
+    // Keep ONLY currently approved batch students (exclude removed/unenrolled old students)
+    const uniqueReports = summaryDocs
+      .filter(r => r.studentId && enrollmentClusterMap.has(String(r.studentId)))
+      .map(r => {
+        const sid = String(r.studentId);
+        const enrMeta = enrollmentClusterMap.get(sid);
+        const resolvedClusterName = enrMeta?.clusterName || r.clusterNameSnapshot || r.dataSnapshot?.student?.clusterName || '';
+        const resolvedClusterId = enrMeta?.clusterId || r.clusterId || r.dataSnapshot?.student?.clusterId || null;
+        const resolvedClusterColor = enrMeta?.clusterColor || 'indigo';
+        return {
+          ...r,
+          clusterId: resolvedClusterId,
+          clusterNameSnapshot: resolvedClusterName,
+          clusterColor: resolvedClusterColor,
+          studentId: userMap.get(sid) || r.studentId,
+          releasedBy: r.releasedBy ? (userMap.get(String(r.releasedBy)) || r.releasedBy) : null
+        };
+      });
 
     // Compute batch analytics from the loaded summary reports
     const n = uniqueReports.length;
@@ -1003,6 +1141,10 @@ const deleteReportsBulk = async (req, res) => {
 // @access  Private (Mentor/Admin)
 const getReportJobStatus = async (req, res) => {
   try {
+    const cached = activeReportJobs.get(String(req.params.jobId));
+    if (cached) {
+      return res.json(cached);
+    }
     const job = await ReportJob.findById(req.params.jobId).lean();
     if (!job) return res.status(404).json({ message: 'Report job not found' });
     res.json(job);
@@ -1278,10 +1420,49 @@ const getClusterWorkloadAnalytics = async (req, res) => {
   }
 };
 
+// @desc    Get approved student list for sequential one-by-one report generation
+// @route   GET /api/reports/batch/:batchId/students
+// @access  Private (Mentor/Admin)
+const getBatchReportStudents = async (req, res) => {
+  try {
+    const { batchId } = req.params;
+    const { clusterId } = req.query;
+    const auth = await verifyBatchAuthorization(req.user, batchId);
+    if (!auth.ok) {
+      return res.status(auth.status).json({ message: auth.message });
+    }
+
+    const Enrollment = require('../models/Enrollment');
+    const filter = { batchId, status: 'approved' };
+    if (clusterId && clusterId !== 'all') {
+      filter.clusterId = clusterId === 'unassigned' ? null : clusterId;
+    }
+
+    const enrollments = await Enrollment.find(filter)
+      .populate('studentId', 'name rollNumber email')
+      .lean();
+
+    const students = enrollments
+      .filter(e => e.studentId && e.studentId._id)
+      .map(e => ({
+        _id: e.studentId._id,
+        name: e.studentId.name || 'Student',
+        rollNumber: e.studentId.rollNumber || '',
+        clusterId: e.clusterId || null
+      }))
+      .sort((a, b) => (a.rollNumber || a.name).localeCompare(b.rollNumber || b.name));
+
+    res.json({ success: true, total: students.length, students });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
 module.exports = {
   getMyReports,
   getReportById,
   generateReports,
+  getBatchReportStudents,
   getBatchReports,
   getStudentReportHistory,
   updateReportFeedback,

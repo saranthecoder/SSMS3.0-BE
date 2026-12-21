@@ -893,6 +893,46 @@ const deriveInsights = ({ attendance, tasks, grades, mockDrives, workingHours, l
   return { strengths, improvementAreas };
 };
 
+// Short-lived cache for batch-level static collections during sequential 1-by-1 student report generation
+const BATCH_STATIC_CACHE_TTL_MS = 3 * 60 * 1000;
+const batchStaticCache = new Map();
+
+const getBatchStaticData = async ({ batchId, endDate, endDt }) => {
+  const key = `${String(batchId)}_${endDate}`;
+  const cached = batchStaticCache.get(key);
+  if (cached && (Date.now() - cached.ts) < BATCH_STATIC_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const DailyWorkload = require('../models/DailyWorkload');
+  const Task = require('../models/Task');
+  const Leetcode = require('../models/Leetcode');
+  const MockDrive = require('../models/MockDrive');
+
+  // Run sequentially in pairs (max 2 Atlas sockets instead of 10)
+  const [workloads, tasks] = await Promise.all([
+    DailyWorkload.find({ batchId, dateStr: { $lte: endDate } }).select('dateStr clusterId clusterKey onsiteAllocated wfhAllocated').lean(),
+    Task.find({ batchId, status: { $ne: 'draft' }, createdAt: { $lte: endDt } })
+      .select('_id title batchId clusterId clusterNameSnapshot category workloadCategory isOptional scheduledAt createdAt dueDate maxMarks')
+      .lean()
+  ]);
+  const [leetcodes, mockDrives] = await Promise.all([
+    Leetcode.find({ batchId, createdAt: { $lte: endDt } })
+      .select('_id title problemLink batchId clusterId clusterNameSnapshot scheduledAt createdAt deadline optionalForClusterB')
+      .lean(),
+    MockDrive.find({ batchId })
+      .select('_id title testType maxMarks roundHeaders date createdAt hideFromLeaderboard')
+      .lean()
+  ]);
+
+  const data = { workloads, tasks, leetcodes, mockDrives };
+  batchStaticCache.set(key, { ts: Date.now(), data });
+  if (batchStaticCache.size > 30) {
+    const oldestKey = batchStaticCache.keys().next().value;
+    batchStaticCache.delete(oldestKey);
+  }
+  return data;
+};
+
 /**
  * Bulk-loads all data for a batch and computes snapshots for all (or filtered) students with zero N+1 queries.
  */
@@ -907,17 +947,13 @@ const computeBatchPerformanceReports = async ({
   require('../models/User');
   const Batch = require('../models/Batch');
   const Enrollment = require('../models/Enrollment');
-  const DailyWorkload = require('../models/DailyWorkload');
   const Attendance = require('../models/Attendance');
   const Leave = require('../models/Leave');
-  const Task = require('../models/Task');
   const Submission = require('../models/Submission');
   const Grade = require('../models/Grade');
-  const Leetcode = require('../models/Leetcode');
   const LeetcodeSubmission = require('../models/LeetcodeSubmission');
   const GamificationEvent = require('../models/GamificationEvent');
   const ClusterMembership = require('../models/ClusterMembership');
-  const MockDrive = require('../models/MockDrive');
   const MockDriveScore = require('../models/MockDriveScore');
   require('../models/Cluster');
   const {
@@ -954,32 +990,23 @@ const computeBatchPerformanceReports = async ({
   const endDt = endOfDayDate(endDate);
   const startDt = startOfDayDate(startDate);
 
-  // Parallel bulk queries with lean projections (avoids downloading megabytes of task/submission HTML bodies)
-  const [
-    workloads,
-    attendances,
-    leaves,
-    tasks,
-    leetcodes,
-    leetcodeSubs,
-    gamificationEvents,
-    memberships,
-    mockDrives,
-    allocationCtx
-  ] = await Promise.all([
-    DailyWorkload.find({ batchId, dateStr: { $lte: endDate } }).select('dateStr clusterId clusterKey onsiteAllocated wfhAllocated').lean(),
+  // Reuse cached batch-level collections (workloads, tasks, leetcodes, mockDrives)
+  const { workloads, tasks, leetcodes, mockDrives } = await getBatchStaticData({ batchId, endDate, endDt });
+
+  // Run per-student queries in gentle waves of 3 sockets max (prevents Atlas pool exhaustion & socket timeouts)
+  const [attendances, leaves, memberships] = await Promise.all([
     Attendance.find({ studentId: { $in: studentIds }, dateStr: { $gte: startDate, $lte: endDate } })
       .select('studentId dateStr status checkInTime onsiteDurationSeconds wfhDurationSeconds sessionDurationSeconds accessType clusterId clusterNameSnapshot')
       .lean(),
     Leave.find({ studentId: { $in: studentIds }, status: 'approved', startDate: { $lte: endDate } })
       .select('studentId leaveType startDate endDate')
       .lean(),
-    Task.find({ batchId, status: { $ne: 'draft' }, createdAt: { $lte: endDt } })
-      .select('_id title batchId clusterId clusterNameSnapshot category workloadCategory isOptional scheduledAt createdAt dueDate maxMarks')
-      .lean(),
-    Leetcode.find({ batchId, createdAt: { $lte: endDt } })
-      .select('_id title problemLink batchId clusterId clusterNameSnapshot scheduledAt createdAt deadline optionalForClusterB')
-      .lean(),
+    ClusterMembership.find({ batchId, studentId: { $in: studentIds } })
+      .select('batchId studentId clusterId clusterNameSnapshot joinedAt joinedDateStr leftAt leftDateStr shiftReason')
+      .lean()
+  ]);
+
+  const [leetcodeSubs, gamificationEvents, allocationCtx] = await Promise.all([
     LeetcodeSubmission.find({ studentId: { $in: studentIds }, createdAt: { $lte: endDt } })
       .select('studentId problemId solutionLink createdAt')
       .lean(),
@@ -987,12 +1014,6 @@ const computeBatchPerformanceReports = async ({
       userId: { $in: studentIds },
       createdAt: { $gte: startDt, $lte: endDt }
     }).select('userId coinsChange xpChange').lean(),
-    ClusterMembership.find({ batchId, studentId: { $in: studentIds } })
-      .select('batchId studentId clusterId clusterNameSnapshot joinedAt joinedDateStr leftAt leftDateStr shiftReason')
-      .lean(),
-    MockDrive.find({ batchId })
-      .select('_id title testType maxMarks roundHeaders date createdAt hideFromLeaderboard')
-      .lean(),
     loadBatchAllocationVisibilityContext({ batchId, studentIds })
   ]);
 
