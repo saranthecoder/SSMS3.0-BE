@@ -835,6 +835,20 @@ const getRewardHistory = async (req, res) => {
 // ════════════════════════════════════════════════
 
 // @desc    Get shop catalog by category
+// Promotional IST date-based pricing for Christmas Ruby Frost:
+// FREE (0 Coins) until December 25, 2026 23:59:59 IST -> 1,00,000 Coins after that.
+const CHRISTMAS_FREE_END_MS = new Date('2026-12-25T23:59:59+05:30').getTime();
+const getEffectiveShopItemCost = (item) => {
+  if (!item) return 0;
+  const isChristmasTheme =
+    item.value === 'christmas-ruby-frost' ||
+    /christmas\s*ruby\s*frost/i.test(String(item.name || ''));
+  if (isChristmasTheme) {
+    return Date.now() <= CHRISTMAS_FREE_END_MS ? 0 : 100000;
+  }
+  return Number(item.cost) || 0;
+};
+
 // @route   GET /api/gamification/shop
 const getShopCatalog = async (req, res) => {
   try {
@@ -862,17 +876,28 @@ const getShopCatalog = async (req, res) => {
     const userBadges = new Set((user?.badges || []).map(b => b.name));
 
     const catalog = items.map(item => {
-      let isUnlocked = (unlockedSets[item.category] || new Set()).has(item.value) || (item.cost === 0 && !item.achievementRequired) || user.role === 'admin' || user.role === 'mentor';
+      const effectiveCost = getEffectiveShopItemCost(item);
+      let isUnlocked = (unlockedSets[item.category] || new Set()).has(item.value) || (effectiveCost === 0 && !item.achievementRequired) || user.role === 'admin' || user.role === 'mentor';
       
       if (item.achievementRequired) {
         isUnlocked = userBadges.has(item.achievementRequired) || user.role === 'admin' || user.role === 'mentor';
       }
 
-      const cost = (user.role === 'admin' || user.role === 'mentor') ? 0 : item.cost;
+      const cost = (user.role === 'admin' || user.role === 'mentor') ? 0 : effectiveCost;
+      const isChristmasTheme =
+        item.value === 'christmas-ruby-frost' ||
+        /christmas\s*ruby\s*frost/i.test(String(item.name || ''));
 
       return {
         ...item,
         cost,
+        ...(isChristmasTheme
+          ? {
+              description: Date.now() <= CHRISTMAS_FREE_END_MS
+                ? 'FREE until Dec 25! (1,00,000 Coins after Dec 25) • Velvet crimson, pine emerald & snow shimmer.'
+                : 'Exclusive Mythic Christmas Edition (1,00,000 Coins) • Velvet crimson, pine emerald & snow shimmer.'
+            }
+          : {}),
         isUnlocked,
         isEquipped:
           (item.category === 'avatar' && user?.equippedAvatar === item.value) ||
@@ -941,7 +966,7 @@ const unlockShopItem = async (req, res) => {
     }
 
     // Check coins and perform atomic unlock when cost > 0 to block freeze race conditions
-    const cost = isAdmin ? 0 : item.cost;
+    const cost = isAdmin ? 0 : getEffectiveShopItemCost(item);
     if ((user.coins || 0) < cost) {
       return res.status(400).json({ message: `Insufficient coins. Need ${cost}` });
     }

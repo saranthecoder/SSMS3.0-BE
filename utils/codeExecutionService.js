@@ -1281,29 +1281,58 @@ const executeBatchViaWandboxJava = async ({ files, entryFile, testCases = [], ti
     };
 
     let data = null;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const batchTimeout = Math.min(45000, Math.max(CLOUD_TIMEOUT_MS, slice.length * 1000 + 8000));
-      const resp = await fetch('https://wandbox.org/api/compile.json', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(batchTimeout)
-      });
-      if (!resp.ok) {
-        throw new Error(`Wandbox compiler HTTP ${resp.status}`);
-      }
-      data = await resp.json();
-      const rawCompilerErr = String(data.compiler_error || data.compiler_message || '').trim();
-      const progErr = String(data.program_error || '').trim();
-      if (isCloudSandboxInfraError(rawCompilerErr) || isCloudSandboxInfraError(progErr)) {
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 450));
+    const maxAttempts = 4;
+    let lastAttemptErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const batchTimeout = Math.min(45000, Math.max(CLOUD_TIMEOUT_MS, slice.length * 1000 + 10000));
+        const resp = await fetch('https://wandbox.org/api/compile.json', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(batchTimeout)
+        });
+        if (!resp.ok) {
+          const isRetryableHttp = resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504;
+          const httpErr = new Error(`Wandbox compiler HTTP ${resp.status}`);
+          if (isRetryableHttp && attempt < maxAttempts - 1) {
+            lastAttemptErr = httpErr;
+            const retryAfterHeader = Number(resp.headers?.get?.('retry-after'));
+            const waitMs = Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+              ? Math.min(6000, retryAfterHeader * 1000)
+              : (900 * (attempt + 1) + Math.floor(Math.random() * 400));
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+          throw httpErr;
+        }
+        data = await resp.json();
+        const rawCompilerErr = String(data.compiler_error || data.compiler_message || '').trim();
+        const progErr = String(data.program_error || '').trim();
+        if (isCloudSandboxInfraError(rawCompilerErr) || isCloudSandboxInfraError(progErr)) {
+          const ociErr = new Error(rawCompilerErr || progErr || 'Wandbox OCI sandbox temporarily unavailable');
+          if (attempt < maxAttempts - 1) {
+            lastAttemptErr = ociErr;
+            await new Promise((r) => setTimeout(r, 900 * (attempt + 1) + Math.floor(Math.random() * 450)));
+            continue;
+          }
+          throw ociErr;
+        }
+        lastAttemptErr = null;
+        break;
+      } catch (reqErr) {
+        const msg = String(reqErr?.message || '');
+        const isTransient =
+          /timeout|aborted|429|502|503|504|ECONNRESET|fetch failed|OCI runtime|Resource temporarily unavailable/i.test(msg);
+        lastAttemptErr = reqErr;
+        if (isTransient && attempt < maxAttempts - 1) {
+          await new Promise((r) => setTimeout(r, 900 * (attempt + 1) + Math.floor(Math.random() * 450)));
           continue;
         }
-        throw new Error(rawCompilerErr || progErr || 'Wandbox OCI sandbox temporarily unavailable');
+        throw reqErr;
       }
-      break;
     }
+    if (!data && lastAttemptErr) throw lastAttemptErr;
 
     const rawCompilerErr = String(data?.compiler_error || data?.compiler_message || '').trim();
     const cleanedErr = sanitizeBatchCompileError(rawCompilerErr, targetClass, originalClass);
