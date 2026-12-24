@@ -280,19 +280,48 @@ const syncStudentDevice = async (req, res) => {
     const ctx = await resolveStudentBatchAndMentor(req.user._id);
     const existing = await MobileDeposit.findOne({ studentId: req.user._id });
     if (existing?.deviceId && existing.deviceId !== cleanDeviceId) {
-      await writeDepositLog({
-        studentId: req.user._id,
-        mentorId: existing.mentorId || ctx.mentorId,
-        actorId: req.user._id,
-        actorRole: 'student',
-        deviceId: cleanDeviceId,
-        action: 'UNREGISTERED_DEVICE_SYNC_BLOCKED',
-        result: 'REJECTED',
-        details: `Mismatched deviceId ${cleanDeviceId}; registered device is ${existing.deviceId}`
-      });
-      return res.status(403).json({
-        message: `This student account is bound to registered device ${existing.deviceId}.`
-      });
+      const sameModel = Boolean(
+        existing.deviceModel &&
+        deviceModel &&
+        String(existing.deviceModel).trim().toLowerCase() === String(deviceModel).trim().toLowerCase()
+      );
+      if (sameModel || !existing.isKioskLocked) {
+        // Safe auto-rebind after app reinstall (Android reassigns ANDROID_ID on fresh installs/signing keys)
+        const oldId = existing.deviceId;
+        existing.deviceId = cleanDeviceId;
+        await MobileDepositCommand.updateMany(
+          {
+            studentId: req.user._id,
+            deviceId: oldId,
+            commandStatus: { $in: ACTIVE_COMMAND_STATUSES }
+          },
+          { $set: { deviceId: cleanDeviceId } }
+        ).catch(() => {});
+        await writeDepositLog({
+          studentId: req.user._id,
+          mentorId: existing.mentorId || ctx.mentorId,
+          actorId: req.user._id,
+          actorRole: 'student',
+          deviceId: cleanDeviceId,
+          action: 'DEVICE_REBOUND_AFTER_REINSTALL',
+          result: 'REBOUND',
+          details: `Auto-rebound from ${oldId} to ${cleanDeviceId} (${deviceModel || existing.deviceModel || 'same student account'})`
+        });
+      } else {
+        await writeDepositLog({
+          studentId: req.user._id,
+          mentorId: existing.mentorId || ctx.mentorId,
+          actorId: req.user._id,
+          actorRole: 'student',
+          deviceId: cleanDeviceId,
+          action: 'UNREGISTERED_DEVICE_SYNC_BLOCKED',
+          result: 'REJECTED',
+          details: `Mismatched deviceId ${cleanDeviceId}; registered device is ${existing.deviceId}`
+        });
+        return res.status(403).json({
+          message: `This student account is bound to registered device ${existing.deviceId}.`
+        });
+      }
     }
 
     const now = new Date();
@@ -341,6 +370,44 @@ const syncStudentDevice = async (req, res) => {
         const wasLocked = Boolean(deposit.isKioskLocked);
         const nowLocked = lockTaskActive && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus);
         deposit.isKioskLocked = nowLocked;
+
+        // If the phone confirms lockTaskActive === true via heartbeat while PENDING_LOCK,
+        // finalize DEPOSITED & auto-start/resume Check-In immediately (self-heals dropped ACK calls!)
+        if (nowLocked && deposit.depositStatus === DEPOSIT_STATUS.PENDING_LOCK) {
+          deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
+          deposit.emergencyUnlockUntil = null;
+          deposit.depositTime = now;
+          deposit.releaseTime = null;
+          await MobileDepositCommand.updateMany(
+            {
+              studentId: deposit.studentId,
+              deviceId: cleanDeviceId,
+              commandType: COMMAND_TYPE.LOCK,
+              commandStatus: { $in: ACTIVE_COMMAND_STATUSES }
+            },
+            {
+              $set: {
+                commandStatus: COMMAND_STATUS.ACKNOWLEDGED,
+                acknowledgedAt: now,
+                acknowledgementResult: 'LOCKED_CONFIRMED'
+              }
+            }
+          ).catch(() => {});
+          await resumeStudentCheckInForLock({
+            studentId: deposit.studentId,
+            batchId: deposit.batchId || ctx.batchId,
+            actorUser: req.user,
+            reason: 'Phone lock confirmed via sync — On-Site Check-In started/resumed',
+            autoStartTimer: true,
+            now
+          }).catch(() => {});
+          emitDashboardUpdate({
+            studentId: deposit.studentId,
+            mentorId: deposit.mentorId || ctx.mentorId,
+            action: 'LOCKED_CONFIRMED',
+            depositStatus: deposit.depositStatus
+          });
+        }
 
         // If a DEPOSITED phone reports unlocked without an Admin release, auto-pause Check-In immediately!
         if (
