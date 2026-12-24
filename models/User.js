@@ -11,6 +11,7 @@ const userSchema = new mongoose.Schema({
   password: { type: String, required: [true, 'Please add a password'], minlength: 6, select: false },
   role: { type: String, enum: ['student', 'mentor', 'admin'], default: 'student' },
   rollNumber: { type: String, default: '', index: true },
+  barcodeId: { type: String, default: '', trim: true, index: true },
   isProfileComplete: { type: Boolean, default: false },
   profileImage: { type: String, default: '/logo.png' },
   phone: { type: String, default: '' },

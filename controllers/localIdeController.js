@@ -145,7 +145,7 @@ const getIdeSession = async (req, res) => {
         _id: String(task._id),
         title: task.title,
         description: task.description || '',
-        maxMarks: Number(task.maxMarks) || 100,
+        maxMarks: Number(task.maxMarks) > 0 ? Number(task.maxMarks) : 10,
         dueDate: task.dueDate || null,
         difficulty: spec.difficulty || 'Medium',
         constraints: spec.constraints || '',
@@ -185,7 +185,8 @@ const submitFromLocalIde = async (req, res) => {
       totalRuntimeMs = 0,
       compileError = '',
       resultHash = '',
-      telemetry = {}
+      telemetry = {},
+      testCaseDetails = []
     } = req.body || {};
 
     const trimmedCode = String(code || '');
@@ -216,41 +217,46 @@ const submitFromLocalIde = async (req, res) => {
     const dueDate = task.dueDate ? new Date(task.dueDate) : null;
     const isLate = Boolean(dueDate && !Number.isNaN(dueDate.getTime()) && now > dueDate);
     const delayHours = isLate ? Math.ceil((now - dueDate) / (1000 * 60 * 60)) : 0;
-    const maxMarks = Number(task.maxMarks) || 100;
+    const maxMarks = Number(task.maxMarks) > 0 ? Number(task.maxMarks) : 10;
     const rawMarks = safeTotal > 0 ? Math.round((safePassed / safeTotal) * maxMarks) : 0;
 
-    const cleanTelemetry = {
-      pasteAttempts: Math.max(0, Number(telemetry.pasteAttempts) || 0),
-      blurCount: Math.max(0, Number(telemetry.blurCount) || 0),
-      elapsedSeconds: Math.max(0, Number(telemetry.elapsedSeconds) || 0),
-      charCount: trimmedCode.length
+    const cleanAntiCheat = {
+      keystrokeCount: Math.max(0, Number(telemetry.keystrokeCount) || 0),
+      pasteBlockedCount: Math.max(0, Number(telemetry.pasteAttempts ?? telemetry.pasteBlockedCount) || 0),
+      runCount: Math.max(1, Number(telemetry.runCount) || 1)
     };
 
+    const normalizedDetails = (Array.isArray(testCaseDetails) ? testCaseDetails : []).slice(0, 100).map((r, i) => ({
+      index: Number.isInteger(Number(r?.index)) ? Number(r.index) : i,
+      isSample: r?.isSample !== false,
+      passed: Boolean(r?.passed),
+      runtimeMs: Math.max(0, Number(r?.runtimeMs) || 0),
+      status: String(r?.status || (r?.passed ? 'Passed' : r?.timedOut ? 'Time Limit Exceeded' : 'Wrong Answer')).slice(0, 60),
+      actualOutput: r?.isSample !== false ? String(r?.actualOutput ?? '').slice(0, 2000) : '',
+      error: r?.isSample !== false ? String(r?.stderr || r?.error || '').slice(0, 1000) : ''
+    }));
+
     const existingSub = await Submission.findOne({ taskId: task._id, studentId: decoded.id });
+    const cleanFiles = [{ filename: String(entryFile || 'Main.java'), content: trimmedCode }];
     const codingResult = {
-      language: String(language || 'java'),
+      language: String(language || 'java').toLowerCase(),
       entryFile: String(entryFile || 'Main.java'),
-      files: [{ filename: String(entryFile || 'Main.java'), content: trimmedCode, language: String(language || 'java') }],
-      engine: 'srms-local-jdk',
-      compiled: !compileError,
-      compileError: String(compileError || '').slice(0, 1000),
-      passedCount: safePassed,
-      totalCount: safeTotal,
-      samplePassedCount: Math.max(0, Number(samplePassedCount) || 0),
-      sampleTotalCount: Math.max(0, Number(sampleTotalCount) || 0),
-      hiddenPassedCount: Math.max(0, Number(hiddenPassedCount) || 0),
-      hiddenTotalCount: Math.max(0, Number(hiddenTotalCount) || 0),
-      totalRuntimeMs: Math.max(0, Number(totalRuntimeMs) || 0),
+      files: cleanFiles,
+      passedTestCases: safePassed,
+      totalTestCases: safeTotal,
+      testCaseDetails: normalizedDetails,
+      runtimeMs: Math.max(0, Number(totalRuntimeMs) || 0),
+      memoryKb: 0,
+      antiCheat: cleanAntiCheat,
       evaluationStatus: 'completed',
       evaluatedAt: now,
-      antiCheatTelemetry: cleanTelemetry,
-      testCaseResults: []
+      evaluationError: String(compileError || '').slice(0, 1000)
     };
 
     let submission;
     if (existingSub) {
       existingSub.submissionType = 'coding';
-      existingSub.content = trimmedCode;
+      existingSub.textContent = trimmedCode;
       existingSub.status = 'submitted';
       existingSub.submittedAt = now;
       existingSub.isLate = isLate;
@@ -263,7 +269,7 @@ const submitFromLocalIde = async (req, res) => {
         taskId: task._id,
         studentId: decoded.id,
         submissionType: 'coding',
-        content: trimmedCode,
+        textContent: trimmedCode,
         status: 'submitted',
         submittedAt: now,
         isLate,
@@ -273,18 +279,37 @@ const submitFromLocalIde = async (req, res) => {
       });
     }
 
-    // Reuse existing coding grade finalizer when available (awards coins/XP & notifies student)
+    // Properly finalize grade using exact finalizeCodingSubmissionGrade signature (creates Grade, awards coins/XP, notifies student)
     let marksObtained = Math.max(0, rawMarks - delayHours);
     try {
       if (typeof finalizeCodingSubmissionGrade === 'function') {
         const graded = await finalizeCodingSubmissionGrade({
-          submission,
+          existingSub: submission,
           task,
-          execRes: codingResult,
-          source: 'srms_local_ide'
+          studentId: decoded.id,
+          cleanFiles,
+          normLang: String(language || 'java').toLowerCase(),
+          entryFile: String(entryFile || 'Main.java'),
+          execRes: {
+            compiled: !compileError,
+            compileError: String(compileError || '').slice(0, 1000),
+            passedCount: safePassed,
+            totalCount: safeTotal,
+            totalRuntimeMs: Math.max(0, Number(totalRuntimeMs) || 0),
+            results: normalizedDetails
+          },
+          saruComplexity: {},
+          antiCheat: cleanAntiCheat,
+          submitTime: now,
+          isLate,
+          delayHours,
+          latePenalty: delayHours
         });
-        if (graded && typeof graded.marksObtained === 'number') {
-          marksObtained = graded.marksObtained;
+        if (typeof graded?.autoGrade?.finalMarks === 'number') {
+          marksObtained = graded.autoGrade.finalMarks;
+        }
+        if (graded?.savedSubmission) {
+          submission = graded.savedSubmission;
         }
       }
     } catch (gradeErr) {
@@ -299,6 +324,7 @@ const submitFromLocalIde = async (req, res) => {
       totalCount: safeTotal,
       rawMarks,
       marksObtained,
+      maxMarks,
       redirectUrl
     });
   } catch (err) {

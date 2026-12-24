@@ -31,6 +31,7 @@ const {
 } = require('../utils/mobileDepositHelper');
 const { getISTDateStr } = require('../utils/checkinEligibility');
 const {
+  isWfhOnlyStudentToday,
   holdStudentCheckInForUnlock,
   resumeStudentCheckInForLock
 } = require('../utils/mobileCheckInSync');
@@ -337,7 +338,33 @@ const syncStudentDevice = async (req, res) => {
         deposit.lockMode = resolveLockModeFromEnrollment(deviceEnrollmentStatus);
       }
       if (typeof lockTaskActive === 'boolean') {
-        deposit.isKioskLocked = lockTaskActive && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus);
+        const wasLocked = Boolean(deposit.isKioskLocked);
+        const nowLocked = lockTaskActive && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus);
+        deposit.isKioskLocked = nowLocked;
+
+        // If a DEPOSITED phone reports unlocked without an Admin release, auto-pause Check-In immediately!
+        if (
+          !nowLocked &&
+          deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED &&
+          (wasLocked || lockTaskActive === false)
+        ) {
+          deposit.tamperCount = Number(deposit.tamperCount || 0) + 1;
+          deposit.lastTamperAt = now;
+          deposit.lastTamperReason = 'PHONE_UNLOCKED_DURING_CLASS';
+          await holdStudentCheckInForUnlock({
+            studentId: deposit.studentId,
+            batchId: deposit.batchId || ctx.batchId,
+            actorUser: req.user,
+            reason: 'Mobile unlocked — Check-In paused automatically until re-locked',
+            now
+          }).catch(() => {});
+          emitDashboardUpdate({
+            studentId: deposit.studentId,
+            mentorId: deposit.mentorId || ctx.mentorId,
+            action: 'PHONE_UNLOCKED_PAUSED',
+            depositStatus: deposit.depositStatus
+          });
+        }
       }
       if (Number.isFinite(Number(consumedPinEpoch)) && Number(consumedPinEpoch) >= (deposit.emergencyPinEpoch || 0)) {
         deposit.emergencyPinEpoch = Number(consumedPinEpoch) + 1;
@@ -1070,78 +1097,13 @@ const releaseAllDevices = async (req, res) => {
 // @desc    Mentor/Admin bulk lock selected (or all) batch students' devices & grant/resume Check-In
 // @route   POST /api/mobile-deposit/lock-bulk
 // @access  Private (Mentor for batch OR Admin)
-const bulkLockBatchDevices = async (req, res) => {
-  try {
-    if (isInvalidProvidedStaffPin(req.body)) {
-      return res.status(403).json({ message: 'Invalid confirmation PIN.' });
-    }
-    const { batchId, studentIds = [] } = req.body || {};
-    if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
-      return res.status(400).json({ message: 'Valid batchId is required.' });
-    }
-    const batch = await Batch.findById(batchId).select('_id mentorId mentors').lean();
-    if (!batch || !isBatchMentorOrAdmin(req.user, batch)) {
-      return res.status(403).json({ message: 'Not authorized to lock devices in this batch.' });
-    }
-
-    let targetIds = Array.isArray(studentIds)
-      ? [...new Set(studentIds.map(String).filter(id => mongoose.Types.ObjectId.isValid(id)))]
-      : [];
-
-    if (targetIds.length === 0) {
-      const enrollments = await Enrollment.find({ batchId, status: 'approved' }).select('studentId').lean();
-      targetIds = [...new Set(enrollments.map(e => String(e.studentId)).filter(Boolean))];
-    }
-
-    if (targetIds.length === 0) {
-      return res.status(200).json({
-        message: 'No target students found to lock.',
-        lockedCount: 0,
-        kioskSentCount: 0,
-        initialCheckInCount: 0,
-        resumedTimerCount: 0
-      });
-    }
-
-    let lockedCount = 0;
-    let kioskSentCount = 0;
-    let initialCheckInCount = 0;
-    let resumedTimerCount = 0;
-
-    for (const sId of targetIds) {
-      let syncRes = null;
-      try {
-        syncRes = await resumeStudentCheckInForLock({
-          studentId: sId,
-          batchId,
-          actorUser: req.user,
-          reason: 'Bulk Lock by Staff — Initial Check-In & Hold continuation applied'
-        });
-        lockedCount += 1;
-        if (syncRes?.initialGranted) initialCheckInCount += 1;
-        if (syncRes?.resumed) resumedTimerCount += 1;
-      } catch {}
-
-      try {
-        const outcome = await issueCommandForStudent({
-          targetStudentId: sId,
-          commandType: COMMAND_TYPE.LOCK,
-          actorUser: req.user
-        });
-        if (outcome?.ok) kioskSentCount += 1;
-      } catch {}
-    }
-
-    res.status(200).json({
-      message: `Locked ${lockedCount} student(s) (${kioskSentCount} remote phone lock(s) queued, ${initialCheckInCount} initial Check-In(s) granted, ${resumedTimerCount} timer(s) resumed).`,
-      lockedCount,
-      kioskSentCount,
-      initialCheckInCount,
-      resumedTimerCount
-    });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
+// @desc    Manual Mentor/Admin bulk lock is disabled — phones lock ONLY when student scans their ID card barcode.
+// @route   POST /api/mobile-deposit/lock-bulk
+// @access  Private (Mentor / Admin)
+const bulkLockBatchDevices = async (_req, res) => {
+  return res.status(403).json({
+    message: 'Manual lock is disabled. Phones lock only when the student scans their ID card barcode.'
+  });
 };
 
 // @desc    Mentor/Admin bulk unlock selected (or all) batch students' devices & place Check-In on Hold
@@ -1216,52 +1178,13 @@ const bulkReleaseBatchDevices = async (req, res) => {
   }
 };
 
-// @desc    Mentor/Admin issues remote LOCK command for an enrolled device & resumes held Check-In
+// @desc    Manual Mentor/Admin lock is disabled — phones lock ONLY when student scans their ID card barcode.
 // @route   POST /api/mobile-deposit/lock/:studentId
-// @access  Private (Mentor for assigned student OR Admin)
-const lockStudentDevice = async (req, res) => {
-  try {
-    if (isInvalidProvidedStaffPin(req.body)) {
-      return res.status(403).json({ message: 'Invalid confirmation PIN.' });
-    }
-    const { studentId } = req.params;
-    if (!mongoose.Types.ObjectId.isValid(studentId)) {
-      return res.status(400).json({ message: 'Invalid studentId.' });
-    }
-
-    let resumeRes = { resumed: false };
-    const outcome = await issueCommandForStudent({
-      targetStudentId: studentId,
-      commandType: COMMAND_TYPE.LOCK,
-      actorUser: req.user,
-      beforeDispatch: async (dep) => {
-        resumeRes = await resumeStudentCheckInForLock({
-          studentId,
-          batchId: dep?.batchId,
-          actorUser: req.user,
-          reason: 'Mobile locked by Staff — On-Site Check-In resumed'
-        }).catch(() => ({ resumed: false }));
-        return resumeRes;
-      }
-    });
-
-    if (!outcome.ok) {
-      return res.status(outcome.statusCode).json({ message: outcome.message });
-    }
-
-    res.status(200).json({
-      message: outcome.fcmDelivered
-        ? 'Lock command sent & On-Site Check-In resumed.'
-        : 'Lock command queued & On-Site Check-In resumed.',
-      checkInResumed: Boolean(resumeRes.resumed),
-      commandId: outcome.command.commandId,
-      commandStatus: outcome.command.commandStatus,
-      depositStatus: outcome.deposit.depositStatus,
-      fcmDelivered: outcome.fcmDelivered
-    });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
+// @access  Private (Mentor / Admin)
+const lockStudentDevice = async (_req, res) => {
+  return res.status(403).json({
+    message: 'Manual lock is disabled. Phones lock only when the student scans their ID card barcode.'
+  });
 };
 
 // @desc    Android device confirms successful or failed execution of LOCK/RELEASE command
@@ -1334,6 +1257,18 @@ const acknowledgeDeviceCommand = async (req, res) => {
       }
       deposit.lastSync = now;
       await deposit.save();
+
+      // STRICT: Only auto-start / resume Check-In AFTER the phone confirms isKioskLocked: true!
+      if (command.commandType === COMMAND_TYPE.LOCK && deposit.isKioskLocked) {
+        await resumeStudentCheckInForLock({
+          studentId: deposit.studentId,
+          batchId: deposit.batchId,
+          actorUser: req.user,
+          reason: 'Phone locked & confirmed — On-Site Check-In started/resumed',
+          autoStartTimer: true,
+          now
+        }).catch(() => {});
+      }
     }
 
     await writeDepositLog({
@@ -1581,8 +1516,18 @@ const reportTamperEvent = async (req, res) => {
     deposit.tamperCount = Number(deposit.tamperCount || 0) + 1;
     deposit.lastTamperAt = now;
     deposit.lastTamperReason = String(reason || 'TAMPER_DETECTED').slice(0, 120);
+    deposit.isKioskLocked = false;
     deposit.lastSync = now;
     await deposit.save();
+
+    // Immediately pause active Check-In timer whenever phone is unlocked / tampered!
+    await holdStudentCheckInForUnlock({
+      studentId: deposit.studentId,
+      batchId: deposit.batchId,
+      actorUser: req.user,
+      reason: `Mobile lock tampered (${deposit.lastTamperReason}) — Check-In paused automatically`,
+      now
+    }).catch(() => {});
 
     await writeDepositLog({
       studentId: deposit.studentId,
@@ -1742,6 +1687,266 @@ const issueLockCommandsForStudentsSafe = async (studentIds = [], actorUser) => {
   return issued;
 };
 
+const barcodeScanCache = new Map(); // studentId -> lastScanTimestampMs (5s debounce)
+
+// @desc    Classroom ID-Card Barcode Scan -> sends LOCK command & auto-starts/resumes Check-In strictly after phone confirms isKioskLocked: true
+// @route   POST /api/mobile-deposit/barcode-scan
+// @access  Private (Mentor / Admin)
+const scanBarcodeForCheckIn = async (req, res) => {
+  try {
+    const rawBarcode = String(req.body?.barcode || '').trim();
+    const requestedBatchId = req.body?.batchId && req.body.batchId !== 'all' ? String(req.body.batchId).trim() : null;
+    if (!rawBarcode) {
+      return res.status(400).json({ message: 'Please scan or enter a valid student ID barcode.' });
+    }
+
+    const escaped = rawBarcode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const student = await User.findOne({
+      role: 'student',
+      $or: [
+        { barcodeId: new RegExp(`^${escaped}$`, 'i') },
+        { rollNumber: new RegExp(`^${escaped}$`, 'i') },
+        { email: new RegExp(`^${escaped}$`, 'i') }
+      ]
+    })
+      .select('name rollNumber barcodeId email profileImage')
+      .lean();
+
+    if (!student) {
+      return res.status(404).json({
+        status: 'NOT_FOUND',
+        barcode: rawBarcode,
+        message: `Barcode "${rawBarcode}" is not linked to a student yet. Select the student below once to link it permanently.`
+      });
+    }
+
+    const nowMs = Date.now();
+    const lastMs = barcodeScanCache.get(String(student._id)) || 0;
+    if (nowMs - lastMs < 5000) {
+      return res.status(429).json({
+        status: 'DEBOUNCED',
+        student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+        message: `${student.name} was just scanned. Please wait a few seconds.`
+      });
+    }
+    barcodeScanCache.set(String(student._id), nowMs);
+
+    const ctx = await resolveStudentBatchAndMentor(student._id);
+    if (requestedBatchId && ctx.batchId && String(ctx.batchId) !== requestedBatchId) {
+      const enrolledInRequested = await Enrollment.findOne({
+        studentId: student._id,
+        batchId: requestedBatchId,
+        status: 'approved'
+      }).select('_id').lean();
+      if (!enrolledInRequested) {
+        return res.status(403).json({
+          status: 'WRONG_BATCH',
+          student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+          message: `${student.name} (${student.rollNumber || ''}) is not enrolled in the selected batch.`
+        });
+      }
+    }
+
+    const resolvedBatchId = requestedBatchId || ctx.batchId;
+
+    // Strictly leave WFH-only students untouched!
+    if (await isWfhOnlyStudentToday({ studentId: student._id, batchId: resolvedBatchId })) {
+      return res.status(200).json({
+        status: 'WFH_EXEMPT',
+        student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+        batchName: ctx.batchName || '',
+        message: `${student.name} (${student.rollNumber || ''}) is WFH-only today — mobile lock skipped.`
+      });
+    }
+
+    const deposit = await MobileDeposit.findOne({ studentId: student._id });
+    if (!deposit || !isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus)) {
+      // No app enrolled -> return live Classroom QR so student scans QR & auto-starts Check-In (no mentor confirm needed!)
+      let qrPayload = null;
+      try {
+        const MobileCollectionSession = require('../models/MobileCollectionSession');
+        const { signDynamicQrToken } = require('../utils/mobileCollectionHelper');
+        if (resolvedBatchId) {
+          const dateStr = getISTDateStr(new Date());
+          const session = await MobileCollectionSession.findOne({ batchId: resolvedBatchId, dateStr }).lean();
+          if (session?.currentTokenNonce) {
+            const intervalSec = Math.max(15, Number(session.rotationIntervalSeconds || 300));
+            const rotatedMs = session.qrRotatedAt ? new Date(session.qrRotatedAt).getTime() : Date.now();
+            const { token } = signDynamicQrToken({
+              batchId: session.batchId,
+              dateStr: session.dateStr,
+              nonce: session.currentTokenNonce,
+              issuedAtMs: rotatedMs,
+              ttlMs: (intervalSec * 2 + 15) * 1000
+            });
+            const origin = (req.headers.origin || process.env.FRONTEND_URL || 'https://ssms.saranv.in').replace(/\/$/, '');
+            qrPayload = {
+              token,
+              sessionCode: session.sessionCode || '',
+              scanUrl: `${origin}/student/mobile-scan?t=${encodeURIComponent(token)}`,
+              batchId: String(session.batchId)
+            };
+          }
+        }
+      } catch {}
+
+      return res.status(200).json({
+        status: 'QR_FALLBACK_REQUIRED',
+        student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+        batchName: ctx.batchName || '',
+        qr: qrPayload,
+        message: qrPayload
+          ? `${student.name} has no app enrolled — have them scan the Classroom QR to auto-confirm & start Check-In.`
+          : `${student.name} has no app enrolled. Open Mobile Collection to generate today's Classroom QR.`
+      });
+    }
+
+    // If the phone is ALREADY confirmed locked (isKioskLocked === true), auto-start / resume Check-In immediately!
+    if (deposit.isKioskLocked && deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED) {
+      const syncRes = await resumeStudentCheckInForLock({
+        studentId: student._id,
+        batchId: requestedBatchId || deposit.batchId || ctx.batchId,
+        actorUser: req.user,
+        reason: 'ID barcode scanned — phone already locked, Check-In active',
+        autoStartTimer: true,
+        now: new Date()
+      });
+
+      return res.status(200).json({
+        status: 'LOCKED_ACTIVE',
+        student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+        batchName: ctx.batchName || deposit.batchNameSnapshot || '',
+        depositStatus: deposit.depositStatus,
+        isKioskLocked: true,
+        autoStarted: Boolean(syncRes.autoStarted),
+        resumed: Boolean(syncRes.resumed),
+        message: `${student.name} (${student.rollNumber || ''}) — Phone locked & Check-In ${syncRes.autoStarted ? 'started' : 'active'}!`
+      });
+    }
+
+    // Otherwise queue signed LOCK command and strictly WAIT for device acknowledgement (isKioskLocked: true)
+    const outcome = await issueCommandForStudent({
+      targetStudentId: student._id,
+      commandType: COMMAND_TYPE.LOCK,
+      actorUser: req.user
+    });
+
+    if (!outcome.ok) {
+      return res.status(outcome.statusCode || 400).json({
+        status: 'ERROR',
+        student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+        message: outcome.message || 'Could not queue mobile lock command.'
+      });
+    }
+
+    return res.status(200).json({
+      status: 'PENDING_LOCK',
+      student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+      batchName: ctx.batchName || deposit.batchNameSnapshot || '',
+      depositStatus: outcome.deposit.depositStatus,
+      isKioskLocked: false,
+      fcmDelivered: Boolean(outcome.fcmDelivered),
+      commandId: outcome.command?.commandId || '',
+      message: outcome.fcmDelivered
+        ? `Lock sent to ${student.name}'s phone — waiting for lock confirmation to start Check-In.`
+        : `${student.name}'s phone is offline — Lock queued; Check-In will start once phone locks.`
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    One-time link of a physical ID card barcode number (e.g. "200148") to a student account
+// @route   POST /api/mobile-deposit/link-barcode
+// @access  Private (Mentor / Admin)
+const linkStudentBarcode = async (req, res) => {
+  try {
+    const cleanBarcode = String(req.body?.barcode || '').trim();
+    const studentId = String(req.body?.studentId || '').trim();
+    const rollOrEmail = String(req.body?.rollNumber || '').trim();
+    if (!cleanBarcode) {
+      return res.status(400).json({ message: 'Barcode value is required.' });
+    }
+
+    let student = null;
+    if (studentId && mongoose.Types.ObjectId.isValid(studentId)) {
+      student = await User.findOne({ _id: studentId, role: 'student' });
+    } else if (rollOrEmail) {
+      const esc = rollOrEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      student = await User.findOne({
+        role: 'student',
+        $or: [{ rollNumber: new RegExp(`^${esc}$`, 'i') }, { email: new RegExp(`^${esc}$`, 'i') }]
+      });
+    }
+    if (!student) {
+      return res.status(404).json({ message: 'Student not found. Check the Roll Number and try again.' });
+    }
+
+    // Ensure barcode isn't accidentally mapped to another student
+    const escBc = cleanBarcode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const other = await User.findOne({
+      _id: { $ne: student._id },
+      barcodeId: new RegExp(`^${escBc}$`, 'i')
+    }).select('name rollNumber').lean();
+    if (other) {
+      return res.status(409).json({
+        message: `Barcode "${cleanBarcode}" is already linked to ${other.name} (${other.rollNumber || ''}).`
+      });
+    }
+
+    student.barcodeId = cleanBarcode;
+    await student.save();
+
+    // Immediately trigger barcode scan flow after linking!
+    req.body = { barcode: cleanBarcode, batchId: req.body?.batchId };
+    return scanBarcodeForCheckIn(req, res);
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    List students in a batch (or all) for quick 1-time barcode linking & linked-card management
+// @route   GET /api/mobile-deposit/barcode-students
+// @access  Private (Mentor / Admin)
+const getBarcodeStudents = async (req, res) => {
+  try {
+    const requestedBatchId = req.query?.batchId && req.query.batchId !== 'all' ? String(req.query.batchId).trim() : null;
+    let studentIds = null;
+    if (requestedBatchId && mongoose.Types.ObjectId.isValid(requestedBatchId)) {
+      const enrollments = await Enrollment.find({ batchId: requestedBatchId, status: 'approved' }).select('studentId').lean();
+      studentIds = enrollments.map((e) => e.studentId);
+    }
+    const q = { role: 'student' };
+    if (studentIds) q._id = { $in: studentIds };
+    const students = await User.find(q)
+      .select('name rollNumber email barcodeId')
+      .sort({ rollNumber: 1, name: 1 })
+      .lean();
+    res.json({ students });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Unlink a physical ID card barcode number from a student account
+// @route   DELETE /api/mobile-deposit/link-barcode/:studentId
+// @access  Private (Mentor / Admin)
+const unlinkStudentBarcode = async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ message: 'Invalid studentId.' });
+    }
+    const student = await User.findOne({ _id: studentId, role: 'student' });
+    if (!student) return res.status(404).json({ message: 'Student not found.' });
+    student.barcodeId = '';
+    await student.save();
+    res.json({ ok: true, message: `Unlinked barcode from ${student.name}.` });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getStudentMobileContext,
   syncStudentDevice,
@@ -1757,6 +1962,10 @@ module.exports = {
   getOfflineUnlockPin,
   unlockViaOfflinePin,
   reportTamperEvent,
+  scanBarcodeForCheckIn,
+  linkStudentBarcode,
+  getBarcodeStudents,
+  unlinkStudentBarcode,
   issueCommandForStudent,
   issueLockCommandsForStudentsSafe,
   issueReleaseCommandsForStudentsSafe,

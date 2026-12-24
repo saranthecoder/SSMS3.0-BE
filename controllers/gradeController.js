@@ -299,8 +299,8 @@ const runPendingSaruAutoEvaluation = async ({
   reviewerUserId = null,
   batchLimit = 60
 } = {}) => {
-  // Exclude coding submissions: those are evaluated by codingAsyncEvaluator via the real compiler
-  const query = { status: 'submitted', submissionType: { $ne: 'coding' } };
+  // Include BOTH non-coding submissions AND coding submissions that already have evaluated test case results (e.g., from SaRu IDE)
+  const query = { status: 'submitted' };
   if (Array.isArray(submissionIds) && submissionIds.length > 0) {
     query._id = { $in: submissionIds.slice(0, 60) };
   } else if (submissionId) {
@@ -314,10 +314,82 @@ const runPendingSaruAutoEvaluation = async ({
   if (!query._id && batchLimit > 0) {
     cursor = cursor.limit(batchLimit);
   }
-  const pendingSubmissions = await cursor;
+  const allPendingSubmissions = await cursor;
+
+  // Separate coding submissions with existing test counts (can grade instantly!) vs un-evaluated coding submissions
+  const codingWithResults = [];
+  const pendingSubmissions = [];
+  for (const sub of allPendingSubmissions) {
+    if (sub.submissionType === 'coding') {
+      const cr = sub.codingResult || {};
+      const totalTc = Number(cr.totalTestCases ?? cr.totalCount ?? 0);
+      const passedTc = Number(cr.passedTestCases ?? cr.passedCount ?? 0);
+      if (totalTc > 0 || cr.evaluationStatus === 'completed') {
+        codingWithResults.push({ sub, passedTc, totalTc });
+      }
+      // If a coding submission has 0 test counts yet, leave it for the compiler worker
+      continue;
+    }
+    pendingSubmissions.push(sub);
+  }
+
+  let codingEvaluatedCount = 0;
+  if (codingWithResults.length > 0) {
+    const { finalizeCodingSubmissionGrade } = require('../utils/codingAsyncEvaluator');
+    for (const { sub, passedTc, totalTc } of codingWithResults) {
+      const task = sub.taskId;
+      if (!task) continue;
+      const cr = sub.codingResult || {};
+      const cleanFiles = Array.isArray(cr.files) && cr.files.length > 0
+        ? cr.files
+        : [{ filename: cr.entryFile || 'Main.java', content: String(sub.content || ''), language: cr.language || 'java' }];
+      const submissionDate = new Date(sub.submittedAt || sub.createdAt);
+      const dueDate = new Date(task.dueDate);
+      if (!isNaN(dueDate.getTime()) && dueDate.getHours() === 0 && dueDate.getMinutes() === 0 && dueDate.getSeconds() === 0) {
+        dueDate.setHours(23, 59, 59, 999);
+      }
+      const effectivePenalty = sub.latePenalty > 0
+        ? sub.latePenalty
+        : (!isNaN(dueDate.getTime()) && submissionDate > dueDate ? Math.ceil((submissionDate - dueDate) / (1000 * 60 * 60)) : 0);
+
+      try {
+        await finalizeCodingSubmissionGrade({
+          existingSub: await Submission.findById(sub._id),
+          task,
+          studentId: sub.studentId,
+          cleanFiles,
+          normLang: String(cr.language || 'java').toLowerCase(),
+          entryFile: cr.entryFile || cleanFiles[0]?.filename || 'Main.java',
+          execRes: {
+            compiled: cr.compiled !== false,
+            compileError: cr.compileError || '',
+            passedCount: Math.max(0, passedTc),
+            totalCount: Math.max(0, totalTc),
+            totalRuntimeMs: Number(cr.totalRuntimeMs ?? cr.runtimeMs ?? 0),
+            results: Array.isArray(cr.testCaseDetails) ? cr.testCaseDetails : []
+          },
+          saruComplexity: cr.saruComplexity || {},
+          antiCheat: cr.antiCheat || {},
+          submitTime: submissionDate,
+          isLate: Boolean(sub.isLate || effectivePenalty > 0),
+          delayHours: Number(sub.delayHours || effectivePenalty || 0),
+          latePenalty: effectivePenalty
+        });
+        codingEvaluatedCount += 1;
+      } catch (codingErr) {
+        console.warn(`[SaRu AI Grading] coding finalize failed for ${sub._id}:`, codingErr.message);
+      }
+    }
+  }
 
   if (pendingSubmissions.length === 0) {
-    return { message: 'No pending submissions to evaluate', count: 0, sectorSize: 0 };
+    return {
+      message: codingEvaluatedCount > 0
+        ? `Successfully graded ${codingEvaluatedCount} coding submission(s) with SaRu AI Grading`
+        : 'No pending submissions to evaluate',
+      count: codingEvaluatedCount,
+      sectorSize: allPendingSubmissions.length
+    };
   }
 
   // Batch-check existing grades to avoid N+1 queries
@@ -536,10 +608,11 @@ const runPendingSaruAutoEvaluation = async ({
     uniqueBatches.forEach(bId => invalidateLeaderboardCache(bId));
   }
 
+  const totalGraded = evaluatedCount + codingEvaluatedCount;
   return {
-    message: `Successfully graded ${evaluatedCount} submissions with SaRu AI Grading`,
-    count: evaluatedCount,
-    sectorSize: pendingSubmissions.length
+    message: `Successfully graded ${totalGraded} submissions with SaRu AI Grading`,
+    count: totalGraded,
+    sectorSize: allPendingSubmissions.length
   };
 };
 

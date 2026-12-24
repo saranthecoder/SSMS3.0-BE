@@ -33,6 +33,31 @@ const emitMobileCheckInSyncEvents = ({ studentId, batchId, dateStr, action, chec
 };
 
 /**
+ * Returns true when a student is strictly WFH-only today (must NEVER be locked, held, or modified by On-Site automation).
+ */
+const isWfhOnlyStudentToday = async ({ studentId, batchId = null, dateStr = null } = {}) => {
+  if (!studentId) return false;
+  const targetDate = dateStr || getISTDateStr(new Date());
+  const accessQuery = { studentId, dateStr: targetDate };
+  if (batchId) accessQuery.batchId = batchId;
+
+  const [access, attDoc] = await Promise.all([
+    CheckInAccess.findOne(accessQuery).select('accessType onsiteAllocated wfhAllocated').lean(),
+    Attendance.findOne({ studentId, dateStr: targetDate }).select('accessType onsiteAllocated wfhAllocated').lean()
+  ]);
+
+  if (access) {
+    if (access.wfhAllocated && !access.onsiteAllocated) return true;
+    if (access.accessType === 'wfh' && !access.onsiteAllocated) return true;
+  }
+  if (attDoc) {
+    if (attDoc.accessType === 'wfh' && !attDoc.onsiteAllocated) return true;
+    if (attDoc.wfhAllocated && !attDoc.onsiteAllocated) return true;
+  }
+  return false;
+};
+
+/**
  * Automatically puts today's On-Site Attendance timer on Hold and moves today's
  * MobileCollectionRecord to released_for_break when a locked device is unlocked.
  */
@@ -45,6 +70,9 @@ const holdStudentCheckInForUnlock = async ({
 } = {}) => {
   if (!studentId) return { held: false, pausedTimer: false };
   const dateStr = getISTDateStr(now);
+  if (await isWfhOnlyStudentToday({ studentId, batchId, dateStr })) {
+    return { held: false, pausedTimer: false, wfhSkipped: true };
+  }
   const attDoc = await Attendance.findOne({ studentId, dateStr });
 
   let pausedTimer = false;
@@ -113,11 +141,15 @@ const resumeStudentCheckInForLock = async ({
   batchId = null,
   actorUser = null,
   reason = 'Mobile locked — On-Site Check-In resumed',
+  autoStartTimer = false,
   now = new Date()
 } = {}) => {
-  if (!studentId) return { resumed: false, initialGranted: false };
+  if (!studentId) return { resumed: false, autoStarted: false, initialGranted: false };
   const dateStr = getISTDateStr(now);
-  const attDoc = await Attendance.findOne({ studentId, dateStr });
+  if (await isWfhOnlyStudentToday({ studentId, batchId, dateStr })) {
+    return { resumed: false, autoStarted: false, initialGranted: false, wfhSkipped: true };
+  }
+  let attDoc = await Attendance.findOne({ studentId, dateStr });
 
   let resolvedBatchId = batchId || attDoc?.batchId || null;
   let rec = resolvedBatchId
@@ -156,6 +188,7 @@ const resumeStudentCheckInForLock = async ({
     Number(attDoc?.onsiteDurationSeconds || 0) > 0
   );
   let timerResumed = false;
+  let autoStarted = false;
   if (attDoc && attDoc.accessType !== 'wfh' && (rec?.checkInHoldWasActive || attDoc.isOnHold)) {
     if (!attDoc.isActive && hasPriorTimerSession) {
       const resObj = resumeHeldAttendanceTimer(attDoc, { now });
@@ -167,6 +200,34 @@ const resumeStudentCheckInForLock = async ({
     }
     await attDoc.save();
     invalidateAnalyticsSafe(studentId);
+  } else if (autoStartTimer && resolvedBatchId) {
+    if (!attDoc) {
+      attDoc = await Attendance.create({
+        studentId,
+        batchId: resolvedBatchId,
+        dateStr,
+        checkInTime: now,
+        lastCheckInTime: now,
+        accessType: 'on-site',
+        onsiteAllocated: true,
+        isActive: true,
+        isOnHold: false,
+        holdReason: '',
+        holdStartedAt: null
+      });
+      autoStarted = true;
+      timerResumed = true;
+      invalidateAnalyticsSafe(studentId);
+    } else if (attDoc.accessType !== 'wfh' && !attDoc.isActive) {
+      attDoc.isActive = true;
+      attDoc.isOnHold = false;
+      attDoc.holdReason = '';
+      attDoc.holdStartedAt = null;
+      attDoc.lastCheckInTime = now;
+      await attDoc.save();
+      timerResumed = true;
+      invalidateAnalyticsSafe(studentId);
+    }
   }
 
   if (!rec && resolvedBatchId) {
@@ -248,10 +309,11 @@ const resumeStudentCheckInForLock = async ({
     checkInOnHold: false
   });
 
-  return { resumed: timerResumed, initialGranted };
+  return { resumed: timerResumed, autoStarted, initialGranted };
 };
 
 module.exports = {
+  isWfhOnlyStudentToday,
   holdStudentCheckInForUnlock,
   resumeStudentCheckInForLock
 };

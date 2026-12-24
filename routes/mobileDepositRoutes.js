@@ -14,7 +14,11 @@ const {
   acknowledgeDeviceCommand,
   getOfflineUnlockPin,
   unlockViaOfflinePin,
-  reportTamperEvent
+  reportTamperEvent,
+  scanBarcodeForCheckIn,
+  linkStudentBarcode,
+  getBarcodeStudents,
+  unlinkStudentBarcode
 } = require('../controllers/mobileDepositController');
 const { protect, admin, mentorOrAdmin } = require('../middleware/authMiddleware');
 
@@ -35,5 +39,9 @@ router.post('/lock/:studentId', protect, mentorOrAdmin, lockStudentDevice);
 router.get('/offline-pin/:studentId', protect, mentorOrAdmin, getOfflineUnlockPin);
 router.post('/unlock-offline-pin', protect, unlockViaOfflinePin);
 router.post('/tamper', protect, reportTamperEvent);
+router.post('/barcode-scan', protect, mentorOrAdmin, scanBarcodeForCheckIn);
+router.post('/link-barcode', protect, mentorOrAdmin, linkStudentBarcode);
+router.get('/barcode-students', protect, mentorOrAdmin, getBarcodeStudents);
+router.delete('/link-barcode/:studentId', protect, mentorOrAdmin, unlinkStudentBarcode);
 
 module.exports = router;

@@ -13,6 +13,7 @@ const { ACTIVE_COMMAND_STATUSES } = require('../utils/mobileDepositHelper');
 const User = require('../models/User');
 const socketHandlers = require('../sockets/socketHandlers');
 const { getISTDateStr } = require('../utils/checkinEligibility');
+const { isWfhOnlyStudentToday, resumeStudentCheckInForLock } = require('../utils/mobileCheckInSync');
 const { isSundayIST } = require('../utils/workloadBonusHelper');
 const { buildClusterKey, normalizeIdStr, resolveClusterTier, isBatchMentorOrAdmin } = require('../utils/clusterHelper');
 const { buildFestivalDateSet, resolveStudentEffectiveDailyWorkload } = require('../utils/workloadPayload');
@@ -845,8 +846,8 @@ const appSubmitMobile = async (req, res) => {
       deviceTag: tagText,
       initialAction: 'APP_MOBILE_SUBMITTED',
       redepositAction: 'APP_REDEPOSIT_SUBMITTED',
-      initialNote: 'Submitted from SRSMS Mobile App — awaiting physical confirmation at front bench',
-      redepositNoteBuilder: (nextRound) => `Round #${nextRound} post-break re-deposit submitted via SRSMS Mobile App — workload continues`,
+      initialNote: 'Submitted from SRSMS Mobile App — auto-confirmed (On-Site automation)',
+      redepositNoteBuilder: (nextRound) => `Round #${nextRound} post-break re-deposit submitted via SRSMS Mobile App — auto-confirmed`,
       ipAddress: actorIp
     });
 
@@ -858,13 +859,49 @@ const appSubmitMobile = async (req, res) => {
       });
     }
 
-    const roundNum = (outcome.record.depositCount || 0) + 1;
+    // Auto-confirm deposit & auto-start/resume On-Site Check-In (strictly leaves WFH untouched!)
+    const isWfhOnly = await isWfhOnlyStudentToday({ studentId: req.user._id, batchId: primaryBatch._id, dateStr });
+    let finalRecord = outcome.record;
+    if (!isWfhOnly) {
+      try {
+        const now = new Date();
+        const syncRes = await resumeStudentCheckInForLock({
+          studentId: req.user._id,
+          batchId: primaryBatch._id,
+          actorUser: req.user,
+          reason: 'Mobile App deposit — auto-confirmed & On-Site Check-In started/resumed',
+          autoStartTimer: true,
+          now
+        });
+        const refreshed = await MobileCollectionRecord.findById(outcome.record._id);
+        if (refreshed) finalRecord = refreshed;
+        emitMobileUpdate(primaryBatch._id, [req.user._id], {
+          action: 'deposit_confirmed',
+          studentId: req.user._id,
+          status: finalRecord.status,
+          autoConfirmed: true,
+          dateStr
+        });
+        return res.status(200).json({
+          message: syncRes?.autoStarted
+            ? 'Mobile deposit confirmed & On-Site Check-In started automatically!'
+            : 'Mobile re-deposited & On-Site Check-In resumed automatically!',
+          autoConfirmed: true,
+          checkInStarted: Boolean(syncRes?.autoStarted || syncRes?.resumed),
+          roundNumber: Math.max(1, Number(finalRecord.depositCount || 1)),
+          record: finalRecord
+        });
+      } catch {}
+    }
+
+    const roundNum = Math.max(1, Number(finalRecord.depositCount || 1));
     res.status(200).json({
-      message: roundNum > 1
-        ? `Round #${roundNum} re-deposit submitted! Hand over your mobile at the front bench for Mentor/Admin confirmation.`
-        : 'Mobile submission sent! Status is Awaiting Deposit — hand over your phone at the front bench for Mentor/Admin confirmation to unlock check-in.',
+      message: isWfhOnly
+        ? 'WFH student today — On-Site mobile lock skipped.'
+        : 'Mobile deposit recorded automatically!',
+      autoConfirmed: !isWfhOnly,
       roundNumber: roundNum,
-      record: outcome.record
+      record: finalRecord
     });
   } catch (error) {
     if (error.code === 11000) {
@@ -1024,6 +1061,38 @@ const scanDailyQrCode = async (req, res) => {
       status: record.status,
       dateStr
     });
+
+    // AUTO-CONFIRM & AUTO-START On-Site Check-In (no mentor confirmation needed; WFH strictly untouched!)
+    const isWfhOnly = await isWfhOnlyStudentToday({ studentId: req.user._id, batchId, dateStr });
+    if (!isWfhOnly) {
+      try {
+        const syncRes = await resumeStudentCheckInForLock({
+          studentId: req.user._id,
+          batchId,
+          actorUser: req.user,
+          reason: 'QR scanned — auto-confirmed & On-Site Check-In started/resumed',
+          autoStartTimer: true,
+          now
+        });
+        const refreshed = await MobileCollectionRecord.findById(record._id);
+        if (refreshed) record = refreshed;
+        emitMobileUpdate(batchId, [req.user._id], {
+          action: 'deposit_confirmed',
+          studentId: req.user._id,
+          status: record.status,
+          autoConfirmed: true,
+          dateStr
+        });
+        return res.status(200).json({
+          message: syncRes?.autoStarted
+            ? 'Mobile submitted & On-Site Check-In started automatically!'
+            : 'Mobile re-deposited & On-Site Check-In resumed automatically!',
+          autoConfirmed: true,
+          checkInStarted: Boolean(syncRes?.autoStarted || syncRes?.resumed),
+          record
+        });
+      } catch {}
+    }
 
     const roundNum = (record.depositCount || 0) + 1;
     res.status(200).json({
@@ -1538,17 +1607,19 @@ const markMobilesReturned = async (req, res) => {
       batchId,
       mode = 'final_return', // 'lunch_break' | 'final_return'
       releaseAllDeposited = false,
-      holdCheckIn = false,
+      holdCheckIn,
       note,
       pin
     } = req.body;
+    // Default break releases to holdCheckIn = true so On-Site timers always pause (WFH untouched)
+    const effectiveHoldCheckIn = holdCheckIn !== undefined ? Boolean(holdCheckIn) : mode === 'lunch_break';
 
     if (pin !== undefined && pin !== null && pin !== '' && String(pin).trim() !== '0610') {
       return res.status(403).json({ message: 'Invalid confirmation PIN.' });
     }
 
     const isLunchRelease = mode === 'lunch_break';
-    const shouldHoldCheckIn = Boolean(holdCheckIn || isLunchRelease);
+    const shouldHoldCheckIn = Boolean(effectiveHoldCheckIn || isLunchRelease);
     const dateStr = getISTDateStr();
 
     let records = [];
@@ -2128,6 +2199,43 @@ const scanQrByRollNumber = async (req, res) => {
       status: record.status,
       dateStr
     });
+
+    // AUTO-CONFIRM & AUTO-START On-Site Check-In for non-app QR students (no mentor confirm needed; WFH strictly untouched!)
+    const isWfhOnly = await isWfhOnlyStudentToday({ studentId: studentUser._id, batchId, dateStr });
+    if (!isWfhOnly) {
+      try {
+        const syncRes = await resumeStudentCheckInForLock({
+          studentId: studentUser._id,
+          batchId,
+          actorUser: studentUser,
+          reason: 'QR scanned (Roll No) — auto-confirmed & On-Site Check-In started/resumed',
+          autoStartTimer: true,
+          now
+        });
+        const refreshed = await MobileCollectionRecord.findById(record._id);
+        if (refreshed) record = refreshed;
+        emitMobileUpdate(batchId, [studentUser._id], {
+          action: 'deposit_confirmed',
+          studentId: studentUser._id,
+          status: record.status,
+          autoConfirmed: true,
+          dateStr
+        });
+        return res.status(200).json({
+          message: syncRes?.autoStarted
+            ? `Confirmed for ${studentUser.name} (${studentUser.rollNumber}) — On-Site Check-In started automatically!`
+            : `Re-deposited for ${studentUser.name} (${studentUser.rollNumber}) — On-Site Check-In resumed!`,
+          autoConfirmed: true,
+          checkInStarted: Boolean(syncRes?.autoStarted || syncRes?.resumed),
+          record,
+          student: {
+            name: studentUser.name,
+            rollNumber: studentUser.rollNumber,
+            batchName
+          }
+        });
+      } catch {}
+    }
 
     const roundNum = (record.depositCount || 0) + 1;
     res.status(200).json({
