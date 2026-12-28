@@ -81,6 +81,9 @@ const getGamificationStatus = async (req, res) => {
       bankFrozenReason: user.bankFrozenReason || '',
       bankFrozenAt: user.bankFrozenAt || null,
       points: user.points || 0,
+      diamonds: user.diamonds || 0,
+      diamondPriceCoins: 1000,
+      diamondPriceXP: 100,
       level: levelStats.level,
       league: league.name,
       leagueIcon: league.icon,
@@ -640,6 +643,113 @@ const getISTWeekKey = (date = new Date()) => {
 
 // @desc    Buy a treasure chest / Mystery Box (coins deposited into Mentor account; 1 per week per student)
 // @route   POST /api/gamification/buy-chest
+const DIAMOND_PRICE_COINS = 1000;
+const DIAMOND_PRICE_XP = 100;
+
+// @desc    Purchase Hint Diamonds (1 Diamond = 1,000 Coins + 100 XP; recalculates level/league down)
+// @route   POST /api/gamification/buy-diamond
+// @access  Private
+const buyDiamond = async (req, res) => {
+  try {
+    const qty = Math.min(10, Math.max(1, parseInt(req.body?.quantity, 10) || 1));
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+    await reconcileStaleDisciplinaryFreezes({ userDoc: user });
+
+    const freezeCheck = assertStudentBankSpendAllowed(user);
+    if (!freezeCheck.allowed) {
+      return res.status(403).json({ message: freezeCheck.message, bankFrozen: true });
+    }
+
+    const coinCost = DIAMOND_PRICE_COINS * qty;
+    const xpCost = DIAMOND_PRICE_XP * qty;
+    const prevLevel = Number(user.level) || calculateLevel(user.points || 0).level;
+    const prevLeague = user.league || getLeagueForLevel(prevLevel).name;
+
+    if ((user.coins || 0) < coinCost) {
+      return res.status(400).json({
+        message: `Insufficient coins. Need ${coinCost.toLocaleString()} coins to buy ${qty} Diamond${qty > 1 ? 's' : ''}.`
+      });
+    }
+    if ((user.points || 0) < xpCost) {
+      return res.status(400).json({
+        message: `Insufficient XP. Need ${xpCost.toLocaleString()} XP to buy ${qty} Diamond${qty > 1 ? 's' : ''}.`
+      });
+    }
+
+    const updated = await User.findOneAndUpdate(
+      {
+        _id: user._id,
+        coins: { $gte: coinCost },
+        points: { $gte: xpCost },
+        isBankFrozen: { $ne: true }
+      },
+      {
+        $inc: {
+          coins: -coinCost,
+          points: -xpCost,
+          diamonds: qty
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) {
+      const fresh = await User.findById(user._id).select('role isBankFrozen bankFrozenReason coins points').lean();
+      if (fresh?.role === 'student' && fresh?.isBankFrozen) {
+        return res.status(403).json({ message: buildBankFrozenMessage(fresh), bankFrozen: true });
+      }
+      return res.status(400).json({
+        message: `Insufficient balance. Need ${coinCost.toLocaleString()} coins and ${xpCost.toLocaleString()} XP.`
+      });
+    }
+
+    // Recalculate level and league DOWN after XP deduction
+    const nextLevelStats = calculateLevel(Math.max(0, updated.points || 0));
+    const nextLeague = getLeagueForLevel(nextLevelStats.level);
+    updated.level = nextLevelStats.level;
+    updated.league = nextLeague.name;
+    await updated.save();
+
+    await GamificationEvent.create({
+      userId: updated._id,
+      eventType: 'diamond_purchased',
+      coinsChange: -coinCost,
+      xpChange: -xpCost,
+      reason: `Purchased ${qty} Hint Diamond${qty > 1 ? 's' : ''} (${coinCost.toLocaleString()} Coins + ${xpCost.toLocaleString()} XP)`,
+      metadata: {
+        quantity: qty,
+        diamondPriceCoins: DIAMOND_PRICE_COINS,
+        diamondPriceXP: DIAMOND_PRICE_XP,
+        diamondsAfter: updated.diamonds,
+        prevLevel,
+        newLevel: nextLevelStats.level,
+        prevLeague,
+        newLeague: nextLeague.name
+      }
+    });
+
+    return res.json({
+      ok: true,
+      message: `Purchased ${qty} Diamond${qty > 1 ? 's' : ''}!`,
+      diamondsPurchased: qty,
+      coinsSpent: coinCost,
+      xpSpent: xpCost,
+      coins: updated.coins,
+      points: updated.points,
+      diamonds: updated.diamonds,
+      level: nextLevelStats.level,
+      league: nextLeague.name,
+      leagueIcon: nextLeague.icon,
+      leagueColor: nextLeague.color,
+      levelChanged: nextLevelStats.level !== prevLevel,
+      leagueChanged: nextLeague.name !== prevLeague
+    });
+  } catch (err) {
+    return res.status(500).json({ message: err.message || 'Failed to purchase Diamond.' });
+  }
+};
+
 const buyChestEndpoint = async (req, res) => {
   try {
     const { chestType } = req.body;
@@ -2223,6 +2333,7 @@ module.exports = {
   buySpinTicket,
   openChestEndpoint,
   buyChestEndpoint,
+  buyDiamond,
   getStreaks,
   getRewardHistory,
   getShopCatalog,

@@ -41,7 +41,7 @@ const mobileDepositSchema = new mongoose.Schema({
   },
   lockMode: {
     type: String,
-    enum: ['NONE', 'DEVICE_OWNER', 'HYBRID_OVERLAY'],
+    enum: ['NONE', 'DEVICE_OWNER', 'HYBRID_OVERLAY', 'MENTOR_EXCEPTION'],
     default: 'NONE'
   },
   depositStatus: {
@@ -96,6 +96,24 @@ const mobileDepositSchema = new mongoose.Schema({
   lastSync: {
     type: Date,
     default: null
+  },
+  pendingSince: {
+    type: Date,
+    default: null
+  },
+  exceptionApprovedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  exceptionApprovedAt: {
+    type: Date,
+    default: null
+  },
+  exceptionReason: {
+    type: String,
+    trim: true,
+    default: ''
   },
   mentorId: {
     type: mongoose.Schema.Types.ObjectId,

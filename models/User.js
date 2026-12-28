@@ -30,6 +30,7 @@ const userSchema = new mongoose.Schema({
   coins: { type: Number, default: 0 },
   bankVaultBalance: { type: Number, default: 0 },
   points: { type: Number, default: 0 },
+  diamonds: { type: Number, default: 0, min: 0 },
   level: { type: Number, default: 1 },
   league: { type: String, default: 'Bronze', enum: ['Bronze','Silver','Gold','Platinum','Diamond','Master','Grandmaster','Legend'] },
 

@@ -12,7 +12,8 @@ const gamificationEventSchema = new mongoose.Schema({
       'item_purchased', 'item_equipped',
       'streak_milestone', 'mission_completed',
       'mentor_appreciation', 'admin_adjustment',
-      'attendance_reward', 'coding_reward', 'achievement_bonus'
+      'attendance_reward', 'coding_reward', 'achievement_bonus',
+      'diamond_purchased', 'hidden_case_unlocked'
     ]
   },
   coinsChange: { type: Number, default: 0 },

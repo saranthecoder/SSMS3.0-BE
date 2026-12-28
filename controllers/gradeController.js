@@ -353,10 +353,12 @@ const runPendingSaruAutoEvaluation = async ({
         : (!isNaN(dueDate.getTime()) && submissionDate > dueDate ? Math.ceil((submissionDate - dueDate) / (1000 * 60 * 60)) : 0);
 
       try {
+        const studentUserDoc = await User.findById(sub.studentId);
         await finalizeCodingSubmissionGrade({
           existingSub: await Submission.findById(sub._id),
           task,
           studentId: sub.studentId,
+          studentUser: studentUserDoc,
           cleanFiles,
           normLang: String(cr.language || 'java').toLowerCase(),
           entryFile: cr.entryFile || cleanFiles[0]?.filename || 'Main.java',

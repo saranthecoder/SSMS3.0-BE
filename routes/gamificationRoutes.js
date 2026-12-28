@@ -7,6 +7,7 @@ const {
   buySpinTicket,
   openChestEndpoint,
   buyChestEndpoint,
+  buyDiamond,
   getStreaks,
   getRewardHistory,
   getShopCatalog,
@@ -72,6 +73,7 @@ router.post('/daily-spin', protect, dailySpin);
 router.post('/buy-spin-ticket', protect, buySpinTicket);
 router.post('/open-chest', protect, openChestEndpoint);
 router.post('/buy-chest', protect, buyChestEndpoint);
+router.post('/buy-diamond', protect, buyDiamond);
 router.post('/ack-srst-popup', protect, ackSrstPopup);
 
 // Shop

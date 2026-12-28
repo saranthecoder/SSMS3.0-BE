@@ -93,17 +93,31 @@ const finalizeCodingSubmissionGrade = async ({
   latePenalty = 0,
   invalidateCachesFn = null
 }) => {
+  const resolvedStudentUser = studentUser || (studentId ? await User.findById(studentId) : null);
   const taskMarks = Number(task.maxMarks) > 0 ? Number(task.maxMarks) : 10;
+  const primaryFile = cleanFiles.find((f) => f.filename === entryFile) || cleanFiles[0];
+  let resolvedComplexity = saruComplexity;
+  if (!resolvedComplexity || !resolvedComplexity.timeComplexity || !resolvedComplexity.spaceComplexity) {
+    try {
+      const analyzed = analyzeStudentCodeComplexity({
+        files: cleanFiles,
+        language: normLang,
+        expectedTimeComplexity: task.codingSpec?.expectedTimeComplexity || 'O(N)',
+        expectedSpaceComplexity: task.codingSpec?.expectedSpaceComplexity || 'O(1)',
+        optimalApproach: task.codingSpec?.optimalApproach || ''
+      });
+      if (analyzed && typeof analyzed === 'object') resolvedComplexity = analyzed;
+    } catch {}
+  }
   const autoGrade = computeCodingAutoGrade({
     passedCount: execRes.passedCount,
     totalCount: execRes.totalCount,
     maxMarks: taskMarks,
     latePenalty,
     language: normLang,
-    saruComplexity
+    saruComplexity: resolvedComplexity
   });
 
-  const primaryFile = cleanFiles.find((f) => f.filename === entryFile) || cleanFiles[0];
   const resolvedTitle = effectiveTaskTitle || task.title || 'Coding Challenge';
 
   let codingFestivalDates = [];
@@ -140,10 +154,10 @@ const finalizeCodingSubmissionGrade = async ({
       ? ' • Sunday 2x Double Coins'
       : '';
   const rewardReason = `SaRu AI Coding Auto-Grade (${autoGrade.passedCount}/${autoGrade.totalCount} cases${specialNote}): "${resolvedTitle}"`;
-  if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
-    if (deltaCoins > 0) actualCoinsGiven = awardCoinsWithCap(studentUser, deltaCoins, rewardReason, true);
-    if (deltaXP > 0) actualXpGiven = (awardXPWithCap(studentUser, deltaXP, rewardReason, true))?.actual || 0;
-    checkAndAwardBadges(studentUser);
+  if (resolvedStudentUser && (deltaCoins > 0 || deltaXP > 0)) {
+    if (deltaCoins > 0) actualCoinsGiven = awardCoinsWithCap(resolvedStudentUser, deltaCoins, rewardReason, true);
+    if (deltaXP > 0) actualXpGiven = (awardXPWithCap(resolvedStudentUser, deltaXP, rewardReason, true))?.actual || 0;
+    checkAndAwardBadges(resolvedStudentUser);
   }
 
   const now = new Date();
@@ -164,7 +178,7 @@ const finalizeCodingSubmissionGrade = async ({
     })),
     runtimeMs: execRes.totalRuntimeMs || 0,
     memoryKb: execRes.peakMemoryKb || 0,
-    saruComplexity: normalizeSaruComplexityPayload(saruComplexity),
+    saruComplexity: normalizeSaruComplexityPayload(resolvedComplexity),
     antiCheat: normalizeAntiCheatPayload(antiCheat),
     evaluationStatus: 'completed',
     queuedAt: existingSub?.codingResult?.queuedAt || null,
@@ -226,11 +240,11 @@ const finalizeCodingSubmissionGrade = async ({
     )
   ];
 
-  if (studentUser && (deltaCoins > 0 || deltaXP > 0)) {
-    parallelWrites.push(studentUser.save());
+  if (resolvedStudentUser && (deltaCoins > 0 || deltaXP > 0)) {
+    parallelWrites.push(resolvedStudentUser.save());
     parallelWrites.push(
       GamificationEvent.create({
-        userId: studentUser._id,
+        userId: resolvedStudentUser._id,
         eventType: 'coins_earned',
         coinsChange: actualCoinsGiven,
         xpChange: actualXpGiven,
@@ -264,7 +278,7 @@ const finalizeCodingSubmissionGrade = async ({
       totalCount: execRes.totalCount,
       coinsAwarded: actualCoinsGiven,
       xpAwarded: actualXpGiven,
-      newCoins: studentUser?.coins,
+      newCoins: resolvedStudentUser?.coins,
       isSundaySpecial,
       isFestivalSpecial,
       festivalName,

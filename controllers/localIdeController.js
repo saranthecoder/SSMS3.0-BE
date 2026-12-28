@@ -3,7 +3,12 @@ const jwt = require('jsonwebtoken');
 const Task = require('../models/Task');
 const User = require('../models/User');
 const Submission = require('../models/Submission');
+const HiddenCaseUnlock = require('../models/HiddenCaseUnlock');
+const GamificationEvent = require('../models/GamificationEvent');
 const { finalizeCodingSubmissionGrade } = require('../utils/codingAsyncEvaluator');
+
+const DIAMOND_PRICE_COINS = 1000;
+const DIAMOND_PRICE_XP = 100;
 
 const getJwtSecret = () => process.env.JWT_SECRET || 'srms_local_ide_fallback_secret_change_me';
 
@@ -99,9 +104,10 @@ const createIdeLaunchToken = async (req, res) => {
 const getIdeSession = async (req, res) => {
   try {
     const decoded = verifyLaunchToken(req);
-    const [task, student] = await Promise.all([
+    const [task, student, unlockedDocs] = await Promise.all([
       Task.findById(decoded.taskId).lean(),
-      User.findById(decoded.id).select('name rollNumber email role').lean()
+      User.findById(decoded.id).select('name rollNumber email role diamonds coins points level league').lean(),
+      HiddenCaseUnlock.find({ studentId: decoded.id, taskId: decoded.taskId }).select('caseIndex').lean()
     ]);
 
     if (!task) return res.status(404).json({ message: 'Task not found.' });
@@ -128,6 +134,8 @@ const getIdeSession = async (req, res) => {
         isSample: false
       }));
 
+    const unlockedSet = new Set((unlockedDocs || []).map((d) => Number(d.caseIndex)));
+    const unlockedHiddenCases = hiddenCases.filter((hc) => unlockedSet.has(hc.index));
     const encryptedHidden = encryptHiddenCases(hiddenCases, decoded.nonce);
     const returnUrl = `${decoded.returnOrigin || 'https://ssms.saranv.in'}/student/tasks?submitted=${encodeURIComponent(String(task._id))}`;
 
@@ -139,8 +147,16 @@ const getIdeSession = async (req, res) => {
         _id: String(student._id),
         name: student.name,
         rollNumber: student.rollNumber || '',
-        email: student.email || ''
+        email: student.email || '',
+        diamonds: Number(student.diamonds || 0),
+        coins: Number(student.coins || 0),
+        points: Number(student.points || 0)
       },
+      diamonds: Number(student.diamonds || 0),
+      diamondPriceCoins: DIAMOND_PRICE_COINS,
+      diamondPriceXP: DIAMOND_PRICE_XP,
+      unlockedHiddenIndexes: [...unlockedSet].sort((a, b) => a - b),
+      unlockedHiddenCases,
       task: {
         _id: String(task._id),
         title: task.title,
@@ -281,12 +297,17 @@ const submitFromLocalIde = async (req, res) => {
 
     // Properly finalize grade using exact finalizeCodingSubmissionGrade signature (creates Grade, awards coins/XP, notifies student)
     let marksObtained = Math.max(0, rawMarks - delayHours);
+    let coinsAwarded = 0;
+    let xpAwarded = 0;
+    let newCoins = null;
     try {
       if (typeof finalizeCodingSubmissionGrade === 'function') {
+        const studentUser = await User.findById(decoded.id);
         const graded = await finalizeCodingSubmissionGrade({
           existingSub: submission,
           task,
           studentId: decoded.id,
+          studentUser,
           cleanFiles,
           normLang: String(language || 'java').toLowerCase(),
           entryFile: String(entryFile || 'Main.java'),
@@ -298,7 +319,7 @@ const submitFromLocalIde = async (req, res) => {
             totalRuntimeMs: Math.max(0, Number(totalRuntimeMs) || 0),
             results: normalizedDetails
           },
-          saruComplexity: {},
+          saruComplexity: null,
           antiCheat: cleanAntiCheat,
           submitTime: now,
           isLate,
@@ -308,6 +329,9 @@ const submitFromLocalIde = async (req, res) => {
         if (typeof graded?.autoGrade?.finalMarks === 'number') {
           marksObtained = graded.autoGrade.finalMarks;
         }
+        coinsAwarded = Number(graded?.coinsAwarded) || 0;
+        xpAwarded = Number(graded?.xpAwarded) || 0;
+        newCoins = typeof studentUser?.coins === 'number' ? studentUser.coins : null;
         if (graded?.savedSubmission) {
           submission = graded.savedSubmission;
         }
@@ -325,6 +349,9 @@ const submitFromLocalIde = async (req, res) => {
       rawMarks,
       marksObtained,
       maxMarks,
+      coinsAwarded,
+      xpAwarded,
+      newCoins,
       redirectUrl
     });
   } catch (err) {
@@ -332,8 +359,146 @@ const submitFromLocalIde = async (req, res) => {
   }
 };
 
+// @desc    Unlock 1 specific hidden test case for 1 Diamond (requires >= 25% hidden test cases passed)
+// @route   POST /api/code/unlock-hidden-case
+// @access  Launch Token OR Standard Student JWT
+const unlockHiddenCase = async (req, res) => {
+  try {
+    const token = extractLaunchToken(req);
+    if (!token) {
+      return res.status(401).json({ message: 'Missing authentication token.' });
+    }
+    const decoded = jwt.verify(token, getJwtSecret());
+    const studentId = String(decoded?.id || '');
+    const taskId = String(decoded?.scope === 'local-ide' ? decoded.taskId : (req.body?.taskId || ''));
+    const caseIndex = Number(req.body?.caseIndex);
+
+    if (!studentId || !taskId || !Number.isInteger(caseIndex) || caseIndex < 0) {
+      return res.status(400).json({ message: 'Valid taskId and caseIndex are required.' });
+    }
+
+    const [task, student] = await Promise.all([
+      Task.findById(taskId).select('_id title codingSpec').lean(),
+      User.findById(studentId).select('_id diamonds coins points').lean()
+    ]);
+    if (!task) return res.status(404).json({ message: 'Task not found.' });
+    if (!student) return res.status(404).json({ message: 'Student not found.' });
+
+    const allCases = Array.isArray(task.codingSpec?.testCases) ? task.codingSpec.testCases : [];
+    const sampleCount = allCases.filter((tc) => tc.isSample !== false).length;
+    const hiddenCases = allCases
+      .filter((tc) => tc.isSample === false)
+      .map((tc, idx) => ({
+        index: sampleCount + idx,
+        input: String(tc.input ?? ''),
+        expectedOutput: String(tc.expectedOutput ?? ''),
+        isSample: false
+      }));
+
+    const targetCase = hiddenCases.find((hc) => hc.index === caseIndex);
+    if (!targetCase) {
+      return res.status(404).json({ message: 'Hidden test case not found.' });
+    }
+
+    // Never double-charge if already unlocked
+    const existing = await HiddenCaseUnlock.findOne({ studentId, taskId, caseIndex }).lean();
+    if (existing) {
+      return res.json({
+        ok: true,
+        alreadyUnlocked: true,
+        diamondsRemaining: Number(student.diamonds || 0),
+        caseData: {
+          index: targetCase.index,
+          input: targetCase.input,
+          expectedOutput: targetCase.expectedOutput
+        }
+      });
+    }
+
+    // Enforce >= 25% of hidden test cases PASSED rule!
+    const hiddenTotal = hiddenCases.length;
+    const requiredPassed = hiddenTotal > 0 ? Math.max(1, Math.ceil(hiddenTotal * 0.25)) : 1;
+    const reportedHiddenPassed = Math.max(0, Number(req.body?.hiddenPassedCount) || 0);
+    let subHiddenPassed = 0;
+    const prevSub = await Submission.findOne({ taskId, studentId }).select('codingResult').lean();
+    if (Array.isArray(prevSub?.codingResult?.testCaseDetails)) {
+      subHiddenPassed = prevSub.codingResult.testCaseDetails.filter((d) => d && d.isSample === false && d.passed).length;
+    }
+    const bestHiddenPassed = Math.min(hiddenTotal, Math.max(reportedHiddenPassed, subHiddenPassed));
+    if (bestHiddenPassed < requiredPassed) {
+      return res.status(403).json({
+        message: `Pass at least 25% of hidden test cases (${requiredPassed}/${hiddenTotal}) before unlocking a hidden case with a Diamond.`,
+        requiredPassed,
+        hiddenTotal,
+        hiddenPassedCount: bestHiddenPassed
+      });
+    }
+
+    // Atomic deduction of 1 Diamond
+    const updatedUser = await User.findOneAndUpdate(
+      { _id: studentId, diamonds: { $gte: 1 } },
+      { $inc: { diamonds: -1 } },
+      { returnDocument: 'after' }
+    );
+    if (!updatedUser) {
+      return res.status(400).json({
+        message: 'Insufficient Diamonds. Buy a Diamond in the Gamification Shop (1,000 Coins + 100 XP).',
+        diamondsRemaining: Number(student.diamonds || 0)
+      });
+    }
+
+    try {
+      await HiddenCaseUnlock.create({
+        studentId,
+        taskId,
+        caseIndex,
+        costDiamonds: 1
+      });
+    } catch (dupErr) {
+      // Rare concurrent double-click -> refund the 1 Diamond atomically!
+      await User.findByIdAndUpdate(studentId, { $inc: { diamonds: 1 } }).catch(() => {});
+      if (dupErr?.code === 11000) {
+        return res.json({
+          ok: true,
+          alreadyUnlocked: true,
+          diamondsRemaining: Number(updatedUser.diamonds || 0) + 1,
+          caseData: {
+            index: targetCase.index,
+            input: targetCase.input,
+            expectedOutput: targetCase.expectedOutput
+          }
+        });
+      }
+      throw dupErr;
+    }
+
+    await GamificationEvent.create({
+      userId: studentId,
+      eventType: 'hidden_case_unlocked',
+      coinsChange: 0,
+      xpChange: 0,
+      reason: `Unlocked Hidden Test Case #${caseIndex + 1} on "${task.title}" using 1 Diamond`,
+      metadata: { taskId, caseIndex, diamondsRemaining: updatedUser.diamonds }
+    }).catch(() => {});
+
+    return res.json({
+      ok: true,
+      alreadyUnlocked: false,
+      diamondsRemaining: Number(updatedUser.diamonds || 0),
+      caseData: {
+        index: targetCase.index,
+        input: targetCase.input,
+        expectedOutput: targetCase.expectedOutput
+      }
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ message: err.message || 'Failed to unlock hidden test case.' });
+  }
+};
+
 module.exports = {
   createIdeLaunchToken,
   getIdeSession,
-  submitFromLocalIde
+  submitFromLocalIde,
+  unlockHiddenCase
 };
