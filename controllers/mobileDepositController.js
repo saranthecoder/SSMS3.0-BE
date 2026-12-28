@@ -5,6 +5,8 @@ const MobileDepositLogs = require('../models/MobileDepositLogs');
 const Enrollment = require('../models/Enrollment');
 const Batch = require('../models/Batch');
 const User = require('../models/User');
+const Attendance = require('../models/Attendance');
+const MobileCollectionRecord = require('../models/MobileCollectionRecord');
 const socketHandlers = require('../sockets/socketHandlers');
 const { isBatchMentorOrAdmin, normalizeIdStr } = require('../utils/clusterHelper');
 const {
@@ -37,6 +39,17 @@ const {
 } = require('../utils/mobileCheckInSync');
 
 const STAFF_ACTION_PIN = '0610';
+
+// Events emitted when the kiosk guard *successfully blocked* an attempt while the phone stayed LOCKED.
+// These must NOT mark isKioskLocked = false or pause On-Site Check-In!
+const NON_UNLOCK_GUARD_REASONS = new Set([
+  'ACCESSIBILITY_BLOCKED_UI',
+  'INCOMING_CALL_BLOCKED',
+  'MULTI_WINDOW_BLOCKED',
+  'APP_EXIT_ATTEMPT',
+  'AUTO_RELOCKED_AFTER_1H',
+  'DEVICE_REBOOTED_WHILE_LOCKED'
+]);
 
 const isInvalidProvidedStaffPin = (body = {}) => {
   if (!body || body.pin === undefined || body.pin === null || body.pin === '') return false;
@@ -371,8 +384,9 @@ const syncStudentDevice = async (req, res) => {
         const nowLocked = lockTaskActive && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus);
         deposit.isKioskLocked = nowLocked;
 
-        // If the phone confirms lockTaskActive === true via heartbeat while PENDING_LOCK,
-        // finalize DEPOSITED & auto-start/resume Check-In immediately (self-heals dropped ACK calls!)
+        // If the phone confirms lockTaskActive === true via heartbeat:
+        // 1) If PENDING_LOCK -> finalize DEPOSITED & auto-start/resume Check-In immediately (self-heals dropped ACK calls!)
+        // 2) If already DEPOSITED -> self-heal any falsely paused Attendance / MobileCollectionRecord!
         if (nowLocked && deposit.depositStatus === DEPOSIT_STATUS.PENDING_LOCK) {
           deposit.depositStatus = DEPOSIT_STATUS.DEPOSITED;
           deposit.emergencyUnlockUntil = null;
@@ -407,6 +421,45 @@ const syncStudentDevice = async (req, res) => {
             action: 'LOCKED_CONFIRMED',
             depositStatus: deposit.depositStatus
           });
+        } else if (nowLocked && deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED) {
+          const todayStr = getISTDateStr(now);
+          const [attRow, colRow] = await Promise.all([
+            Attendance.findOne({ studentId: deposit.studentId, dateStr: todayStr })
+              .select('accessType isActive isOnHold')
+              .lean()
+              .catch(() => null),
+            MobileCollectionRecord.findOne({ studentId: deposit.studentId, dateStr: todayStr })
+              .select('status checkInOnHold')
+              .lean()
+              .catch(() => null)
+          ]);
+          const isWfhAtt = attRow?.accessType === 'wfh';
+          const needsResume =
+            !isWfhAtt &&
+            (
+              !wasLocked ||
+              !attRow ||
+              Boolean(attRow.isOnHold) ||
+              !attRow.isActive ||
+              Boolean(colRow?.checkInOnHold) ||
+              colRow?.status === 'released_for_break'
+            );
+          if (needsResume) {
+            await resumeStudentCheckInForLock({
+              studentId: deposit.studentId,
+              batchId: deposit.batchId || ctx.batchId,
+              actorUser: req.user,
+              reason: 'Phone confirmed locked via sync — On-Site Check-In resumed automatically',
+              autoStartTimer: true,
+              now
+            }).catch(() => {});
+            emitDashboardUpdate({
+              studentId: deposit.studentId,
+              mentorId: deposit.mentorId || ctx.mentorId,
+              action: 'LOCKED_CONFIRMED',
+              depositStatus: deposit.depositStatus
+            });
+          }
         }
 
         // If a DEPOSITED phone reports unlocked without an Admin release, auto-pause Check-In immediately!
@@ -1580,14 +1633,42 @@ const reportTamperEvent = async (req, res) => {
     }
 
     const now = new Date();
+    const normalizedReason = String(reason || 'TAMPER_DETECTED').trim().toUpperCase().slice(0, 120);
+    const isPreventiveBlock = NON_UNLOCK_GUARD_REASONS.has(normalizedReason);
+
+    // Preventive guard events (e.g. ACCESSIBILITY_BLOCKED_UI, INCOMING_CALL_BLOCKED, MULTI_WINDOW_BLOCKED, APP_EXIT_ATTEMPT)
+    // mean the lock HELD and blocked the action — NEVER mark unlocked or pause Check-In!
+    if (isPreventiveBlock) {
+      deposit.lastSync = now;
+      await deposit.save();
+
+      await writeDepositLog({
+        studentId: deposit.studentId,
+        mentorId: deposit.mentorId,
+        actorId: req.user._id,
+        actorRole: 'student',
+        deviceId: cleanDeviceId || deposit.deviceId,
+        action: 'KIOSK_GUARD_BLOCKED',
+        result: 'BLOCKED_STAYED_LOCKED',
+        details: `${normalizedReason}${details ? ` — ${details}` : ''}`
+      });
+
+      return res.status(200).json({
+        recorded: true,
+        preventiveBlock: true,
+        keptLocked: Boolean(deposit.isKioskLocked),
+        tamperCount: deposit.tamperCount
+      });
+    }
+
     deposit.tamperCount = Number(deposit.tamperCount || 0) + 1;
     deposit.lastTamperAt = now;
-    deposit.lastTamperReason = String(reason || 'TAMPER_DETECTED').slice(0, 120);
+    deposit.lastTamperReason = normalizedReason;
     deposit.isKioskLocked = false;
     deposit.lastSync = now;
     await deposit.save();
 
-    // Immediately pause active Check-In timer whenever phone is unlocked / tampered!
+    // Immediately pause active Check-In timer whenever phone is genuinely unlocked / escaped lock!
     await holdStudentCheckInForUnlock({
       studentId: deposit.studentId,
       batchId: deposit.batchId,
