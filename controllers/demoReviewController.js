@@ -1,0 +1,446 @@
+const crypto = require('crypto');
+const mongoose = require('mongoose');
+const DemoReviewSession = require('../models/DemoReviewSession');
+const Batch = require('../models/Batch');
+const Enrollment = require('../models/Enrollment');
+const User = require('../models/User');
+const { emitToBatch, emitToUser } = require('../sockets/socketHandlers');
+
+const getAnonSecret = () =>
+  String(process.env.DEMO_REVIEW_SECRET || process.env.JWT_SECRET || 'ssms-demo-review-anon-key-2027');
+
+const hashReviewer = (sessionId, userId) =>
+  crypto
+    .createHmac('sha256', getAnonSecret())
+    .update(`${String(sessionId)}:${String(userId)}`)
+    .digest('hex');
+
+const computeStats = (reviews = []) => {
+  const totalReviews = reviews.length;
+  const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  if (totalReviews === 0) {
+    return {
+      totalReviews: 0,
+      avgRating: 0,
+      avgCommunication: 0,
+      avgUnderstanding: 0,
+      distribution
+    };
+  }
+  let sum = 0;
+  let commSum = 0;
+  let commCount = 0;
+  let undSum = 0;
+  let undCount = 0;
+  for (const r of reviews) {
+    const score = Math.min(5, Math.max(1, Math.round(Number(r.rating) || 0)));
+    sum += score;
+    distribution[score] = (distribution[score] || 0) + 1;
+    if (Number.isFinite(Number(r.communication)) && Number(r.communication) >= 1) {
+      commSum += Math.min(5, Math.max(1, Math.round(Number(r.communication))));
+      commCount += 1;
+    }
+    if (Number.isFinite(Number(r.understanding)) && Number(r.understanding) >= 1) {
+      undSum += Math.min(5, Math.max(1, Math.round(Number(r.understanding))));
+      undCount += 1;
+    }
+  }
+  return {
+    totalReviews,
+    avgRating: Number((sum / totalReviews).toFixed(2)),
+    avgCommunication: commCount > 0 ? Number((commSum / commCount).toFixed(2)) : 0,
+    avgUnderstanding: undCount > 0 ? Number((undSum / undCount).toFixed(2)) : 0,
+    distribution
+  };
+};
+
+// Strictly strips reviewer hashes & returns ONLY anonymous feedback payload
+const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
+  const reviews = Array.isArray(doc.reviews) ? doc.reviews : [];
+  const { totalReviews, avgRating, avgCommunication, avgUnderstanding, distribution } = computeStats(reviews);
+  return {
+    _id: String(doc._id),
+    presenterId: String(doc.presenterId),
+    presenterName: doc.presenterName || 'Student',
+    presenterRollNumber: doc.presenterRollNumber || '',
+    batchId: String(doc.batchId),
+    batchName: doc.batchName || '',
+    topic: doc.topic || 'Student Demo Presentation',
+    createdByName: doc.createdByName || 'Mentor',
+    status: doc.status || 'open',
+    closedAt: doc.closedAt || null,
+    createdAt: doc.createdAt,
+    totalReviews,
+    avgRating,
+    avgCommunication,
+    avgUnderstanding,
+    distribution,
+    alreadySubmitted: Boolean(alreadySubmitted),
+    // Strictly anonymous reviews — zero student identity fields exist!
+    reviews: reviews
+      .slice()
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+      .map((r) => ({
+        _id: String(r._id || ''),
+        communication: Number(r.communication) || 0,
+        understanding: Number(r.understanding) || 0,
+        rating: Number(r.rating) || 0,
+        suggestion: String(r.suggestion || '').trim(),
+        createdAt: r.createdAt
+      }))
+  };
+};
+
+// @desc    Mentor/Admin creates a Demo Review Session and broadcasts it live to class
+// @route   POST /api/demo-reviews
+// @access  Private (Mentor/Admin)
+const createDemoReview = async (req, res) => {
+  try {
+    const { batchId, presenterId, topic } = req.body || {};
+    if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
+      return res.status(400).json({ message: 'Valid batchId is required.' });
+    }
+    if (!presenterId || !mongoose.Types.ObjectId.isValid(presenterId)) {
+      return res.status(400).json({ message: 'Valid presenter student is required.' });
+    }
+
+    const [batch, presenter] = await Promise.all([
+      Batch.findById(batchId).select('_id batchName mentorId mentors').lean(),
+      User.findOne({ _id: presenterId, role: 'student' }).select('_id name rollNumber').lean()
+    ]);
+
+    if (!batch) return res.status(404).json({ message: 'Batch not found.' });
+    if (!presenter) return res.status(404).json({ message: 'Presenter student not found.' });
+
+    if (req.user.role === 'mentor') {
+      const isOwner =
+        String(batch.mentorId) === String(req.user._id) ||
+        (Array.isArray(batch.mentors) && batch.mentors.some((m) => String(m) === String(req.user._id)));
+      if (!isOwner) {
+        return res.status(403).json({ message: 'You are not assigned to this batch.' });
+      }
+    }
+
+    const cleanTopic = String(topic || 'Student Demo Presentation').trim().slice(0, 140) || 'Student Demo Presentation';
+    const session = await DemoReviewSession.create({
+      presenterId: presenter._id,
+      presenterName: presenter.name || 'Student',
+      presenterRollNumber: presenter.rollNumber || '',
+      batchId: batch._id,
+      batchName: batch.batchName || '',
+      topic: cleanTopic,
+      createdBy: req.user._id,
+      createdByName: req.user.name || (req.user.role === 'admin' ? 'Admin' : 'Mentor'),
+      status: 'open',
+      reviews: [],
+      submittedReviewerHashes: [],
+      totalReviews: 0,
+      avgRating: 0
+    });
+
+    const payload = formatPublicSession(session);
+    try {
+      emitToBatch(String(batch._id), 'demo-review:opened', {
+        ...payload,
+        reviews: [] // Don't broadcast individual suggestions on open
+      });
+    } catch {}
+
+    return res.status(201).json({
+      success: true,
+      session: payload,
+      message: `Anonymous demo review sent live to ${batch.batchName || 'class'}!`
+    });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    List demo review sessions for Mentor/Admin (aggregate + strictly anonymous reviews)
+// @route   GET /api/demo-reviews/mentor
+// @access  Private (Mentor/Admin)
+const getMentorDemoReviews = async (req, res) => {
+  try {
+    const { batchId } = req.query || {};
+    let filter = {};
+    if (batchId && batchId !== 'all') {
+      if (!mongoose.Types.ObjectId.isValid(batchId)) {
+        return res.status(400).json({ message: 'Invalid batchId.' });
+      }
+      filter.batchId = batchId;
+    } else if (req.user.role === 'mentor') {
+      const mentorBatches = await Batch.find({
+        $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
+      }).select('_id').lean();
+      filter.batchId = { $in: mentorBatches.map((b) => b._id) };
+    }
+
+    const sessions = await DemoReviewSession.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(80)
+      .lean();
+
+    return res.json({
+      sessions: sessions.map((s) => formatPublicSession(s))
+    });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    Close live demo review session
+// @route   PUT /api/demo-reviews/:id/close
+// @access  Private (Mentor/Admin)
+const closeDemoReview = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid session ID.' });
+    }
+    const session = await DemoReviewSession.findById(id);
+    if (!session) return res.status(404).json({ message: 'Demo review session not found.' });
+
+    session.status = 'closed';
+    session.closedAt = new Date();
+    const { totalReviews, avgRating, avgCommunication, avgUnderstanding } = computeStats(session.reviews || []);
+    session.totalReviews = totalReviews;
+    session.avgRating = avgRating;
+    session.avgCommunication = avgCommunication;
+    session.avgUnderstanding = avgUnderstanding;
+    await session.save();
+
+    const payload = formatPublicSession(session);
+    try {
+      emitToBatch(String(session.batchId), 'demo-review:closed', {
+        _id: String(session._id),
+        batchId: String(session.batchId),
+        status: 'closed',
+        totalReviews,
+        avgRating,
+        avgCommunication,
+        avgUnderstanding
+      });
+    } catch {}
+
+    return res.json({ success: true, session: payload });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    Delete a demo review session
+// @route   DELETE /api/demo-reviews/:id
+// @access  Private (Mentor/Admin)
+const deleteDemoReview = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid session ID.' });
+    }
+    const deleted = await DemoReviewSession.findByIdAndDelete(id).lean();
+    if (!deleted) return res.status(404).json({ message: 'Demo review session not found.' });
+    try {
+      emitToBatch(String(deleted.batchId), 'demo-review:closed', {
+        _id: String(deleted._id),
+        batchId: String(deleted.batchId),
+        status: 'closed'
+      });
+    } catch {}
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    Get open demo review sessions for logged-in student (excluding own demos)
+// @route   GET /api/demo-reviews/active
+// @access  Private (Student)
+const getActiveDemoReviewsForStudent = async (req, res) => {
+  try {
+    const enrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
+      .select('batchId')
+      .lean();
+    const batchIds = enrollments.map((e) => e.batchId).filter(Boolean);
+    if (batchIds.length === 0) {
+      return res.json({ sessions: [] });
+    }
+
+    const sessions = await DemoReviewSession.find({
+      batchId: { $in: batchIds },
+      status: 'open',
+      presenterId: { $ne: req.user._id }
+    })
+      .select('+submittedReviewerHashes')
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .lean();
+
+    const list = sessions.map((s) => {
+      const reviewerHash = hashReviewer(s._id, req.user._id);
+      const alreadySubmitted = Array.isArray(s.submittedReviewerHashes)
+        ? s.submittedReviewerHashes.includes(reviewerHash)
+        : false;
+      const pub = formatPublicSession(s, { alreadySubmitted });
+      // Classmates don't see other classmates' individual suggestions while reviewing
+      return { ...pub, reviews: [] };
+    });
+
+    return res.json({ sessions: list });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    Submit a strictly ANONYMOUS rating + suggestion for a student demo
+// @route   POST /api/demo-reviews/:id/submit
+// @access  Private (Student)
+const submitAnonymousDemoReview = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid session ID.' });
+    }
+
+    const communication = Math.round(Number(req.body?.communication));
+    const understanding = Math.round(Number(req.body?.understanding));
+    const rating = Math.round(Number(req.body?.rating));
+    const suggestion = String(req.body?.suggestion || '').trim().slice(0, 600);
+
+    if (!Number.isFinite(communication) || communication < 1 || communication > 5) {
+      return res.status(400).json({ message: 'Please rate Communication between 1 and 5 stars.' });
+    }
+    if (!Number.isFinite(understanding) || understanding < 1 || understanding > 5) {
+      return res.status(400).json({ message: 'Please rate Understanding between 1 and 5 stars.' });
+    }
+    if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({ message: 'Please give an Overall Rating between 1 and 5 stars.' });
+    }
+
+    const session = await DemoReviewSession.findById(id).select('+submittedReviewerHashes');
+    if (!session) return res.status(404).json({ message: 'Demo review session not found.' });
+    if (session.status !== 'open') {
+      return res.status(400).json({ message: 'This demo review session is already closed.' });
+    }
+    if (String(session.presenterId) === String(req.user._id)) {
+      return res.status(403).json({ message: 'You cannot review your own demo presentation.' });
+    }
+
+    const reviewerHash = hashReviewer(session._id, req.user._id);
+    if (Array.isArray(session.submittedReviewerHashes) && session.submittedReviewerHashes.includes(reviewerHash)) {
+      return res.status(409).json({ message: 'You have already submitted an anonymous review for this demo.' });
+    }
+
+    // Store ONLY communication, understanding, overall rating, suggestion, and timestamp — ZERO reviewer identity anywhere!
+    const updated = await DemoReviewSession.findOneAndUpdate(
+      {
+        _id: session._id,
+        status: 'open',
+        submittedReviewerHashes: { $ne: reviewerHash }
+      },
+      {
+        $addToSet: { submittedReviewerHashes: reviewerHash },
+        $push: {
+          reviews: {
+            communication,
+            understanding,
+            rating,
+            suggestion,
+            createdAt: new Date()
+          }
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) {
+      return res.status(409).json({ message: 'You have already submitted an anonymous review for this demo.' });
+    }
+
+    const { totalReviews, avgRating, avgCommunication, avgUnderstanding, distribution } = computeStats(updated.reviews || []);
+    updated.totalReviews = totalReviews;
+    updated.avgRating = avgRating;
+    updated.avgCommunication = avgCommunication;
+    updated.avgUnderstanding = avgUnderstanding;
+    await updated.save();
+
+    // Broadcast aggregate count update ONLY (never emit reviewer identity!)
+    try {
+      emitToBatch(String(updated.batchId), 'demo-review:updated', {
+        _id: String(updated._id),
+        batchId: String(updated.batchId),
+        totalReviews,
+        avgRating,
+        avgCommunication,
+        avgUnderstanding,
+        distribution
+      });
+      emitToUser(String(updated.presenterId), 'demo-review:received', {
+        _id: String(updated._id),
+        topic: updated.topic,
+        totalReviews,
+        avgRating,
+        avgCommunication,
+        avgUnderstanding
+      });
+    } catch {}
+
+    return res.status(201).json({
+      success: true,
+      message: 'Your anonymous review was sent to the presenter!',
+      totalReviews,
+      avgRating,
+      avgCommunication,
+      avgUnderstanding
+    });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    Get ALL anonymous demo reviews stored in the logged-in student's panel
+// @route   GET /api/demo-reviews/my-received
+// @access  Private (Student)
+const getMyReceivedDemoReviews = async (req, res) => {
+  try {
+    const sessions = await DemoReviewSession.find({ presenterId: req.user._id })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+
+    const formatted = sessions.map((s) => formatPublicSession(s));
+    const allRatings = [];
+    const allComm = [];
+    const allUnd = [];
+    for (const s of formatted) {
+      for (const r of s.reviews) {
+        allRatings.push(r.rating);
+        if (r.communication >= 1) allComm.push(r.communication);
+        if (r.understanding >= 1) allUnd.push(r.understanding);
+      }
+    }
+    const avgOf = (arr) => (arr.length > 0 ? Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2)) : 0);
+
+    return res.json({
+      summary: {
+        totalDemos: formatted.length,
+        totalReviews: allRatings.length,
+        overallAvgRating: avgOf(allRatings),
+        avgCommunication: avgOf(allComm),
+        avgUnderstanding: avgOf(allUnd)
+      },
+      sessions: formatted
+    });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+module.exports = {
+  createDemoReview,
+  getMentorDemoReviews,
+  closeDemoReview,
+  deleteDemoReview,
+  getActiveDemoReviewsForStudent,
+  submitAnonymousDemoReview,
+  getMyReceivedDemoReviews
+};

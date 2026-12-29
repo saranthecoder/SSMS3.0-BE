@@ -162,6 +162,7 @@ const codeRoutes = require('./routes/codeRoutes');
 const mobileCollectionRoutes = require('./routes/mobileCollectionRoutes');
 const mobileDepositRoutes = require('./routes/mobileDepositRoutes');
 const classWheelRoutes = require('./routes/classWheelRoutes');
+const demoReviewRoutes = require('./routes/demoReviewRoutes');
 const path = require('path');
 const fs = require('fs');
 const { Readable } = require('stream');
@@ -266,6 +267,7 @@ app.use('/api/code', codeRoutes);
 app.use('/api/mobile-collection', mobileCollectionRoutes);
 app.use('/api/mobile-deposit', mobileDepositRoutes);
 app.use('/api/class-wheel', classWheelRoutes);
+app.use('/api/demo-reviews', demoReviewRoutes);
 
 // Custom Domain Proxy Route: Serves Cloudinary / MongoDB / Disk files under your domain name
 const Upload = require('./models/Upload');
