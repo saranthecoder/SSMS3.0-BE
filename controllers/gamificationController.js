@@ -945,9 +945,17 @@ const getRewardHistory = async (req, res) => {
 // ════════════════════════════════════════════════
 
 // @desc    Get shop catalog by category
-// Promotional IST date-based pricing for Christmas Ruby Frost:
-// FREE (0 Coins) until December 25, 2026 23:59:59 IST -> 1,00,000 Coins after that.
+// Promotional IST date-based pricing for limited Mythic themes:
+// - Christmas Ruby Frost: FREE until Dec 25, 2026 23:59:59 IST -> 1,00,000 Coins after.
+// - New Year 2027 Royal Gala: FREE until Jan 3, 2027 23:59:59 IST -> 1,00,000 Coins after.
 const CHRISTMAS_FREE_END_MS = new Date('2026-12-25T23:59:59+05:30').getTime();
+const NEW_YEAR_2027_FREE_END_MS = new Date('2027-01-03T23:59:59+05:30').getTime();
+const NEW_YEAR_2027_VALUE = 'new-year-2027-royal-gala';
+
+const isNewYear2027ThemeItem = (item) =>
+  item?.value === NEW_YEAR_2027_VALUE ||
+  /new\s*year\s*2027\s*royal\s*gala/i.test(String(item?.name || ''));
+
 const getEffectiveShopItemCost = (item) => {
   if (!item) return 0;
   const isChristmasTheme =
@@ -956,12 +964,54 @@ const getEffectiveShopItemCost = (item) => {
   if (isChristmasTheme) {
     return Date.now() <= CHRISTMAS_FREE_END_MS ? 0 : 100000;
   }
+  if (isNewYear2027ThemeItem(item)) {
+    return Date.now() <= NEW_YEAR_2027_FREE_END_MS ? 0 : 100000;
+  }
   return Number(item.cost) || 0;
+};
+
+let ny2027ShopSeeded = false;
+const ensureNewYear2027ShopItem = async () => {
+  if (ny2027ShopSeeded) return;
+  try {
+    await ShopItem.updateOne(
+      { value: NEW_YEAR_2027_VALUE, category: 'theme' },
+      {
+        $setOnInsert: {
+          name: 'New Year 2027 Royal Gala',
+          value: NEW_YEAR_2027_VALUE,
+          category: 'theme',
+          rarity: 'Mythic',
+          cost: 100000,
+          isPurchasable: true,
+          isActive: true,
+          isLimited: false,
+          requiredLevel: 1,
+          sortOrder: 929,
+          description: 'Midnight navy, royal purple, champagne fairy lights & interactive 3D 2027.',
+          themeConfig: {
+            primary: '#FFD700',
+            accent: '#6C35B5',
+            surfaceTint: '#180E38',
+            glow: 'rgba(255, 215, 0, 0.45)',
+            isFestivalEdition: true
+          }
+        }
+      },
+      { upsert: true }
+    );
+    ny2027ShopSeeded = true;
+  } catch (err) {
+    console.warn('Could not seed New Year 2027 shop item:', err.message);
+  }
 };
 
 // @route   GET /api/gamification/shop
 const getShopCatalog = async (req, res) => {
   try {
+    if (!req.query.category || req.query.category === 'theme') {
+      await ensureNewYear2027ShopItem();
+    }
     const { category } = req.query;
     const filter = { isActive: true };
     if (category) filter.category = category;
@@ -997,6 +1047,7 @@ const getShopCatalog = async (req, res) => {
       const isChristmasTheme =
         item.value === 'christmas-ruby-frost' ||
         /christmas\s*ruby\s*frost/i.test(String(item.name || ''));
+      const isNY2027 = isNewYear2027ThemeItem(item);
 
       return {
         ...item,
@@ -1006,6 +1057,13 @@ const getShopCatalog = async (req, res) => {
               description: Date.now() <= CHRISTMAS_FREE_END_MS
                 ? 'FREE until Dec 25! (1,00,000 Coins after Dec 25) • Velvet crimson, pine emerald & snow shimmer.'
                 : 'Exclusive Mythic Christmas Edition (1,00,000 Coins) • Velvet crimson, pine emerald & snow shimmer.'
+            }
+          : {}),
+        ...(isNY2027
+          ? {
+              description: Date.now() <= NEW_YEAR_2027_FREE_END_MS
+                ? 'FREE until Jan 3! (1,00,000 Coins after Jan 3) • Midnight navy, royal purple, champagne fairy lights & interactive 3D 2027.'
+                : 'Exclusive Mythic New Year 2027 Edition (1,00,000 Coins) • Midnight navy, royal purple, champagne fairy lights & interactive 3D 2027.'
             }
           : {}),
         isUnlocked,
