@@ -71,13 +71,17 @@ const hashReviewer = (sessionId, userId) =>
 const computeStats = (reviews = []) => {
   const totalReviews = reviews.length;
   const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  const communicationDistribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  const understandingDistribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
   if (totalReviews === 0) {
     return {
       totalReviews: 0,
       avgRating: 0,
       avgCommunication: 0,
       avgUnderstanding: 0,
-      distribution
+      distribution,
+      communicationDistribution,
+      understandingDistribution
     };
   }
   let sum = 0;
@@ -90,12 +94,16 @@ const computeStats = (reviews = []) => {
     sum += score;
     distribution[score] = (distribution[score] || 0) + 1;
     if (Number.isFinite(Number(r.communication)) && Number(r.communication) >= 1) {
-      commSum += Math.min(5, Math.max(1, Math.round(Number(r.communication))));
+      const cScore = Math.min(5, Math.max(1, Math.round(Number(r.communication))));
+      commSum += cScore;
       commCount += 1;
+      communicationDistribution[cScore] = (communicationDistribution[cScore] || 0) + 1;
     }
     if (Number.isFinite(Number(r.understanding)) && Number(r.understanding) >= 1) {
-      undSum += Math.min(5, Math.max(1, Math.round(Number(r.understanding))));
+      const uScore = Math.min(5, Math.max(1, Math.round(Number(r.understanding))));
+      undSum += uScore;
       undCount += 1;
+      understandingDistribution[uScore] = (understandingDistribution[uScore] || 0) + 1;
     }
   }
   return {
@@ -103,14 +111,24 @@ const computeStats = (reviews = []) => {
     avgRating: Number((sum / totalReviews).toFixed(2)),
     avgCommunication: commCount > 0 ? Number((commSum / commCount).toFixed(2)) : 0,
     avgUnderstanding: undCount > 0 ? Number((undSum / undCount).toFixed(2)) : 0,
-    distribution
+    distribution,
+    communicationDistribution,
+    understandingDistribution
   };
 };
 
 // Strictly strips reviewer hashes & returns ONLY anonymous feedback payload
 const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
   const reviews = Array.isArray(doc.reviews) ? doc.reviews : [];
-  const { totalReviews, avgRating, avgCommunication, avgUnderstanding, distribution } = computeStats(reviews);
+  const {
+    totalReviews,
+    avgRating,
+    avgCommunication,
+    avgUnderstanding,
+    distribution,
+    communicationDistribution,
+    understandingDistribution
+  } = computeStats(reviews);
   const expiresAtDate = getSessionExpiresAt(doc);
   const nowMs = Date.now();
   const remainingMs = doc.status === 'open' ? Math.max(0, expiresAtDate.getTime() - nowMs) : 0;
@@ -136,6 +154,8 @@ const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
     avgCommunication,
     avgUnderstanding,
     distribution,
+    communicationDistribution,
+    understandingDistribution,
     alreadySubmitted: Boolean(alreadySubmitted),
     // Strictly anonymous reviews — zero student identity fields exist!
     reviews: reviews
