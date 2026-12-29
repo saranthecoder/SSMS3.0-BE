@@ -156,6 +156,30 @@ module.exports = (io) => {
         module.exports.publishCrossInstance('broadcast', '', 'user-online-status', { userId, isOnline: true });
       }
 
+      // Auto-join user's authorized batch rooms so live Class Timers, Demo Reviews, and batch events
+      // arrive in real time on EVERY page (not only when Batch Chat is open).
+      if (socket.userRole === 'student') {
+        Enrollment.find({ studentId: userId, status: 'approved' })
+          .select('batchId')
+          .lean()
+          .then((enrs) => {
+            for (const e of enrs) {
+              if (e?.batchId) socket.join(`batch_${String(e.batchId)}`);
+            }
+          })
+          .catch(() => {});
+      } else if (socket.userRole === 'mentor') {
+        Batch.find({ $or: [{ mentorId: userId }, { mentors: userId }] })
+          .select('_id')
+          .lean()
+          .then((batches) => {
+            for (const b of batches) {
+              if (b?._id) socket.join(`batch_${String(b._id)}`);
+            }
+          })
+          .catch(() => {});
+      }
+
       // Deliver pending direct messages to this newly connected user
       Message.updateMany(
         { recipientId: userId, deliveredTo: { $ne: userId } },

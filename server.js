@@ -72,7 +72,7 @@ app.use((req, res, next) => {
   }
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-user-id, x-request-id, X-Request-Id, Accept, Cookie, Origin, Access-Control-Allow-Origin');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-user-id, x-request-id, X-Request-Id, Accept, Cookie, Origin, Access-Control-Allow-Origin, Cache-Control, Pragma');
   res.setHeader('Access-Control-Expose-Headers', 'X-Request-Id, X-Total-Count');
 
   if (req.method === 'OPTIONS') {
