@@ -305,10 +305,18 @@ const stopClassTimer = async (req, res) => {
   }
 };
 
+const setNoCacheHeaders = (res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+};
+
 // @desc    List active & recent timers for Admin / Mentor control panel
 // @route   GET /api/class-timer/manage
 // @access  Private (Admin / Mentor)
 const getManagedTimers = async (req, res) => {
+  setNoCacheHeaders(res);
   try {
     let filter = {};
     if (req.user.role === 'mentor') {
@@ -338,6 +346,7 @@ const getManagedTimers = async (req, res) => {
 // @route   GET /api/class-timer/active
 // @access  Private
 const getActiveTimersForStudent = async (req, res) => {
+  setNoCacheHeaders(res);
   try {
     await autoCompleteExpiredTimers({});
 
@@ -369,7 +378,9 @@ const getActiveTimersForStudent = async (req, res) => {
       .limit(3)
       .lean();
 
-    const active = timers.map(formatTimerPayload).filter((t) => t.status === 'running' || t.status === 'paused');
+    const active = timers
+      .map(formatTimerPayload)
+      .filter((t) => t.status === 'paused' || (t.status === 'running' && t.remainingMs > 0));
 
     return res.json({
       serverNow: Date.now(),
