@@ -1767,10 +1767,73 @@ const reportTamperEvent = async (req, res) => {
       });
     }
 
+    // Protect MENTOR_EXCEPTION phones (e.g., Android 16/HyperOS devices that revoke overlay permission)
+    // from falsely pausing Check-In or flipping locked status while mentor exception is active!
+    if (
+      deposit.lockMode === (LOCK_MODE.MENTOR_EXCEPTION || 'MENTOR_EXCEPTION') &&
+      deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED
+    ) {
+      deposit.lastSync = now;
+      await deposit.save();
+
+      await writeDepositLog({
+        studentId: deposit.studentId,
+        mentorId: deposit.mentorId,
+        actorId: req.user._id,
+        actorRole: 'student',
+        deviceId: cleanDeviceId || deposit.deviceId,
+        action: 'KIOSK_TAMPER_IGNORED_EXCEPTION',
+        result: 'KEPT_EXCEPTION_ACTIVE',
+        details: `${normalizedReason}${details ? ` — ${details}` : ''}`
+      });
+
+      return res.status(200).json({
+        recorded: true,
+        ignoredForException: true,
+        keptLocked: Boolean(deposit.isKioskLocked),
+        tamperCount: deposit.tamperCount
+      });
+    }
+
+    // Respect the 45-second post-lock grace window so transient permission/state flicker right after locking
+    // never instantly pauses Check-In (matches heartbeat guard).
+    const depositAgeMs = deposit.depositTime ? (now.getTime() - new Date(deposit.depositTime).getTime()) : Infinity;
+    const inLockGraceWindow =
+      deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED &&
+      depositAgeMs >= 0 &&
+      depositAgeMs < 45000;
+    if (inLockGraceWindow) {
+      deposit.lastSync = now;
+      await deposit.save();
+
+      await writeDepositLog({
+        studentId: deposit.studentId,
+        mentorId: deposit.mentorId,
+        actorId: req.user._id,
+        actorRole: 'student',
+        deviceId: cleanDeviceId || deposit.deviceId,
+        action: 'KIOSK_TAMPER_DEFERRED_GRACE',
+        result: 'IN_LOCK_GRACE_WINDOW',
+        details: `${normalizedReason}${details ? ` — ${details}` : ''}`
+      });
+
+      return res.status(200).json({
+        recorded: true,
+        inGraceWindow: true,
+        keptLocked: Boolean(deposit.isKioskLocked),
+        tamperCount: deposit.tamperCount
+      });
+    }
+
     deposit.tamperCount = Number(deposit.tamperCount || 0) + 1;
     deposit.lastTamperAt = now;
     deposit.lastTamperReason = normalizedReason;
     deposit.isKioskLocked = false;
+    // Keep depositStatus strictly in sync with isKioskLocked so the panel never shows DEPOSITED + On Hold split state
+    if (deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED) {
+      deposit.depositStatus = DEPOSIT_STATUS.RELEASED;
+      deposit.releaseTime = now;
+    }
     deposit.lastSync = now;
     await deposit.save();
 
