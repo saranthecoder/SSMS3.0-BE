@@ -83,6 +83,11 @@ const demoReviewSessionSchema = new mongoose.Schema({
     default: 'open',
     index: true
   },
+  expiresAt: {
+    type: Date,
+    default: null,
+    index: true
+  },
   closedAt: {
     type: Date,
     default: null
@@ -119,6 +124,7 @@ const demoReviewSessionSchema = new mongoose.Schema({
 });
 
 demoReviewSessionSchema.index({ batchId: 1, status: 1, createdAt: -1 });
+demoReviewSessionSchema.index({ status: 1, expiresAt: 1 });
 demoReviewSessionSchema.index({ presenterId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('DemoReviewSession', demoReviewSessionSchema);

@@ -6,6 +6,59 @@ const Enrollment = require('../models/Enrollment');
 const User = require('../models/User');
 const { emitToBatch, emitToUser } = require('../sockets/socketHandlers');
 
+const DEMO_REVIEW_DURATION_MINUTES = 10;
+const DEMO_REVIEW_DURATION_MS = DEMO_REVIEW_DURATION_MINUTES * 60 * 1000;
+
+const getSessionExpiresAt = (doc) => {
+  if (doc?.expiresAt) return new Date(doc.expiresAt);
+  const createdMs = doc?.createdAt ? new Date(doc.createdAt).getTime() : Date.now();
+  return new Date(createdMs + DEMO_REVIEW_DURATION_MS);
+};
+
+const autoCloseExpiredSessions = async (extraFilter = {}) => {
+  try {
+    const now = new Date();
+    const legacyCutoff = new Date(now.getTime() - DEMO_REVIEW_DURATION_MS);
+    const expired = await DemoReviewSession.find({
+      ...extraFilter,
+      status: 'open',
+      $or: [
+        { expiresAt: { $ne: null, $lte: now } },
+        { expiresAt: null, createdAt: { $lte: legacyCutoff } }
+      ]
+    });
+    if (!expired.length) return 0;
+
+    for (const session of expired) {
+      const expiresAt = getSessionExpiresAt(session);
+      const { totalReviews, avgRating, avgCommunication, avgUnderstanding } = computeStats(session.reviews || []);
+      session.status = 'closed';
+      session.expiresAt = expiresAt;
+      session.closedAt = expiresAt;
+      session.totalReviews = totalReviews;
+      session.avgRating = avgRating;
+      session.avgCommunication = avgCommunication;
+      session.avgUnderstanding = avgUnderstanding;
+      await session.save();
+      try {
+        emitToBatch(String(session.batchId), 'demo-review:closed', {
+          _id: String(session._id),
+          batchId: String(session.batchId),
+          status: 'closed',
+          autoClosed: true,
+          totalReviews,
+          avgRating,
+          avgCommunication,
+          avgUnderstanding
+        });
+      } catch {}
+    }
+    return expired.length;
+  } catch {
+    return 0;
+  }
+};
+
 const getAnonSecret = () =>
   String(process.env.DEMO_REVIEW_SECRET || process.env.JWT_SECRET || 'ssms-demo-review-anon-key-2027');
 
@@ -58,6 +111,10 @@ const computeStats = (reviews = []) => {
 const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
   const reviews = Array.isArray(doc.reviews) ? doc.reviews : [];
   const { totalReviews, avgRating, avgCommunication, avgUnderstanding, distribution } = computeStats(reviews);
+  const expiresAtDate = getSessionExpiresAt(doc);
+  const nowMs = Date.now();
+  const remainingMs = doc.status === 'open' ? Math.max(0, expiresAtDate.getTime() - nowMs) : 0;
+  const isExpired = doc.status === 'open' && remainingMs <= 0;
   return {
     _id: String(doc._id),
     presenterId: String(doc.presenterId),
@@ -67,8 +124,12 @@ const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
     batchName: doc.batchName || '',
     topic: doc.topic || 'Student Demo Presentation',
     createdByName: doc.createdByName || 'Mentor',
-    status: doc.status || 'open',
-    closedAt: doc.closedAt || null,
+    status: isExpired ? 'closed' : (doc.status || 'open'),
+    durationMinutes: DEMO_REVIEW_DURATION_MINUTES,
+    expiresAt: expiresAtDate.toISOString(),
+    remainingMs,
+    isExpired,
+    closedAt: doc.closedAt || (isExpired ? expiresAtDate.toISOString() : null),
     createdAt: doc.createdAt,
     totalReviews,
     avgRating,
@@ -122,6 +183,7 @@ const createDemoReview = async (req, res) => {
     }
 
     const cleanTopic = String(topic || 'Student Demo Presentation').trim().slice(0, 140) || 'Student Demo Presentation';
+    const expiresAt = new Date(Date.now() + DEMO_REVIEW_DURATION_MS);
     const session = await DemoReviewSession.create({
       presenterId: presenter._id,
       presenterName: presenter.name || 'Student',
@@ -132,6 +194,7 @@ const createDemoReview = async (req, res) => {
       createdBy: req.user._id,
       createdByName: req.user.name || (req.user.role === 'admin' ? 'Admin' : 'Mentor'),
       status: 'open',
+      expiresAt,
       reviews: [],
       submittedReviewerHashes: [],
       totalReviews: 0,
@@ -149,7 +212,7 @@ const createDemoReview = async (req, res) => {
     return res.status(201).json({
       success: true,
       session: payload,
-      message: `Anonymous demo review sent live to ${batch.batchName || 'class'}!`
+      message: `Anonymous demo review sent live to ${batch.batchName || 'class'} for ${DEMO_REVIEW_DURATION_MINUTES} minutes!`
     });
   } catch (err) {
     return res.status(500).json({ message: err.message });
@@ -174,6 +237,8 @@ const getMentorDemoReviews = async (req, res) => {
       }).select('_id').lean();
       filter.batchId = { $in: mentorBatches.map((b) => b._id) };
     }
+
+    await autoCloseExpiredSessions(filter);
 
     const sessions = await DemoReviewSession.find(filter)
       .sort({ createdAt: -1 })
@@ -265,6 +330,8 @@ const getActiveDemoReviewsForStudent = async (req, res) => {
       return res.json({ sessions: [] });
     }
 
+    await autoCloseExpiredSessions({ batchId: { $in: batchIds } });
+
     const sessions = await DemoReviewSession.find({
       batchId: { $in: batchIds },
       status: 'open',
@@ -275,15 +342,17 @@ const getActiveDemoReviewsForStudent = async (req, res) => {
       .limit(10)
       .lean();
 
-    const list = sessions.map((s) => {
-      const reviewerHash = hashReviewer(s._id, req.user._id);
-      const alreadySubmitted = Array.isArray(s.submittedReviewerHashes)
-        ? s.submittedReviewerHashes.includes(reviewerHash)
-        : false;
-      const pub = formatPublicSession(s, { alreadySubmitted });
-      // Classmates don't see other classmates' individual suggestions while reviewing
-      return { ...pub, reviews: [] };
-    });
+    const list = sessions
+      .map((s) => {
+        const reviewerHash = hashReviewer(s._id, req.user._id);
+        const alreadySubmitted = Array.isArray(s.submittedReviewerHashes)
+          ? s.submittedReviewerHashes.includes(reviewerHash)
+          : false;
+        const pub = formatPublicSession(s, { alreadySubmitted });
+        // Classmates don't see other classmates' individual suggestions while reviewing
+        return { ...pub, reviews: [] };
+      })
+      .filter((s) => s.remainingMs > 0);
 
     return res.json({ sessions: list });
   } catch (err) {
@@ -320,6 +389,31 @@ const submitAnonymousDemoReview = async (req, res) => {
     if (!session) return res.status(404).json({ message: 'Demo review session not found.' });
     if (session.status !== 'open') {
       return res.status(400).json({ message: 'This demo review session is already closed.' });
+    }
+    const expiresAt = getSessionExpiresAt(session);
+    if (Date.now() >= expiresAt.getTime()) {
+      const { totalReviews, avgRating, avgCommunication, avgUnderstanding } = computeStats(session.reviews || []);
+      session.status = 'closed';
+      session.expiresAt = expiresAt;
+      session.closedAt = expiresAt;
+      session.totalReviews = totalReviews;
+      session.avgRating = avgRating;
+      session.avgCommunication = avgCommunication;
+      session.avgUnderstanding = avgUnderstanding;
+      await session.save();
+      try {
+        emitToBatch(String(session.batchId), 'demo-review:closed', {
+          _id: String(session._id),
+          batchId: String(session.batchId),
+          status: 'closed',
+          autoClosed: true,
+          totalReviews,
+          avgRating,
+          avgCommunication,
+          avgUnderstanding
+        });
+      } catch {}
+      return res.status(410).json({ message: 'This 10-minute demo review window has expired.' });
     }
     if (String(session.presenterId) === String(req.user._id)) {
       return res.status(403).json({ message: 'You cannot review your own demo presentation.' });
@@ -402,6 +496,7 @@ const submitAnonymousDemoReview = async (req, res) => {
 // @access  Private (Student)
 const getMyReceivedDemoReviews = async (req, res) => {
   try {
+    await autoCloseExpiredSessions({ presenterId: req.user._id });
     const sessions = await DemoReviewSession.find({ presenterId: req.user._id })
       .sort({ createdAt: -1 })
       .limit(100)
