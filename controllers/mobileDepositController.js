@@ -103,7 +103,17 @@ const writeDepositLog = async ({
   }
 };
 
+const STUDENT_CTX_CACHE_TTL_MS = 60 * 1000;
+const studentCtxCache = new Map();
+
 const resolveStudentBatchAndMentor = async (studentId) => {
+  const key = String(studentId || '');
+  const nowMs = Date.now();
+  const cached = studentCtxCache.get(key);
+  if (cached && nowMs - cached.ts < STUDENT_CTX_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
   const enrollments = await Enrollment.find({ studentId, status: 'approved' })
     .populate({
       path: 'batchId',
@@ -119,7 +129,7 @@ const resolveStudentBatchAndMentor = async (studentId) => {
     mentorDoc = await User.findById(batch.mentors[0]).select('name email phone').lean();
   }
 
-  return {
+  const data = {
     enrollment: active,
     batch,
     batchId: batch?._id || null,
@@ -134,6 +144,13 @@ const resolveStudentBatchAndMentor = async (studentId) => {
         }
       : null
   };
+
+  if (studentCtxCache.size >= 1500) {
+    const firstKey = studentCtxCache.keys().next().value;
+    if (firstKey) studentCtxCache.delete(firstKey);
+  }
+  studentCtxCache.set(key, { ts: nowMs, data });
+  return data;
 };
 
 const authorizeStaffForStudentDeposit = async (staffUser, studentId, existingDeposit = null) => {
@@ -200,18 +217,32 @@ const dispatchCommandToDevice = async ({ command, deposit }) => {
   return fcmRes;
 };
 
+const emitThrottleCache = new Map();
+const EMIT_THROTTLE_MS = 15 * 1000;
+
 const emitDashboardUpdate = ({ studentId, mentorId = null, action, depositStatus }) => {
   try {
+    const sid = String(studentId);
+    const key = `${sid}:${action || ''}:${depositStatus || ''}`;
+    const nowMs = Date.now();
+    const lastMs = emitThrottleCache.get(key) || 0;
+    if (nowMs - lastMs < EMIT_THROTTLE_MS) {
+      return;
+    }
+    if (emitThrottleCache.size >= 2000) {
+      const firstKey = emitThrottleCache.keys().next().value;
+      if (firstKey) emitThrottleCache.delete(firstKey);
+    }
+    emitThrottleCache.set(key, nowMs);
+
     const payload = {
-      studentId: String(studentId),
+      studentId: sid,
+      mentorId: mentorId ? String(mentorId) : null,
       action,
       depositStatus,
-      timestamp: new Date().toISOString()
+      timestamp: new Date(nowMs).toISOString()
     };
-    socketHandlers.emitToUser(String(studentId), 'mobile-deposit-updated', payload);
-    if (mentorId) {
-      socketHandlers.emitToUser(String(mentorId), 'mobile-deposit-updated', payload);
-    }
+    // Single broadcast avoids 3x duplicate socket deliveries (student + mentor + broadcast)
     socketHandlers.broadcast('mobile-deposit-updated', payload);
   } catch {}
 };
@@ -377,9 +408,12 @@ const syncStudentDevice = async (req, res) => {
       if (department) deposit.department = String(department).trim();
       if (Object.values(ENROLLMENT_STATUS).includes(deviceEnrollmentStatus)) {
         deposit.deviceEnrollmentStatus = deviceEnrollmentStatus;
-        deposit.lockMode = resolveLockModeFromEnrollment(deviceEnrollmentStatus);
+        // Preserve active MENTOR_EXCEPTION lock mode so phone heartbeats don't silently undo a mentor approval
+        if (deposit.lockMode !== 'MENTOR_EXCEPTION' || deposit.depositStatus !== DEPOSIT_STATUS.DEPOSITED) {
+          deposit.lockMode = resolveLockModeFromEnrollment(deviceEnrollmentStatus);
+        }
       }
-      if (typeof lockTaskActive === 'boolean') {
+      if (typeof lockTaskActive === 'boolean' && !(deposit.lockMode === 'MENTOR_EXCEPTION' && deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED)) {
         const wasLocked = Boolean(deposit.isKioskLocked);
         const nowLocked = lockTaskActive && isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus);
         deposit.isKioskLocked = nowLocked;
@@ -462,12 +496,20 @@ const syncStudentDevice = async (req, res) => {
           }
         }
 
-        // If a DEPOSITED phone reports unlocked without an Admin release, auto-pause Check-In immediately!
+        // Grace window: ignore transient lockTaskActive:false during the first 45s after a fresh lock
+        // while the Android overlay/accessibility guard finishes spinning up!
+        const depositAgeMs = deposit.depositTime ? (now.getTime() - new Date(deposit.depositTime).getTime()) : Infinity;
+        const inLockGraceWindow = depositAgeMs >= 0 && depositAgeMs < 45000;
+
+        // If a DEPOSITED phone reports unlocked without an Admin release (outside grace window), move to RELEASED & auto-pause Check-In!
         if (
           !nowLocked &&
+          !inLockGraceWindow &&
           deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED &&
           (wasLocked || lockTaskActive === false)
         ) {
+          deposit.depositStatus = DEPOSIT_STATUS.RELEASED;
+          deposit.releaseTime = now;
           deposit.tamperCount = Number(deposit.tamperCount || 0) + 1;
           deposit.lastTamperAt = now;
           deposit.lastTamperReason = 'PHONE_UNLOCKED_DURING_CLASS';
@@ -771,7 +813,8 @@ const getStudentDepositStatus = async (req, res) => {
 // @access  Private (Mentor/Admin)
 const getAllDeposits = async (req, res) => {
   try {
-    const { batchId, retryOffline } = req.query || {};
+    const { batchId, retryOffline, light } = req.query || {};
+    const isLight = String(light) === '1' || String(light) === 'true';
     const isAdmin = req.user.role === 'admin';
 
     let batchFilter = { status: { $in: ['Active', 'Upcoming'] } };
@@ -799,7 +842,7 @@ const getAllDeposits = async (req, res) => {
 
     const enrollments = scopedBatchIds.length > 0
       ? await Enrollment.find({ batchId: { $in: scopedBatchIds }, status: 'approved' })
-          .populate('studentId', 'name rollNumber barcodeId email profileImage')
+          .populate('studentId', isLight ? 'name rollNumber barcodeId email' : 'name rollNumber barcodeId email profileImage')
           .populate('batchId', 'batchName mentorId')
           .lean()
       : [];
@@ -815,27 +858,39 @@ const getAllDeposits = async (req, res) => {
     }
 
     const studentIds = Array.from(studentEnrollmentMap.values()).map(e => e.studentId._id);
-    if (studentIds.length > 0) {
-      await reconcileExpiredEmergencyUnlocks(new Date(), studentIds).catch(() => {});
-    }
+    const nowDate = new Date();
     const [deposits, activeCommands, recentLogs] = await Promise.all([
-      MobileDeposit.find({ studentId: { $in: studentIds } })
-        .populate('mentorId', 'name email')
-        .lean(),
-      MobileDepositCommand.find({
-        studentId: { $in: studentIds },
-        commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
-        expiresAt: { $gt: new Date() }
-      })
-        .sort({ createdAt: -1 })
-        .lean(),
-      MobileDepositLogs.find({ studentId: { $in: studentIds } })
-        .populate('studentId', 'name rollNumber')
-        .populate('actorId', 'name role')
-        .sort({ timestamp: -1 })
-        .limit(100)
-        .lean()
+      studentIds.length > 0
+        ? (isLight
+            ? MobileDeposit.find({ studentId: { $in: studentIds } }).lean()
+            : MobileDeposit.find({ studentId: { $in: studentIds } }).populate('mentorId', 'name email').lean())
+        : Promise.resolve([]),
+      studentIds.length > 0
+        ? MobileDepositCommand.find({
+            studentId: { $in: studentIds },
+            commandStatus: { $in: ACTIVE_COMMAND_STATUSES },
+            expiresAt: { $gt: nowDate }
+          })
+            .sort({ createdAt: -1 })
+            .lean()
+        : Promise.resolve([]),
+      (!isLight && studentIds.length > 0)
+        ? MobileDepositLogs.find({ studentId: { $in: studentIds } })
+            .populate('studentId', 'name rollNumber')
+            .populate('actorId', 'name role')
+            .sort({ timestamp: -1 })
+            .limit(100)
+            .lean()
+        : Promise.resolve([])
     ]);
+
+    // Only reconcile expired emergency unlocks when a scoped student actually has EMERGENCY_UNLOCKED status
+    const hasExpiredEmergency = deposits.some(
+      (d) => d.depositStatus === DEPOSIT_STATUS.EMERGENCY_UNLOCKED && d.emergencyUnlockUntil && new Date(d.emergencyUnlockUntil) <= nowDate
+    );
+    if (hasExpiredEmergency) {
+      reconcileExpiredEmergencyUnlocks(nowDate, studentIds).catch(() => {});
+    }
 
     if (String(retryOffline) === 'true' && activeCommands.length > 0) {
       const depByStudent = new Map(deposits.map(d => [normalizeIdStr(d.studentId), d]));
@@ -1039,6 +1094,7 @@ const issueCommandForStudent = async ({
     }
   } else {
     deposit.depositStatus = DEPOSIT_STATUS.PENDING_LOCK;
+    deposit.isKioskLocked = false;
     deposit.pendingSince = now;
     deposit.lastSync = now;
   }
@@ -1053,7 +1109,8 @@ const issueCommandForStudent = async ({
 
   const fcmRes = await dispatchCommandToDevice({ command, deposit });
 
-  await writeDepositLog({
+  // Non-blocking audit log write so scans & lock commands return immediately
+  writeDepositLog({
     studentId: deposit.studentId,
     mentorId: deposit.mentorId || actorUser._id,
     actorId: actorUser._id,
@@ -1065,7 +1122,7 @@ const issueCommandForStudent = async ({
     details: fcmRes.delivered
       ? `Dispatched via FCM (${fcmRes.messageId || 'ok'}) — awaiting device confirmation`
       : `Marked Pending (${fcmRes.reason || 'OFFLINE_PENDING'}) — will execute when device syncs`
-  });
+  }).catch(() => {});
 
   emitDashboardUpdate({
     studentId: deposit.studentId,
@@ -1943,7 +2000,10 @@ const scanBarcodeForCheckIn = async (req, res) => {
     }
     barcodeScanCache.set(String(student._id), nowMs);
 
-    const ctx = await resolveStudentBatchAndMentor(student._id);
+    const [ctx, deposit] = await Promise.all([
+      resolveStudentBatchAndMentor(student._id),
+      MobileDeposit.findOne({ studentId: student._id })
+    ]);
     if (requestedBatchId && ctx.batchId && String(ctx.batchId) !== requestedBatchId) {
       const enrolledInRequested = await Enrollment.findOne({
         studentId: student._id,
@@ -1971,12 +2031,12 @@ const scanBarcodeForCheckIn = async (req, res) => {
       });
     }
 
-    let deposit = await MobileDeposit.findOne({ studentId: student._id });
-    if (!deposit || !isSupportedKioskEnrollment(deposit.deviceEnrollmentStatus)) {
+    let depositDoc = deposit;
+    if (!depositDoc || !isSupportedKioskEnrollment(depositDoc.deviceEnrollmentStatus)) {
       const now = new Date();
       // Queue student in WAITING PHONE LOCK so mentor can click "Accept Exception" (or student scans Classroom QR)!
-      if (!deposit) {
-        deposit = await MobileDeposit.create({
+      if (!depositDoc) {
+        depositDoc = await MobileDeposit.create({
           studentId: student._id,
           deviceId: 'EXCEPTION_NO_APP',
           deviceModel: 'No App / Exception Pending',
@@ -1991,20 +2051,20 @@ const scanBarcodeForCheckIn = async (req, res) => {
           batchId: resolvedBatchId || null,
           batchNameSnapshot: ctx.batchName || ''
         });
-      } else if (!(deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED && deposit.lockMode === 'MENTOR_EXCEPTION' && deposit.isKioskLocked)) {
-        deposit.depositStatus = DEPOSIT_STATUS.PENDING_LOCK;
-        deposit.isKioskLocked = false;
-        deposit.pendingSince = now;
-        deposit.lastSync = now;
-        deposit.lastTamperReason = 'NO_APP_AWAITING_EXCEPTION';
-        if (resolvedBatchId) deposit.batchId = resolvedBatchId;
-        if (ctx.batchName) deposit.batchNameSnapshot = ctx.batchName;
-        await deposit.save();
+      } else if (!(depositDoc.depositStatus === DEPOSIT_STATUS.DEPOSITED && depositDoc.lockMode === 'MENTOR_EXCEPTION' && depositDoc.isKioskLocked)) {
+        depositDoc.depositStatus = DEPOSIT_STATUS.PENDING_LOCK;
+        depositDoc.isKioskLocked = false;
+        depositDoc.pendingSince = now;
+        depositDoc.lastSync = now;
+        depositDoc.lastTamperReason = 'NO_APP_AWAITING_EXCEPTION';
+        if (resolvedBatchId) depositDoc.batchId = resolvedBatchId;
+        if (ctx.batchName) depositDoc.batchNameSnapshot = ctx.batchName;
+        await depositDoc.save();
       } else {
         // Already accepted as Exception today -> ensure Check-In is active/resumed
         const syncRes = await resumeStudentCheckInForLock({
           studentId: student._id,
-          batchId: requestedBatchId || deposit.batchId || ctx.batchId,
+          batchId: requestedBatchId || depositDoc.batchId || ctx.batchId,
           actorUser: req.user,
           reason: 'Exception mobile re-scanned — On-Site Check-In active',
           autoStartTimer: true,
@@ -2014,8 +2074,8 @@ const scanBarcodeForCheckIn = async (req, res) => {
           status: 'LOCKED_ACTIVE',
           isException: true,
           student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
-          batchName: ctx.batchName || deposit.batchNameSnapshot || '',
-          depositStatus: deposit.depositStatus,
+          batchName: ctx.batchName || depositDoc.batchNameSnapshot || '',
+          depositStatus: depositDoc.depositStatus,
           isKioskLocked: true,
           autoStarted: Boolean(syncRes.autoStarted),
           resumed: Boolean(syncRes.resumed),
@@ -2071,10 +2131,10 @@ const scanBarcodeForCheckIn = async (req, res) => {
     }
 
     // If the phone is ALREADY confirmed locked (isKioskLocked === true), auto-start / resume Check-In immediately!
-    if (deposit.isKioskLocked && deposit.depositStatus === DEPOSIT_STATUS.DEPOSITED) {
+    if (depositDoc.isKioskLocked && depositDoc.depositStatus === DEPOSIT_STATUS.DEPOSITED) {
       const syncRes = await resumeStudentCheckInForLock({
         studentId: student._id,
-        batchId: requestedBatchId || deposit.batchId || ctx.batchId,
+        batchId: requestedBatchId || depositDoc.batchId || ctx.batchId,
         actorUser: req.user,
         reason: 'ID barcode scanned — phone already locked, Check-In active',
         autoStartTimer: true,
@@ -2084,8 +2144,8 @@ const scanBarcodeForCheckIn = async (req, res) => {
       return res.status(200).json({
         status: 'LOCKED_ACTIVE',
         student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
-        batchName: ctx.batchName || deposit.batchNameSnapshot || '',
-        depositStatus: deposit.depositStatus,
+        batchName: ctx.batchName || depositDoc.batchNameSnapshot || '',
+        depositStatus: depositDoc.depositStatus,
         isKioskLocked: true,
         autoStarted: Boolean(syncRes.autoStarted),
         resumed: Boolean(syncRes.resumed),
@@ -2111,7 +2171,7 @@ const scanBarcodeForCheckIn = async (req, res) => {
     return res.status(200).json({
       status: 'PENDING_LOCK',
       student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
-      batchName: ctx.batchName || deposit.batchNameSnapshot || '',
+      batchName: ctx.batchName || depositDoc.batchNameSnapshot || '',
       depositStatus: outcome.deposit.depositStatus,
       isKioskLocked: false,
       fcmDelivered: Boolean(outcome.fcmDelivered),
@@ -2311,7 +2371,8 @@ const approveExceptionCheckIn = async (req, res) => {
       now
     });
 
-    await writeDepositLog({
+    // Non-blocking audit log write so manual/exception check-in returns immediately
+    writeDepositLog({
       studentId: student._id,
       mentorId: deposit.mentorId || req.user._id,
       actorId: req.user._id,
@@ -2320,7 +2381,7 @@ const approveExceptionCheckIn = async (req, res) => {
       action: 'EXCEPTION_CHECKIN_APPROVED',
       result: 'APPROVED',
       details: `${reason} (autoStarted=${Boolean(syncRes.autoStarted)}, resumed=${Boolean(syncRes.resumed)})`
-    });
+    }).catch(() => {});
 
     emitDashboardUpdate({
       studentId: student._id,

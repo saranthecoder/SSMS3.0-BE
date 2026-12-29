@@ -462,11 +462,13 @@ const applyCheckInHoldToAttendance = (attendanceDoc, { reason = 'Mobile released
   if (attendanceDoc.isActive && attendanceDoc.lastCheckInTime) {
     const startMs = new Date(attendanceDoc.lastCheckInTime).getTime();
     elapsedSec = Number.isFinite(startMs) ? Math.max(0, Math.floor((nowMs - startMs) / 1000)) : 0;
-    attendanceDoc.onsiteDurationSeconds = Math.max(0, Number(attendanceDoc.onsiteDurationSeconds || 0)) + elapsedSec;
+    const prevOnsite = Math.max(0, Number(attendanceDoc.onsiteDurationSeconds || 0));
+    attendanceDoc.onsiteDurationSeconds = prevOnsite + elapsedSec;
     attendanceDoc.sessionDurationSeconds =
-      attendanceDoc.onsiteDurationSeconds + Math.max(0, Number(attendanceDoc.wfhDurationSeconds || 0));
+      Math.max(Number(attendanceDoc.sessionDurationSeconds || 0), attendanceDoc.onsiteDurationSeconds + Math.max(0, Number(attendanceDoc.wfhDurationSeconds || 0)));
     attendanceDoc.onsiteAllocated = true;
     attendanceDoc.isActive = false;
+    attendanceDoc.lastCheckInTime = new Date(nowMs);
     pausedActiveTimer = true;
   }
 
@@ -485,20 +487,25 @@ const applyCheckInHoldToAttendance = (attendanceDoc, { reason = 'Mobile released
 /**
  * Resumes a previously paused/held On-Site Attendance timer cleanly from its exact saved duration
  * once the student submits and re-confirms their mobile.
+ * IMPORTANT: Never resets lastCheckInTime if the timer is ALREADY actively running!
  */
 const resumeHeldAttendanceTimer = (attendanceDoc, { now = new Date() } = {}) => {
   if (!attendanceDoc || attendanceDoc.accessType === 'wfh') {
     return { resumed: false };
   }
   const nowDate = now instanceof Date ? now : new Date(now);
+  const wasAlreadyActive = Boolean(attendanceDoc.isActive);
   attendanceDoc.isOnHold = false;
   attendanceDoc.holdReason = '';
   attendanceDoc.holdStartedAt = null;
-  attendanceDoc.lastCheckInTime = nowDate;
+  attendanceDoc.onsiteDurationSeconds = Math.max(0, Number(attendanceDoc.onsiteDurationSeconds || 0));
+  if (!wasAlreadyActive || !attendanceDoc.lastCheckInTime) {
+    attendanceDoc.lastCheckInTime = nowDate;
+  }
   attendanceDoc.isActive = true;
   attendanceDoc.status = 'In Progress';
   return {
-    resumed: true,
+    resumed: !wasAlreadyActive,
     onsiteDurationSeconds: Number(attendanceDoc.onsiteDurationSeconds || 0),
     resumedAt: nowDate
   };

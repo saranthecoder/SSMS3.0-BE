@@ -1333,6 +1333,12 @@ const activeCountCache = createManagedCache('activeCountCache', {
   maxBytes: 512 * 1024
 });
 
+const clearActiveCountCache = () => {
+  try {
+    activeCountCache.clear();
+  } catch {}
+};
+
 // @desc    Get count of active students
 // @route   GET /api/attendance/active-count
 // @access  Private (Student/Admin/Mentor)
@@ -1402,12 +1408,15 @@ const getActiveCount = async (req, res) => {
       }
     }
 
-    let query = { isActive: true };
+    const todayStr = getISTDateStr();
+    const query = { dateStr: todayStr, isActive: true, isOnHold: { $ne: true } };
     if (studentIdsToFilter !== null) {
       query.studentId = { $in: studentIdsToFilter };
     }
 
-    const activeCount = await Attendance.countDocuments(query);
+    // Count UNIQUE students active today so duplicate rows or stale past sessions never inflate Online count
+    const uniqueActiveStudentIds = await Attendance.distinct('studentId', query);
+    const activeCount = uniqueActiveStudentIds.length;
     activeCountCache.set(cacheKey, { count: activeCount, timestamp: Date.now() });
     res.json({ activeCount });
   } catch (error) {
@@ -1761,6 +1770,7 @@ module.exports = {
   adminCheckOutAll,
   autoCheckOutStudent,
   getActiveCount,
+  clearActiveCountCache,
   getPublicAttendanceSummary,
   updateAttendanceRecord,
   processBatchAutoCheckouts,

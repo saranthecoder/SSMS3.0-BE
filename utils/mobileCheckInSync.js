@@ -14,6 +14,9 @@ const invalidateAnalyticsSafe = (studentId) => {
   try {
     require('../controllers/analyticsController').invalidateStudentAnalyticsCache(studentId);
   } catch {}
+  try {
+    require('../controllers/attendanceController').clearActiveCountCache?.();
+  } catch {}
 };
 
 const emitMobileCheckInSyncEvents = ({ studentId, batchId, dateStr, action, checkInOnHold }) => {
@@ -190,42 +193,93 @@ const resumeStudentCheckInForLock = async ({
   let timerResumed = false;
   let autoStarted = false;
   if (attDoc && attDoc.accessType !== 'wfh' && (rec?.checkInHoldWasActive || attDoc.isOnHold)) {
-    if (!attDoc.isActive && hasPriorTimerSession) {
+    if (!attDoc.isActive && (hasPriorTimerSession || autoStartTimer)) {
       const resObj = resumeHeldAttendanceTimer(attDoc, { now });
       timerResumed = Boolean(resObj.resumed);
+      if (!attDoc.checkInTime) attDoc.checkInTime = now;
+      attDoc.checkOutTime = undefined;
+      attDoc.onsiteAllocated = true;
+      attDoc.accessType = 'on-site';
     } else if (attDoc.isOnHold) {
       attDoc.isOnHold = false;
       attDoc.holdReason = '';
       attDoc.holdStartedAt = null;
+      if (autoStartTimer && !attDoc.isActive) {
+        attDoc.isActive = true;
+        attDoc.status = 'In Progress';
+        attDoc.lastCheckInTime = now;
+        attDoc.checkOutTime = undefined;
+        timerResumed = true;
+      }
     }
     await attDoc.save();
     invalidateAnalyticsSafe(studentId);
   } else if (autoStartTimer && resolvedBatchId) {
     if (!attDoc) {
-      attDoc = await Attendance.create({
-        studentId,
-        batchId: resolvedBatchId,
-        dateStr,
-        checkInTime: now,
-        lastCheckInTime: now,
-        accessType: 'on-site',
-        onsiteAllocated: true,
-        isActive: true,
-        isOnHold: false,
-        holdReason: '',
-        holdStartedAt: null
-      });
+      // Atomic upsert prevents duplicate (studentId, dateStr) Attendance rows across concurrent Render nodes
+      try {
+        attDoc = await Attendance.findOneAndUpdate(
+          { studentId, dateStr },
+          {
+            $setOnInsert: {
+              studentId,
+              dateStr,
+              checkInTime: now,
+              onsiteDurationSeconds: 0,
+              wfhDurationSeconds: 0
+            },
+            $set: {
+              lastCheckInTime: now,
+              accessType: 'on-site',
+              onsiteAllocated: true,
+              isActive: true,
+              isOnHold: false,
+              holdReason: '',
+              holdStartedAt: null,
+              status: 'In Progress'
+            },
+            $unset: { checkOutTime: '' }
+          },
+          { upsert: true, returnDocument: 'after' }
+        );
+      } catch (dupErr) {
+        if (dupErr?.code === 11000) {
+          attDoc = await Attendance.findOne({ studentId, dateStr });
+          if (attDoc && attDoc.accessType !== 'wfh' && !attDoc.isActive) {
+            attDoc.isActive = true;
+            attDoc.isOnHold = false;
+            attDoc.holdReason = '';
+            attDoc.holdStartedAt = null;
+            attDoc.status = 'In Progress';
+            attDoc.accessType = 'on-site';
+            attDoc.onsiteAllocated = true;
+            attDoc.lastCheckInTime = now;
+            attDoc.checkOutTime = undefined;
+            await attDoc.save();
+          }
+        } else {
+          throw dupErr;
+        }
+      }
       autoStarted = true;
       timerResumed = true;
       invalidateAnalyticsSafe(studentId);
-    } else if (attDoc.accessType !== 'wfh' && !attDoc.isActive) {
+    } else if (attDoc.accessType !== 'wfh' && (!attDoc.isActive || attDoc.isOnHold || attDoc.status !== 'In Progress')) {
+      const wasActive = Boolean(attDoc.isActive);
+      if (!attDoc.checkInTime) attDoc.checkInTime = now;
+      if (!wasActive || !attDoc.lastCheckInTime) {
+        attDoc.lastCheckInTime = now;
+      }
       attDoc.isActive = true;
       attDoc.isOnHold = false;
       attDoc.holdReason = '';
       attDoc.holdStartedAt = null;
-      attDoc.lastCheckInTime = now;
+      attDoc.accessType = 'on-site';
+      attDoc.onsiteAllocated = true;
+      attDoc.status = 'In Progress';
+      attDoc.checkOutTime = undefined;
       await attDoc.save();
-      timerResumed = true;
+      timerResumed = !wasActive;
       invalidateAnalyticsSafe(studentId);
     }
   }

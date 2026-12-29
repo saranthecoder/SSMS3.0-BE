@@ -56,19 +56,22 @@ const loadApprovedRoster = async (batchId, clusterId = 'all') => {
   }
   roster.sort((a, b) => (a.rollNumber || a.name).localeCompare(b.rollNumber || b.name));
 
-  // Keep ALL students who are present / checked in today (IST), even if already checked out
+  // Strictly include ONLY students who are actively checked in right now today (IST)
   if (roster.length === 0) return [];
   const todayStr = getTodayISTStr();
   const activeAtts = await Attendance.find({
     studentId: { $in: roster.map((r) => r.studentId) },
     dateStr: todayStr,
-    status: { $ne: 'absent' }
+    isActive: true,
+    isOnHold: { $ne: true },
+    isLeave: { $ne: true },
+    status: { $nin: ['Absent', 'absent', 'Leave', 'leave', 'Invalid'] }
   })
     .select('studentId')
     .lean();
 
-  const presentTodaySet = new Set(activeAtts.map((a) => String(a.studentId)));
-  return roster.filter((r) => presentTodaySet.has(r.studentId));
+  const checkedInSet = new Set(activeAtts.map((a) => String(a.studentId)));
+  return roster.filter((r) => checkedInSet.has(r.studentId));
 };
 
 const loadAllApprovedStudentIdsInBatch = async (batchId) => {
@@ -186,7 +189,7 @@ const openWheel = async (req, res) => {
     const scopeKey = makeScopeKey(batchId, clusterId);
     const fullRoster = await loadApprovedRoster(batchId, clusterId);
     if (fullRoster.length === 0) {
-      return res.status(400).json({ message: 'No students are marked present today for this batch/cluster.' });
+      return res.status(400).json({ message: 'No students are currently checked in today for this batch/cluster.' });
     }
 
     let state = await ClassWheelState.findOne({ scopeKey });
