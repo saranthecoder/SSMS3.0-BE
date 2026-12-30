@@ -100,6 +100,45 @@ const hashReviewer = (sessionId, userId) =>
     .update(`${String(sessionId)}:${String(userId)}`)
     .digest('hex');
 
+const getAnonCipherKey = () =>
+  crypto.createHash('sha256').update(`demo-like:${getAnonSecret()}`).digest();
+
+// AES-256-GCM encryption strictly for server-side Like attribution (never exposed to clients)
+const encryptReviewerId = (userId) => {
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', getAnonCipherKey(), iv);
+    const encrypted = Buffer.concat([cipher.update(String(userId), 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+  } catch {
+    return '';
+  }
+};
+
+const decryptReviewerToken = (token) => {
+  if (!token || typeof token !== 'string') return '';
+  try {
+    const parts = token.split(':');
+    if (parts.length !== 3) return '';
+    const [ivHex, tagHex, dataHex] = parts;
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      getAnonCipherKey(),
+      Buffer.from(ivHex, 'hex')
+    );
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataHex, 'hex')),
+      decipher.final()
+    ]);
+    const id = decrypted.toString('utf8');
+    return mongoose.Types.ObjectId.isValid(id) ? id : '';
+  } catch {
+    return '';
+  }
+};
+
 const computeStats = (reviews = []) => {
   const totalReviews = reviews.length;
   const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
@@ -200,6 +239,8 @@ const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
         understanding: Number(r.understanding) || 0,
         rating: Number(r.rating) || 0,
         suggestion: String(r.suggestion || '').trim(),
+        likedByPresenter: Boolean(r.likedByPresenter),
+        likedAt: r.likedAt || null,
         createdAt: r.createdAt
       }))
   };
@@ -493,6 +534,9 @@ const submitAnonymousDemoReview = async (req, res) => {
             understanding,
             rating,
             suggestion,
+            likedByPresenter: false,
+            likedAt: null,
+            reviewerToken: encryptReviewerId(req.user._id),
             createdAt: new Date()
           }
         }
@@ -545,39 +589,144 @@ const submitAnonymousDemoReview = async (req, res) => {
   }
 };
 
-// @desc    Get ALL anonymous demo reviews stored in the logged-in student's panel
+// @desc    Get ALL anonymous demo reviews stored in the logged-in student's panel + likes earned
 // @route   GET /api/demo-reviews/my-received
 // @access  Private (Student)
 const getMyReceivedDemoReviews = async (req, res) => {
+  setNoCacheHeaders(res);
   try {
     await autoCloseExpiredSessions({ presenterId: req.user._id });
-    const sessions = await DemoReviewSession.find({ presenterId: req.user._id })
-      .sort({ createdAt: -1 })
-      .limit(100)
-      .lean();
+    const [sessions, me] = await Promise.all([
+      DemoReviewSession.find({ presenterId: req.user._id })
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean(),
+      User.findById(req.user._id).select('demoReviewLikesCount').lean()
+    ]);
 
     const formatted = sessions.map((s) => formatPublicSession(s));
     const allRatings = [];
     const allComm = [];
     const allUnd = [];
+    let totalLikesGiven = 0;
     for (const s of formatted) {
       for (const r of s.reviews) {
         allRatings.push(r.rating);
         if (r.communication >= 1) allComm.push(r.communication);
         if (r.understanding >= 1) allUnd.push(r.understanding);
+        if (r.likedByPresenter) totalLikesGiven += 1;
       }
     }
     const avgOf = (arr) => (arr.length > 0 ? Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2)) : 0);
+    const likesEarned = Math.max(0, Number(me?.demoReviewLikesCount) || 0);
 
     return res.json({
+      likesEarned,
       summary: {
         totalDemos: formatted.length,
         totalReviews: allRatings.length,
         overallAvgRating: avgOf(allRatings),
         avgCommunication: avgOf(allComm),
-        avgUnderstanding: avgOf(allUnd)
+        avgUnderstanding: avgOf(allUnd),
+        totalLikesGiven,
+        likesEarned
       },
       sessions: formatted
+    });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+// @desc    Presenter toggles Like on an anonymous review — credits reviewer anonymously via encrypted token
+// @route   POST /api/demo-reviews/:id/reviews/:reviewId/toggle-like
+// @access  Private (Student presenter only)
+const toggleDemoReviewLike = async (req, res) => {
+  try {
+    const { id, reviewId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(reviewId)) {
+      return res.status(400).json({ message: 'Invalid session or review ID.' });
+    }
+
+    const session = await DemoReviewSession.findById(id)
+      .select('presenterId reviews._id reviews.likedByPresenter +reviews.reviewerToken')
+      .lean();
+
+    if (!session) {
+      return res.status(404).json({ message: 'Demo review session not found.' });
+    }
+    if (String(session.presenterId) !== String(req.user._id)) {
+      return res.status(403).json({ message: 'Only the presenter who received this review can like it.' });
+    }
+
+    const target = (session.reviews || []).find((r) => String(r._id) === String(reviewId));
+    if (!target) {
+      return res.status(404).json({ message: 'Review not found.' });
+    }
+
+    const wasLiked = Boolean(target.likedByPresenter);
+    const nextLiked = !wasLiked;
+    const nextLikedAt = nextLiked ? new Date() : null;
+
+    // Atomic state flip guards against double-click races
+    const updated = await DemoReviewSession.findOneAndUpdate(
+      {
+        _id: id,
+        presenterId: req.user._id,
+        reviews: {
+          $elemMatch: {
+            _id: reviewId,
+            likedByPresenter: wasLiked ? true : { $ne: true }
+          }
+        }
+      },
+      {
+        $set: {
+          'reviews.$.likedByPresenter': nextLiked,
+          'reviews.$.likedAt': nextLikedAt
+        }
+      },
+      { returnDocument: 'after' }
+    ).select('_id').lean();
+
+    if (!updated) {
+      return res.status(409).json({ message: 'Like status changed concurrently. Please refresh and try again.' });
+    }
+
+    // Decrypt reviewer ID strictly in memory — NEVER return or log it!
+    const reviewerId = decryptReviewerToken(target.reviewerToken);
+    let credited = false;
+    if (reviewerId) {
+      credited = true;
+      const delta = nextLiked ? 1 : -1;
+      const revUser = await User.findOneAndUpdate(
+        {
+          _id: reviewerId,
+          ...(delta < 0 ? { demoReviewLikesCount: { $gt: 0 } } : {})
+        },
+        { $inc: { demoReviewLikesCount: delta } },
+        { returnDocument: 'after', projection: 'demoReviewLikesCount' }
+      ).lean();
+
+      const freshCount = revUser
+        ? Math.max(0, Number(revUser.demoReviewLikesCount) || 0)
+        : 0;
+      const totalLikes = freshCount;
+      try {
+        emitToUser(reviewerId, 'demo-review:like-received', {
+          liked: nextLiked,
+          totalLikes
+        });
+      } catch {}
+    }
+
+    return res.json({
+      success: true,
+      sessionId: String(id),
+      reviewId: String(reviewId),
+      likedByPresenter: nextLiked,
+      likedAt: nextLikedAt,
+      credited
     });
   } catch (err) {
     return res.status(500).json({ message: err.message });
@@ -591,5 +740,6 @@ module.exports = {
   deleteDemoReview,
   getActiveDemoReviewsForStudent,
   submitAnonymousDemoReview,
-  getMyReceivedDemoReviews
+  getMyReceivedDemoReviews,
+  toggleDemoReviewLike
 };

@@ -27,6 +27,21 @@ const anonymousReviewSchema = new mongoose.Schema({
     trim: true,
     maxlength: 600
   },
+  likedByPresenter: {
+    type: Boolean,
+    default: false
+  },
+  likedAt: {
+    type: Date,
+    default: null
+  },
+  // AES-256-GCM encrypted reviewer ID (select: false — NEVER returned in any API/PDF/socket)
+  // Used strictly server-side so a presenter's Like can anonymously credit the reviewer's total likes count.
+  reviewerToken: {
+    type: String,
+    default: '',
+    select: false
+  },
   createdAt: {
     type: Date,
     default: Date.now

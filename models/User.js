@@ -168,6 +168,9 @@ const userSchema = new mongoose.Schema({
   activeWarningCount: { type: Number, default: 0 },
   totalWarningCount: { type: Number, default: 0 },
 
+  // ─── Anonymous Demo Peer Review Likes Earned ───
+  demoReviewLikesCount: { type: Number, default: 0 },
+
   isSuspended: { type: Boolean, default: false },
   suspendedUntil: { type: Date, default: null },
   suspensionReason: { type: String, default: '' },
