@@ -100,21 +100,27 @@ const broadcastToBatch = async (batchId, event, payload) => {
   }
 };
 
-const buildPublicPayload = (state, fullRosterCount = null) => ({
-  sessionId: state.sessionId || '',
-  batchId: String(state.batchId),
-  clusterId: state.clusterId || 'all',
-  batchName: state.batchName || '',
-  isOpen: Boolean(state.isOpen),
-  hostId: state.hostId ? String(state.hostId) : '',
-  hostName: state.hostName || 'Host',
-  students: state.currentStudents || [],
-  totalInBatch: fullRosterCount !== null ? fullRosterCount : (state.currentStudents?.length || 0) + (state.selectedStudentIds?.length || 0),
-  selectedCount: state.selectedStudentIds?.length || 0,
-  recentWinners: (state.recentWinners || []).slice(0, 30),
-  lastSpin: state.lastSpin?.spinId ? state.lastSpin : null,
-  serverNow: Date.now()
-});
+const buildPublicPayload = (state, fullRosterCount = null) => {
+  const hostDurationMs = Number(state.lastSpin?.durationMs) || 5500;
+  const studentExtraMs = Number(state.lastSpin?.studentExtraDurationMs) || 2000;
+  return {
+    sessionId: state.sessionId || '',
+    batchId: String(state.batchId),
+    clusterId: state.clusterId || 'all',
+    batchName: state.batchName || '',
+    isOpen: Boolean(state.isOpen),
+    hostId: state.hostId ? String(state.hostId) : '',
+    hostName: state.hostName || 'Host',
+    students: state.currentStudents || [],
+    totalInBatch: fullRosterCount !== null ? fullRosterCount : (state.currentStudents?.length || 0) + (state.selectedStudentIds?.length || 0),
+    selectedCount: state.selectedStudentIds?.length || 0,
+    recentWinners: (state.recentWinners || []).slice(0, 30),
+    lastSpin: state.lastSpin?.spinId
+      ? { ...state.lastSpin, durationMs: hostDurationMs, studentExtraDurationMs: studentExtraMs }
+      : null,
+    serverNow: Date.now()
+  };
+};
 
 // @desc    Get active open class spin wheel for logged-in student (restores overlay on refresh)
 // @route   GET /api/class-wheel/active
@@ -326,6 +332,7 @@ const spinClassWheel = async (req, res) => {
       targetRotation,
       spinStartedAt,
       durationMs: safeDuration,
+      studentExtraDurationMs: 2000,
       students: remaining,
       nextRemainingStudents: nextRemaining,
       totalInBatch: fullRoster.length,
@@ -334,8 +341,15 @@ const spinClassWheel = async (req, res) => {
       serverNow: Date.now()
     };
 
-    await broadcastToBatch(batchId, 'class-wheel:spin', payload);
-    return res.json({ success: true, ...payload });
+    // Respond to the Mentor/Admin FIRST so the host wheel starts & reveals before students
+    res.json({ success: true, ...payload });
+    setImmediate(() => {
+      broadcastToBatch(batchId, 'class-wheel:spin', {
+        ...payload,
+        serverNow: Date.now()
+      }).catch(() => {});
+    });
+    return undefined;
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
