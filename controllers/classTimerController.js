@@ -2,7 +2,7 @@ const mongoose = require('mongoose');
 const ClassTimer = require('../models/ClassTimer');
 const Batch = require('../models/Batch');
 const Enrollment = require('../models/Enrollment');
-const { emitToBatch, emitToAll } = require('../sockets/socketHandlers');
+const { emitToBatch, emitToAll, emitToUsers } = require('../sockets/socketHandlers');
 
 const formatTimerPayload = (doc) => {
   const nowMs = Date.now();
@@ -37,7 +37,30 @@ const emitTimerEvent = (timerDoc, eventName, payload) => {
     if (timerDoc.scope === 'all' || !timerDoc.batchId) {
       emitToAll(eventName, payload);
     } else {
-      emitToBatch(String(timerDoc.batchId), eventName, payload);
+      const bId = String(timerDoc.batchId);
+      emitToBatch(bId, eventName, payload);
+      // Safety net: also deliver directly to approved batch students & batch mentors
+      // so sockets still joining batch_<id> rooms (or on pre-room-join nodes) NEVER miss a popup.
+      Promise.all([
+        Enrollment.find({ batchId: timerDoc.batchId, status: 'approved' }).select('studentId').lean(),
+        Batch.findById(timerDoc.batchId).select('mentorId mentors').lean()
+      ])
+        .then(([enrs, batch]) => {
+          const ids = new Set();
+          for (const e of enrs || []) {
+            if (e?.studentId) ids.add(String(e.studentId));
+          }
+          if (batch?.mentorId) ids.add(String(batch.mentorId));
+          if (Array.isArray(batch?.mentors)) {
+            for (const m of batch.mentors) {
+              if (m) ids.add(String(m));
+            }
+          }
+          if (ids.size > 0) {
+            emitToUsers(Array.from(ids), eventName, payload);
+          }
+        })
+        .catch(() => {});
     }
   } catch {}
 };

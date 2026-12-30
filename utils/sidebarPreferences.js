@@ -4,6 +4,9 @@ const MAX_LABEL_LEN = 50;
 const MAX_SECTION_LEN = 40;
 const MAX_SECTIONS = 20;
 
+const isValidSidebarPath = (p) =>
+  typeof p === 'string' && (p.startsWith('/') || /^#[a-zA-Z0-9_-]+$/.test(p));
+
 const normalizePathList = (arr, limit = MAX_ARRAY_ITEMS) => {
   if (!Array.isArray(arr)) return [];
   const seen = new Set();
@@ -11,7 +14,7 @@ const normalizePathList = (arr, limit = MAX_ARRAY_ITEMS) => {
   for (const item of arr) {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim().slice(0, MAX_PATH_LEN);
-    if (!trimmed.startsWith('/')) continue;
+    if (!isValidSidebarPath(trimmed)) continue;
     if (seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
@@ -41,7 +44,7 @@ const sanitizeSidebarPreferences = (raw) => {
       if (typeof key !== 'string' || typeof val !== 'string') continue;
       const cleanPath = key.trim().slice(0, MAX_PATH_LEN);
       const cleanLabel = val.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_LEN);
-      if (!cleanPath.startsWith('/') || !cleanLabel) continue;
+      if (!isValidSidebarPath(cleanPath) || !cleanLabel) continue;
       customLabels[cleanPath] = cleanLabel;
       labelCount += 1;
     }
@@ -82,7 +85,7 @@ const sanitizeSidebarPreferences = (raw) => {
       if (typeof pathKey !== 'string' || typeof secKey !== 'string') continue;
       const cleanPath = pathKey.trim().slice(0, MAX_PATH_LEN);
       const cleanSec = secKey.trim().slice(0, MAX_SECTION_LEN);
-      if (!cleanPath.startsWith('/') || !cleanSec) continue;
+      if (!isValidSidebarPath(cleanPath) || !cleanSec) continue;
       sectionAssignments[cleanPath] = cleanSec;
       assignCount += 1;
     }

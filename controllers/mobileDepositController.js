@@ -2468,6 +2468,78 @@ const approveExceptionCheckIn = async (req, res) => {
   }
 };
 
+// @desc    Remove a student from WAITING PHONE LOCK queue so they can scan & try again
+// @route   POST /api/mobile-deposit/cancel-pending/:studentId
+// @access  Private (Mentor/Admin)
+const cancelPendingLock = async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (!studentId || !mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ message: 'Valid studentId is required.' });
+    }
+
+    const deposit = await MobileDeposit.findOne({ studentId });
+    if (!deposit) {
+      return res.status(404).json({ message: 'No waiting lock record found for this student.' });
+    }
+    if (deposit.depositStatus !== DEPOSIT_STATUS.PENDING_LOCK) {
+      return res.status(400).json({
+        message: 'Student is not currently waiting for phone lock.'
+      });
+    }
+
+    const now = new Date();
+    // Cancel any queued/sent LOCK commands for this student so old commands don't fire later
+    await MobileDepositCommand.updateMany(
+      {
+        studentId: deposit.studentId,
+        commandType: COMMAND_TYPE.LOCK,
+        commandStatus: { $in: ACTIVE_COMMAND_STATUSES }
+      },
+      {
+        $set: {
+          commandStatus: COMMAND_STATUS.CANCELLED || 'CANCELLED',
+          acknowledgedAt: now,
+          acknowledgementResult: 'REMOVED_BY_MENTOR'
+        }
+      }
+    ).catch(() => {});
+
+    deposit.depositStatus = DEPOSIT_STATUS.NOT_DEPOSITED;
+    deposit.isKioskLocked = false;
+    deposit.pendingSince = null;
+    deposit.updatedAt = now;
+    await deposit.save();
+
+    writeDepositLog({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId || req.user._id,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      deviceId: deposit.deviceId || '',
+      action: 'PENDING_LOCK_REMOVED',
+      result: 'READY_TO_RESCAN',
+      details: `Removed from Waiting Phone Lock queue by ${req.user.name || req.user.role} — ready to scan & try again`
+    });
+
+    emitDashboardUpdate({
+      studentId: deposit.studentId,
+      mentorId: deposit.mentorId || req.user._id,
+      action: 'PENDING_LOCK_REMOVED',
+      depositStatus: deposit.depositStatus
+    });
+
+    return res.status(200).json({
+      success: true,
+      studentId: String(deposit.studentId),
+      depositStatus: deposit.depositStatus,
+      message: 'Removed from Waiting Phone Lock — student can scan and try again.'
+    });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getStudentMobileContext,
   syncStudentDevice,
@@ -2485,6 +2557,7 @@ module.exports = {
   reportTamperEvent,
   scanBarcodeForCheckIn,
   approveExceptionCheckIn,
+  cancelPendingLock,
   linkStudentBarcode,
   getBarcodeStudents,
   unlinkStudentBarcode,

@@ -17,6 +17,7 @@ const {
   reportTamperEvent,
   scanBarcodeForCheckIn,
   approveExceptionCheckIn,
+  cancelPendingLock,
   linkStudentBarcode,
   getBarcodeStudents,
   unlinkStudentBarcode
@@ -42,6 +43,7 @@ router.post('/unlock-offline-pin', protect, unlockViaOfflinePin);
 router.post('/tamper', protect, reportTamperEvent);
 router.post('/barcode-scan', protect, mentorOrAdmin, scanBarcodeForCheckIn);
 router.post('/exception-checkin', protect, mentorOrAdmin, approveExceptionCheckIn);
+router.post('/cancel-pending/:studentId', protect, mentorOrAdmin, cancelPendingLock);
 router.post('/link-barcode', protect, mentorOrAdmin, linkStudentBarcode);
 router.get('/barcode-students', protect, mentorOrAdmin, getBarcodeStudents);
 router.delete('/link-barcode/:studentId', protect, mentorOrAdmin, unlinkStudentBarcode);

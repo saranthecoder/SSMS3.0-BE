@@ -9,6 +9,13 @@ const { emitToBatch, emitToUsers } = require('../sockets/socketHandlers');
 
 const getTodayISTStr = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
+const setNoCacheHeaders = (res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+};
+
 const makeScopeKey = (batchId, clusterId = 'all') => {
   const c = clusterId && clusterId !== 'all' ? String(clusterId) : 'all';
   return `${String(batchId)}_${c}`;
@@ -105,13 +112,15 @@ const buildPublicPayload = (state, fullRosterCount = null) => ({
   totalInBatch: fullRosterCount !== null ? fullRosterCount : (state.currentStudents?.length || 0) + (state.selectedStudentIds?.length || 0),
   selectedCount: state.selectedStudentIds?.length || 0,
   recentWinners: (state.recentWinners || []).slice(0, 30),
-  lastSpin: state.lastSpin?.spinId ? state.lastSpin : null
+  lastSpin: state.lastSpin?.spinId ? state.lastSpin : null,
+  serverNow: Date.now()
 });
 
 // @desc    Get active open class spin wheel for logged-in student (restores overlay on refresh)
 // @route   GET /api/class-wheel/active
 // @access  Private (Student/Any)
 const getActiveWheelForStudent = async (req, res) => {
+  setNoCacheHeaders(res);
   try {
     const enrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
       .select('batchId')
@@ -142,6 +151,7 @@ const getActiveWheelForStudent = async (req, res) => {
 // @route   GET /api/class-wheel/state/:batchId
 // @access  Private (Admin/Mentor)
 const getWheelState = async (req, res) => {
+  setNoCacheHeaders(res);
   try {
     const { batchId } = req.params;
     const clusterId = req.query.clusterId || 'all';
@@ -320,7 +330,8 @@ const spinClassWheel = async (req, res) => {
       nextRemainingStudents: nextRemaining,
       totalInBatch: fullRoster.length,
       selectedCount: state.selectedStudentIds.length,
-      recentWinners: state.recentWinners.slice(0, 30)
+      recentWinners: state.recentWinners.slice(0, 30),
+      serverNow: Date.now()
     };
 
     await broadcastToBatch(batchId, 'class-wheel:spin', payload);

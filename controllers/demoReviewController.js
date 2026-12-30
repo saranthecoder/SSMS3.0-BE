@@ -4,7 +4,39 @@ const DemoReviewSession = require('../models/DemoReviewSession');
 const Batch = require('../models/Batch');
 const Enrollment = require('../models/Enrollment');
 const User = require('../models/User');
-const { emitToBatch, emitToUser } = require('../sockets/socketHandlers');
+const { emitToBatch, emitToUser, emitToUsers } = require('../sockets/socketHandlers');
+
+const setNoCacheHeaders = (res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+};
+
+const emitDemoReviewToBatch = (batchId, eventName, payload, excludeUserId = null) => {
+  const bId = String(batchId || '');
+  if (!bId) return;
+  try {
+    emitToBatch(bId, eventName, payload);
+    Enrollment.find({ batchId, status: 'approved' })
+      .select('studentId')
+      .lean()
+      .then((enrs) => {
+        const exclude = excludeUserId ? String(excludeUserId) : '';
+        const ids = Array.from(
+          new Set(
+            (enrs || [])
+              .map((e) => (e?.studentId ? String(e.studentId) : ''))
+              .filter((id) => id && id !== exclude)
+          )
+        );
+        if (ids.length > 0) {
+          emitToUsers(ids, eventName, payload);
+        }
+      })
+      .catch(() => {});
+  } catch {}
+};
 
 const DEMO_REVIEW_DURATION_MINUTES = 10;
 const DEMO_REVIEW_DURATION_MS = DEMO_REVIEW_DURATION_MINUTES * 60 * 1000;
@@ -41,7 +73,7 @@ const autoCloseExpiredSessions = async (extraFilter = {}) => {
       session.avgUnderstanding = avgUnderstanding;
       await session.save();
       try {
-        emitToBatch(String(session.batchId), 'demo-review:closed', {
+        emitDemoReviewToBatch(session.batchId, 'demo-review:closed', {
           _id: String(session._id),
           batchId: String(session.batchId),
           status: 'closed',
@@ -146,6 +178,7 @@ const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
     durationMinutes: DEMO_REVIEW_DURATION_MINUTES,
     expiresAt: expiresAtDate.toISOString(),
     remainingMs,
+    serverNow: nowMs,
     isExpired,
     closedAt: doc.closedAt || (isExpired ? expiresAtDate.toISOString() : null),
     createdAt: doc.createdAt,
@@ -222,12 +255,15 @@ const createDemoReview = async (req, res) => {
     });
 
     const payload = formatPublicSession(session);
-    try {
-      emitToBatch(String(batch._id), 'demo-review:opened', {
+    emitDemoReviewToBatch(
+      batch._id,
+      'demo-review:opened',
+      {
         ...payload,
         reviews: [] // Don't broadcast individual suggestions on open
-      });
-    } catch {}
+      },
+      presenter._id
+    );
 
     return res.status(201).json({
       success: true,
@@ -243,6 +279,7 @@ const createDemoReview = async (req, res) => {
 // @route   GET /api/demo-reviews/mentor
 // @access  Private (Mentor/Admin)
 const getMentorDemoReviews = async (req, res) => {
+  setNoCacheHeaders(res);
   try {
     const { batchId } = req.query || {};
     let filter = {};
@@ -295,17 +332,15 @@ const closeDemoReview = async (req, res) => {
     await session.save();
 
     const payload = formatPublicSession(session);
-    try {
-      emitToBatch(String(session.batchId), 'demo-review:closed', {
-        _id: String(session._id),
-        batchId: String(session.batchId),
-        status: 'closed',
-        totalReviews,
-        avgRating,
-        avgCommunication,
-        avgUnderstanding
-      });
-    } catch {}
+    emitDemoReviewToBatch(session.batchId, 'demo-review:closed', {
+      _id: String(session._id),
+      batchId: String(session.batchId),
+      status: 'closed',
+      totalReviews,
+      avgRating,
+      avgCommunication,
+      avgUnderstanding
+    });
 
     return res.json({ success: true, session: payload });
   } catch (err) {
@@ -324,13 +359,11 @@ const deleteDemoReview = async (req, res) => {
     }
     const deleted = await DemoReviewSession.findByIdAndDelete(id).lean();
     if (!deleted) return res.status(404).json({ message: 'Demo review session not found.' });
-    try {
-      emitToBatch(String(deleted.batchId), 'demo-review:closed', {
-        _id: String(deleted._id),
-        batchId: String(deleted.batchId),
-        status: 'closed'
-      });
-    } catch {}
+    emitDemoReviewToBatch(deleted.batchId, 'demo-review:closed', {
+      _id: String(deleted._id),
+      batchId: String(deleted.batchId),
+      status: 'closed'
+    });
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ message: err.message });
@@ -341,13 +374,14 @@ const deleteDemoReview = async (req, res) => {
 // @route   GET /api/demo-reviews/active
 // @access  Private (Student)
 const getActiveDemoReviewsForStudent = async (req, res) => {
+  setNoCacheHeaders(res);
   try {
     const enrollments = await Enrollment.find({ studentId: req.user._id, status: 'approved' })
       .select('batchId')
       .lean();
     const batchIds = enrollments.map((e) => e.batchId).filter(Boolean);
     if (batchIds.length === 0) {
-      return res.json({ sessions: [] });
+      return res.json({ serverNow: Date.now(), sessions: [] });
     }
 
     await autoCloseExpiredSessions({ batchId: { $in: batchIds } });
@@ -374,7 +408,7 @@ const getActiveDemoReviewsForStudent = async (req, res) => {
       })
       .filter((s) => s.remainingMs > 0);
 
-    return res.json({ sessions: list });
+    return res.json({ serverNow: Date.now(), sessions: list });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
@@ -422,7 +456,7 @@ const submitAnonymousDemoReview = async (req, res) => {
       session.avgUnderstanding = avgUnderstanding;
       await session.save();
       try {
-        emitToBatch(String(session.batchId), 'demo-review:closed', {
+        emitDemoReviewToBatch(session.batchId, 'demo-review:closed', {
           _id: String(session._id),
           batchId: String(session.batchId),
           status: 'closed',
