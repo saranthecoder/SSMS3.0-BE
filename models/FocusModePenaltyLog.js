@@ -86,6 +86,21 @@ const focusModePenaltyLogSchema = new mongoose.Schema({
   refundedByName: {
     type: String,
     default: ''
+  },
+  confidenceLevel: {
+    type: String,
+    enum: ['high', 'low', 'unknown'],
+    default: 'unknown'
+  },
+  evidence: {
+    isHidden: { type: Boolean, default: null },
+    isFullscreen: { type: Boolean, default: null },
+    hasFocus: { type: Boolean, default: null },
+    routePath: { type: String, default: '' },
+    triggerSource: { type: String, default: '' },
+    durationOutsideMs: { type: Number, default: 0 },
+    strikeInIncident: { type: Number, default: 0 },
+    userAgentShort: { type: String, default: '' }
   }
 }, {
   timestamps: true

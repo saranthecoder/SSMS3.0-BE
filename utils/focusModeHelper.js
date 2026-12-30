@@ -124,10 +124,53 @@ const hasActiveStudentCheckIn = async ({
  * Applies immediate/recurring 10% SaRu AI Focus Mode coin penalty and automatically raises
  * a 50% SaRu AI Warning Card every 5th daily full-screen exit.
  */
+const classifyFocusConfidence = ({ violationType = 'exit', isHidden = null, isFullscreen = null } = {}) => {
+  if (isHidden === true || isFullscreen === false || violationType === 'tab_switch' || violationType === 'exit') {
+    return 'high';
+  }
+  if (isHidden === false && isFullscreen === true) {
+    return 'low';
+  }
+  return 'unknown';
+};
+
+const sanitizeFocusEvidence = (raw = {}) => {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      isHidden: null,
+      isFullscreen: null,
+      hasFocus: null,
+      routePath: '',
+      triggerSource: '',
+      durationOutsideMs: 0,
+      strikeInIncident: 0,
+      userAgentShort: ''
+    };
+  }
+  const toBoolOrNull = (v) => (typeof v === 'boolean' ? v : null);
+  const cleanStr = (v, maxLen) => (v ? String(v).trim().slice(0, maxLen) : '');
+  const toPosInt = (v, maxVal) => {
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.min(maxVal, n);
+  };
+  return {
+    isHidden: toBoolOrNull(raw.isHidden),
+    isFullscreen: toBoolOrNull(raw.isFullscreen),
+    hasFocus: toBoolOrNull(raw.hasFocus),
+    routePath: cleanStr(raw.routePath, 120),
+    triggerSource: cleanStr(raw.triggerSource, 32),
+    durationOutsideMs: toPosInt(raw.durationOutsideMs, 3600000),
+    strikeInIncident: toPosInt(raw.strikeInIncident, 10),
+    userAgentShort: cleanStr(raw.userAgentShort, 64)
+  };
+};
+
 const processFocusModeViolation = async ({
   studentId,
   batchId,
   violationType = 'exit',
+  evidence = null,
   now = new Date(),
   deps = {}
 }) => {
@@ -287,6 +330,13 @@ const processFocusModeViolation = async ({
     ? warningCardResult.penalty.coinsAfter
     : penalty.coinsAfter;
 
+  const cleanEvidence = sanitizeFocusEvidence(evidence);
+  const confidenceLevel = classifyFocusConfidence({
+    violationType: safeType,
+    isHidden: cleanEvidence.isHidden,
+    isFullscreen: cleanEvidence.isFullscreen
+  });
+
   const logEntry = await LogModel.create({
     batchId: batch._id,
     studentId: student._id,
@@ -302,7 +352,9 @@ const processFocusModeViolation = async ({
     warningCardTriggered: Boolean(warningCardResult),
     warningCardId: warningCardResult?.warningCard?._id || null,
     issuedByName: 'SaRu AI',
-    reason: reasonLabel
+    reason: reasonLabel,
+    confidenceLevel,
+    evidence: cleanEvidence
   });
 
   try {
@@ -332,6 +384,8 @@ const processFocusModeViolation = async ({
     warningCardNumber: warningCardResult?.nextActiveWarnings || null,
     triggeredBlock: Boolean(warningCardResult?.triggeredBlock),
     issuedByName: 'SaRu AI',
+    confidenceLevel,
+    evidence: cleanEvidence,
     dateStr,
     timestamp: now
   };
@@ -357,6 +411,8 @@ const processFocusModeViolation = async ({
     focusModeEnabled: true,
     violationType: safeType,
     reason: reasonLabel,
+    confidenceLevel,
+    evidence: cleanEvidence,
     dateStr,
     dailyExitCount,
     warningThreshold: FOCUS_MODE_WARNING_THRESHOLD,
@@ -741,6 +797,8 @@ module.exports = {
   shouldCooldownSkipFocusPenalty,
   hasActiveStudentCheckIn,
   resolveEffectiveFocusForStudent,
+  classifyFocusConfidence,
+  sanitizeFocusEvidence,
   processFocusModeViolation,
   buildBatchFocusMonitorRoster,
   refundStudentFocusPenaltiesForDate

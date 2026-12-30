@@ -1021,7 +1021,8 @@ const recordFocusModePenalty = async (req, res) => {
     const result = await processFocusModeViolation({
       studentId: req.user._id,
       batchId: req.params.id,
-      violationType: req.body?.violationType || 'exit'
+      violationType: req.body?.violationType || 'exit',
+      evidence: req.body?.evidence || null
     });
     res.json(result);
   } catch (error) {
