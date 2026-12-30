@@ -902,7 +902,7 @@ const getMyAttendance = async (req, res) => {
 const getAttendanceSummary = async (req, res) => {
   try {
 
-    const { batchId, clusterId } = req.query;
+    const { batchId, clusterId, dateStr, startDate, endDate } = req.query;
     const Enrollment = require('../models/Enrollment');
     const Batch = require('../models/Batch');
     require('../models/Cluster');
@@ -910,6 +910,7 @@ const getAttendanceSummary = async (req, res) => {
     let query = {};
     let batchStartDate = null;
     let scopedEnrollments = [];
+    let mentorBatchIds = null;
 
     if (batchId && batchId !== 'all') {
       const enrollFilter = { batchId, status: 'approved' };
@@ -918,14 +919,16 @@ const getAttendanceSummary = async (req, res) => {
       } else if (clusterId && clusterId !== 'all') {
         enrollFilter.clusterId = (clusterId === 'unassigned' || clusterId === 'batch') ? null : clusterId;
       }
-      scopedEnrollments = await Enrollment.find(enrollFilter)
-        .populate('clusterId', 'name color isDeleted')
-        .select('studentId clusterId clusterNameSnapshot')
-        .lean();
+      const [enrs, batch] = await Promise.all([
+        Enrollment.find(enrollFilter)
+          .populate('clusterId', 'name color isDeleted')
+          .select('studentId clusterId clusterNameSnapshot')
+          .lean(),
+        Batch.findById(batchId).select('startDate').lean()
+      ]);
+      scopedEnrollments = enrs;
       const studentIds = scopedEnrollments.map(e => e.studentId);
       query = { studentId: { $in: studentIds } };
-
-      const batch = await Batch.findById(batchId).lean();
       if (batch && batch.startDate) {
         batchStartDate = batch.startDate;
       }
@@ -933,7 +936,7 @@ const getAttendanceSummary = async (req, res) => {
       const mentorBatches = await Batch.find({
         $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]
       }).select('_id startDate').lean();
-      const mentorBatchIds = mentorBatches.map(b => b._id);
+      mentorBatchIds = mentorBatches.map(b => b._id);
 
       const enrollFilter = { batchId: { $in: mentorBatchIds }, status: 'approved' };
       if (clusterId && clusterId !== 'all') {
@@ -947,9 +950,33 @@ const getAttendanceSummary = async (req, res) => {
       query = { studentId: { $in: studentIds } };
     }
 
-    if (batchStartDate) {
+    // Apply narrow date filter when provided (e.g. Day view passes ?dateStr=YYYY-MM-DD → 100x smaller scan!)
+    const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+    if (dateStr && dateRegex.test(String(dateStr))) {
+      query.dateStr = String(dateStr);
+    } else if (startDate || endDate) {
+      const range = {};
+      if (batchStartDate) {
+        range.$gte = new Date(batchStartDate).toISOString().split('T')[0];
+      }
+      if (startDate && dateRegex.test(String(startDate))) {
+        const s = String(startDate);
+        range.$gte = range.$gte && range.$gte > s ? range.$gte : s;
+      }
+      if (endDate && dateRegex.test(String(endDate))) {
+        range.$lte = String(endDate);
+      }
+      if (Object.keys(range).length > 0) {
+        query.dateStr = range;
+      }
+    } else if (batchStartDate) {
       const batchStartStr = new Date(batchStartDate).toISOString().split('T')[0];
       query.dateStr = { $gte: batchStartStr };
+    }
+
+    // Fast path: empty student list needs zero DB round-trips
+    if (Array.isArray(query.studentId?.$in) && query.studentId.$in.length === 0) {
+      return res.json([]);
     }
 
     const logs = await Attendance.find(query)
@@ -957,6 +984,10 @@ const getAttendanceSummary = async (req, res) => {
       .populate('studentId', 'name email rollNumber')
       .sort({ dateStr: -1, createdAt: -1 })
       .lean();
+
+    if (logs.length === 0) {
+      return res.json([]);
+    }
 
     const currentClusterByStudent = new Map();
     scopedEnrollments.forEach(enr => {
@@ -972,6 +1003,8 @@ const getAttendanceSummary = async (req, res) => {
     const wlQuery = {};
     if (batchId && batchId !== 'all') {
       wlQuery.batchId = batchId;
+    } else if (Array.isArray(mentorBatchIds)) {
+      wlQuery.batchId = { $in: mentorBatchIds };
     } else if (req.user.role === 'mentor') {
       const mentorBatches = await Batch.find({
         $or: [{ mentorId: req.user._id }, { mentors: req.user._id }]

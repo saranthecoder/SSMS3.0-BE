@@ -12,6 +12,7 @@ const {
   reviewDisciplinaryAppeal,
   previewAbsenceCheck,
   triggerAbsenceCheck,
+  blockStudentPanel,
   unblockStudentsBulk,
   previewWarningPoolDistribution,
   distributeWarningPool
@@ -33,6 +34,7 @@ router.post('/warning-pool/distribute', protect, mentorOrAdmin, distributeWarnin
 router.put('/appeals/:id/review', protect, mentorOrAdmin, reviewDisciplinaryAppeal);
 router.post('/audit-absences/preview', protect, mentorOrAdmin, previewAbsenceCheck);
 router.post('/run-absence-check', protect, mentorOrAdmin, triggerAbsenceCheck);
+router.post('/block-student', protect, mentorOrAdmin, blockStudentPanel);
 router.post('/unblock-students', protect, mentorOrAdmin, unblockStudentsBulk);
 
 module.exports = router;

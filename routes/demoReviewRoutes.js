@@ -8,7 +8,8 @@ const {
   getActiveDemoReviewsForStudent,
   submitAnonymousDemoReview,
   getMyReceivedDemoReviews,
-  toggleDemoReviewLike
+  toggleDemoReviewLike,
+  reportDemoReview
 } = require('../controllers/demoReviewController');
 const { protect, mentorOrAdmin } = require('../middleware/authMiddleware');
 
@@ -17,6 +18,7 @@ router.get('/active', protect, getActiveDemoReviewsForStudent);
 router.get('/my-received', protect, getMyReceivedDemoReviews);
 router.post('/:id/submit', protect, submitAnonymousDemoReview);
 router.post('/:id/reviews/:reviewId/toggle-like', protect, toggleDemoReviewLike);
+router.post('/:id/reviews/:reviewId/report', protect, reportDemoReview);
 
 // Mentor / Admin endpoints (aggregate + strictly anonymous)
 router.post('/', protect, mentorOrAdmin, createDemoReview);

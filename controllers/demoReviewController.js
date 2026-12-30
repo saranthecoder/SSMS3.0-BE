@@ -188,8 +188,10 @@ const computeStats = (reviews = []) => {
   };
 };
 
-// Strictly strips reviewer hashes & returns ONLY anonymous feedback payload
-const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
+// Strictly strips reviewer hashes/tokens & returns ONLY anonymous feedback payload.
+// When reportedReviewerMap is passed (Mentor/Admin GET /mentor ONLY), identity is attached
+// SOLELY for reviews flagged with reportedByPresenter === true.
+const formatPublicSession = (doc, { alreadySubmitted = false, reportedReviewerMap = null } = {}) => {
   const reviews = Array.isArray(doc.reviews) ? doc.reviews : [];
   const {
     totalReviews,
@@ -241,6 +243,17 @@ const formatPublicSession = (doc, { alreadySubmitted = false } = {}) => {
         suggestion: String(r.suggestion || '').trim(),
         likedByPresenter: Boolean(r.likedByPresenter),
         likedAt: r.likedAt || null,
+        reportedByPresenter: Boolean(r.reportedByPresenter),
+        reportedAt: r.reportedAt || null,
+        reportReason: String(r.reportReason || '').trim(),
+        ...(reportedReviewerMap && r.reportedByPresenter
+          ? (() => {
+              const info = reportedReviewerMap.get(String(r._id || ''));
+              return info
+                ? { reportedReviewer: info, reportedReviewerUnavailable: false }
+                : { reportedReviewer: null, reportedReviewerUnavailable: true };
+            })()
+          : {}),
         createdAt: r.createdAt
       }))
   };
@@ -339,12 +352,47 @@ const getMentorDemoReviews = async (req, res) => {
     await autoCloseExpiredSessions(filter);
 
     const sessions = await DemoReviewSession.find(filter)
+      .select('+reviews.reviewerToken')
       .sort({ createdAt: -1 })
       .limit(80)
       .lean();
 
+    // Decrypt reviewer identity STRICTLY for reviews flagged as reportedByPresenter
+    const reportedTokenByReviewId = new Map();
+    const reviewerIdsToFetch = new Set();
+    for (const s of sessions) {
+      for (const r of s.reviews || []) {
+        if (!r?.reportedByPresenter) continue;
+        const rid = decryptReviewerToken(r.reviewerToken);
+        if (rid) {
+          reportedTokenByReviewId.set(String(r._id), rid);
+          reviewerIdsToFetch.add(rid);
+        }
+      }
+    }
+
+    const userMap = new Map();
+    if (reviewerIdsToFetch.size > 0) {
+      const reviewers = await User.find({ _id: { $in: Array.from(reviewerIdsToFetch) } })
+        .select('name rollNumber email')
+        .lean();
+      for (const u of reviewers) {
+        userMap.set(String(u._id), {
+          name: u.name || 'Student',
+          rollNumber: u.rollNumber || '',
+          email: u.email || ''
+        });
+      }
+    }
+
+    const reportedReviewerMap = new Map();
+    for (const [revId, uId] of reportedTokenByReviewId.entries()) {
+      const info = userMap.get(uId);
+      if (info) reportedReviewerMap.set(revId, info);
+    }
+
     return res.json({
-      sessions: sessions.map((s) => formatPublicSession(s))
+      sessions: sessions.map((s) => formatPublicSession(s, { reportedReviewerMap }))
     });
   } catch (err) {
     return res.status(500).json({ message: err.message });
@@ -693,6 +741,18 @@ const toggleDemoReviewLike = async (req, res) => {
       return res.status(409).json({ message: 'Like status changed concurrently. Please refresh and try again.' });
     }
 
+    // Notify Mentor/Admin view in real time (zero reviewer identity!)
+    try {
+      const fullBatch = await DemoReviewSession.findById(id).select('batchId').lean();
+      if (fullBatch?.batchId) {
+        emitToBatch(String(fullBatch.batchId), 'demo-review:updated', {
+          _id: String(id),
+          reviewId: String(reviewId),
+          likedByPresenter: nextLiked
+        });
+      }
+    } catch {}
+
     // Decrypt reviewer ID strictly in memory — NEVER return or log it!
     const reviewerId = decryptReviewerToken(target.reviewerToken);
     let credited = false;
@@ -733,6 +793,85 @@ const toggleDemoReviewLike = async (req, res) => {
   }
 };
 
+// @desc    Presenter reports an inappropriate/abusive anonymous review to Mentor/Admin.
+//          Reviewer identity is NEVER returned to the presenter — only Mentor/Admin sees it.
+// @route   POST /api/demo-reviews/:id/reviews/:reviewId/report
+// @access  Private (Student presenter only)
+const reportDemoReview = async (req, res) => {
+  try {
+    const { id, reviewId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(reviewId)) {
+      return res.status(400).json({ message: 'Invalid session or review ID.' });
+    }
+    const cleanReason = String(req.body?.reason || '').trim().slice(0, 300) || 'Inappropriate or abusive review comment';
+
+    const session = await DemoReviewSession.findById(id)
+      .select('presenterId batchId reviews._id reviews.reportedByPresenter')
+      .lean();
+    if (!session) {
+      return res.status(404).json({ message: 'Demo review session not found.' });
+    }
+    if (String(session.presenterId) !== String(req.user._id)) {
+      return res.status(403).json({ message: 'Only the presenter who received this review can report it.' });
+    }
+
+    const target = (session.reviews || []).find((r) => String(r._id) === String(reviewId));
+    if (!target) {
+      return res.status(404).json({ message: 'Review not found.' });
+    }
+    if (target.reportedByPresenter) {
+      return res.status(409).json({ message: 'This review has already been reported to your Mentor/Admin.' });
+    }
+
+    const now = new Date();
+    const updated = await DemoReviewSession.findOneAndUpdate(
+      {
+        _id: id,
+        presenterId: req.user._id,
+        reviews: {
+          $elemMatch: {
+            _id: reviewId,
+            reportedByPresenter: { $ne: true }
+          }
+        }
+      },
+      {
+        $set: {
+          'reviews.$.reportedByPresenter': true,
+          'reviews.$.reportedAt': now,
+          'reviews.$.reportReason': cleanReason
+        }
+      },
+      { returnDocument: 'after' }
+    ).select('_id batchId').lean();
+
+    if (!updated) {
+      return res.status(409).json({ message: 'This review has already been reported.' });
+    }
+
+    // Notify Mentor/Admin panel in real time (zero reviewer identity over socket!)
+    try {
+      emitToBatch(String(updated.batchId), 'demo-review:updated', {
+        _id: String(id),
+        reviewId: String(reviewId),
+        reportedByPresenter: true
+      });
+    } catch {}
+
+    return res.json({
+      success: true,
+      sessionId: String(id),
+      reviewId: String(reviewId),
+      reportedByPresenter: true,
+      reportedAt: now,
+      reportReason: cleanReason,
+      message: 'Review reported to your Mentor/Admin for action.'
+    });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
 module.exports = {
   createDemoReview,
   getMentorDemoReviews,
@@ -741,5 +880,6 @@ module.exports = {
   getActiveDemoReviewsForStudent,
   submitAnonymousDemoReview,
   getMyReceivedDemoReviews,
-  toggleDemoReviewLike
+  toggleDemoReviewLike,
+  reportDemoReview
 };

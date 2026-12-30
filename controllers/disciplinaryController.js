@@ -924,7 +924,10 @@ const reviewDisciplinaryAppeal = async (req, res) => {
       student.blockedForDateStr = '';
       student.blockedAt = null;
       student.blockedBy = null;
-      student.activeWarningCount = 0;
+      // Preserve active Warning Cards when resolving a pure manual panel hold or absence block
+      if (appeal.blockType === 'warning_limit') {
+        student.activeWarningCount = 0;
+      }
       student.tempAccessDateStr = '';
       student.tempAccessWithoutCheckIn = false;
       student.tempAccessReason = '';
@@ -932,10 +935,12 @@ const reviewDisciplinaryAppeal = async (req, res) => {
       student.tempAccessGrantedAt = null;
       await student.save();
 
-      await WarningCard.updateMany(
-        { studentId: student._id, status: 'active' },
-        { status: 'resolved', resolvedAt: new Date(), resolvedByLetterId: appeal._id }
-      );
+      if (appeal.blockType === 'warning_limit') {
+        await WarningCard.updateMany(
+          { studentId: student._id, status: 'active' },
+          { status: 'resolved', resolvedAt: new Date(), resolvedByLetterId: appeal._id }
+        );
+      }
 
       try {
         await StudentAccessLog.create({
@@ -1296,6 +1301,156 @@ const triggerAbsenceCheck = async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Manually block a student's panel (remains blocked until student submits a letter & mentor approves it)
+// @route   POST /api/disciplinary/block-student
+// @access  Private (Mentor / Admin)
+const blockStudentPanel = async (req, res) => {
+  try {
+    const { studentId, reason } = req.body || {};
+    if (!studentId) {
+      return res.status(400).json({ message: 'Please select a student to block.' });
+    }
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) {
+      return res.status(400).json({ message: 'Please enter a reason for blocking the student panel.' });
+    }
+
+    const student = await User.findById(studentId);
+    if (!student || student.role !== 'student') {
+      return res.status(404).json({ message: 'Student account not found.' });
+    }
+    if (student.isBlocked) {
+      return res.status(400).json({ message: `${student.name}'s panel is already blocked.` });
+    }
+
+    const batchInfo = await resolveStudentBatchInfo(student._id, req.body?.batchId || null);
+    if (req.user.role === 'mentor' && batchInfo.batchDoc && !isBatchMentorOrAdmin(req.user, batchInfo.batchDoc)) {
+      return res.status(403).json({ message: 'Not authorized to block students outside your assigned batches.' });
+    }
+
+    const callerName = req.user.name || (req.user.role === 'admin' ? 'Administrator' : 'Mentor');
+    const now = new Date();
+    const BLOCK_PENALTY_PERCENT = 90;
+    const penalty = calculateWarningCoinPenalty(student.coins, BLOCK_PENALTY_PERCENT);
+
+    student.coins = penalty.coinsAfter;
+    student.isBlocked = true;
+    student.blockType = 'manual';
+    student.blockReason = cleanReason;
+    student.blockedForDateStr = '';
+    student.blockedAt = now;
+    student.blockedBy = req.user._id;
+    student.tempAccessDateStr = '';
+    student.tempAccessWithoutCheckIn = false;
+    student.tempAccessReason = '';
+    student.tempAccessGrantedBy = null;
+    student.tempAccessGrantedAt = null;
+    if (!Array.isArray(student.rewardHistory)) {
+      student.rewardHistory = [];
+    }
+    student.rewardHistory.push({
+      type: 'warning_penalty',
+      amount: -penalty.coinsDeducted,
+      reason: `Panel Block Penalty (${BLOCK_PENALTY_PERCENT}%): ${cleanReason}`,
+      date: now
+    });
+    if (student.rewardHistory.length > 100) {
+      student.rewardHistory = student.rewardHistory.slice(-100);
+    }
+    await student.save();
+
+    // Deposit deducted 90% coins to Mentor's SR Bank Treasury
+    if (penalty.coinsDeducted > 0) {
+      try {
+        const { depositCoinsToMentorAccount } = require('../utils/bankHelper');
+        await depositCoinsToMentorAccount({
+          studentUser: student,
+          mentorId: batchInfo.batchDoc?.mentorId || req.user._id || null,
+          batchId: batchInfo.batchId || null,
+          amount: penalty.coinsDeducted,
+          studentCategory: 'warning_penalty',
+          mentorCategory: 'warning_penalty',
+          studentDescription: `Panel Block Penalty (${BLOCK_PENALTY_PERCENT}% by ${callerName}): ${cleanReason}`,
+          mentorDescription: `Panel Block Penalty (${BLOCK_PENALTY_PERCENT}%) collected from ${student.name}${student.rollNumber ? ` (${student.rollNumber})` : ''}`,
+          recordStudentDebit: true
+        });
+      } catch (depErr) {
+        console.warn('[Disciplinary] Manual block mentor deposit warning:', depErr.message);
+      }
+    }
+
+    invalidateUserCache(student._id);
+    try {
+      const { invalidateStudentAnalyticsCache, invalidateLeaderboardCache } = require('./analyticsController');
+      invalidateStudentAnalyticsCache(student._id);
+      if (batchInfo.batchId) invalidateLeaderboardCache(batchInfo.batchId);
+    } catch {}
+
+    // Log audit entry
+    try {
+      await StudentAccessLog.create({
+        studentId: student._id,
+        studentName: student.name,
+        studentRollNumber: student.rollNumber || '',
+        studentEmail: student.email || '',
+        batchId: batchInfo.batchId || null,
+        batchName: batchInfo.batchName || '',
+        action: 'block',
+        reason: `${cleanReason} (Blocked manually by ${callerName}, -${BLOCK_PENALTY_PERCENT}%: -${penalty.coinsDeducted} Coins — submit explanation letter to reopen)`,
+        coinsDeducted: penalty.coinsDeducted,
+        performedBy: req.user._id,
+        performedByName: callerName,
+        performedByRole: req.user.role === 'admin' ? 'admin' : 'mentor'
+      });
+    } catch (logErr) {
+      console.warn('StudentAccessLog block write error:', logErr.message);
+    }
+
+    // Immediately notify student so their panel locks and asks for an unlock letter
+    try {
+      const socketHandlers = require('../sockets/socketHandlers');
+      socketHandlers.emitToUser(student._id.toString(), 'account-access-blocked', {
+        studentId: student._id,
+        blockType: 'manual',
+        reason: cleanReason,
+        penaltyPercent: BLOCK_PENALTY_PERCENT,
+        coinsBefore: penalty.coinsBefore,
+        coinsDeducted: penalty.coinsDeducted,
+        coinsAfter: penalty.coinsAfter,
+        by: callerName,
+        message: `Your panel was blocked by ${callerName}: ${cleanReason}. ${BLOCK_PENALTY_PERCENT}% coins (-${penalty.coinsDeducted}) deducted. Please submit an explanation letter to request access again.`,
+        timestamp: now
+      });
+      if (batchInfo.batchId) {
+        socketHandlers.emitToBatch(batchInfo.batchId.toString(), 'disciplinary-updated', {
+          studentId: student._id,
+          action: 'block',
+          blockType: 'manual',
+          coinsDeducted: penalty.coinsDeducted
+        });
+      }
+    } catch {}
+
+    return res.json({
+      success: true,
+      message: `${student.name}'s panel is now blocked (-${BLOCK_PENALTY_PERCENT}%: -${penalty.coinsDeducted.toLocaleString()} Coins) until they submit an explanation letter and you approve it.`,
+      penalty,
+      student: {
+        _id: student._id,
+        name: student.name,
+        rollNumber: student.rollNumber,
+        isBlocked: true,
+        blockType: 'manual',
+        blockReason: cleanReason,
+        blockedAt: now,
+        coins: penalty.coinsAfter
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
   }
 };
 
@@ -1721,6 +1876,7 @@ module.exports = {
   reviewDisciplinaryAppeal,
   previewAbsenceCheck,
   triggerAbsenceCheck,
+  blockStudentPanel,
   unblockStudentsBulk,
   runPreviousDayAbsenceBlockJob,
   previewWarningPoolDistribution,
