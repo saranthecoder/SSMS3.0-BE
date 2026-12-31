@@ -2027,7 +2027,7 @@ const scanBarcodeForCheckIn = async (req, res) => {
         { email: rawBarcode.toLowerCase() }
       ]
     })
-      .select('name rollNumber barcodeId email profileImage')
+      .select('name rollNumber barcodeId email profileImage isBlocked blockType blockReason')
       .lean();
 
     if (!student) {
@@ -2040,7 +2040,7 @@ const scanBarcodeForCheckIn = async (req, res) => {
           { email: new RegExp(`^${escaped}$`, 'i') }
         ]
       })
-        .select('name rollNumber barcodeId email profileImage')
+        .select('name rollNumber barcodeId email profileImage isBlocked blockType blockReason')
         .lean();
     }
 
@@ -2049,6 +2049,18 @@ const scanBarcodeForCheckIn = async (req, res) => {
         status: 'NOT_FOUND',
         barcode: rawBarcode,
         message: `Barcode "${rawBarcode}" is not linked to a student yet. Select the student below once to link it permanently.`
+      });
+    }
+
+    // Refuse ID card check-in & mobile lock for students whose panel is currently blocked
+    if (student.isBlocked) {
+      const reasonSuffix = student.blockReason ? ` — Reason: ${student.blockReason}` : '';
+      return res.status(403).json({
+        status: 'PANEL_BLOCKED',
+        student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+        blockType: student.blockType || 'manual',
+        blockReason: student.blockReason || '',
+        message: `⛔ Check-In Denied: ${student.name}${student.rollNumber ? ` (${student.rollNumber})` : ''}'s panel is BLOCKED${reasonSuffix}. Approve their unlock letter first.`
       });
     }
 
@@ -2353,10 +2365,21 @@ const approveExceptionCheckIn = async (req, res) => {
     }
 
     const student = await User.findOne({ _id: studentId, role: 'student' })
-      .select('_id name rollNumber email')
+      .select('_id name rollNumber email isBlocked blockType blockReason')
       .lean();
     if (!student) {
       return res.status(404).json({ message: 'Student not found.' });
+    }
+
+    if (student.isBlocked) {
+      const reasonSuffix = student.blockReason ? ` — Reason: ${student.blockReason}` : '';
+      return res.status(403).json({
+        status: 'PANEL_BLOCKED',
+        student: { _id: student._id, name: student.name, rollNumber: student.rollNumber || '' },
+        blockType: student.blockType || 'manual',
+        blockReason: student.blockReason || '',
+        message: `⛔ Check-In Denied: ${student.name}${student.rollNumber ? ` (${student.rollNumber})` : ''}'s panel is BLOCKED${reasonSuffix}. Approve their unlock letter first.`
+      });
     }
 
     const ctx = await resolveStudentBatchAndMentor(student._id);

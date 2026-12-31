@@ -32,13 +32,41 @@ const pickFirst = (lookup, aliases = []) => {
   return '';
 };
 
+const stripWrappingQuotes = (val = '') => {
+  const s = String(val ?? '').trim();
+  if (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+  ) {
+    const q = s[0];
+    const inner = s.slice(1, -1);
+    if (!inner.includes(q)) return inner;
+  }
+  return val;
+};
+
+// Converts CSV-mangled multi-string inputs like `listen,"silent"` or `"hello","world"` into clean `listen\nsilent`
+const normalizeQuotedMultiStringInput = (val = '') => {
+  const s = String(val ?? '').trim();
+  if (!s || s.includes('[') || s.includes(']') || s.includes('\n')) return val;
+  const m = s.match(/^("[^"]*"|[^",]+),("[^"]*"|[^",]+)$/);
+  if (m && (m[1].startsWith('"') || m[2].startsWith('"'))) {
+    return `${stripWrappingQuotes(m[1])}\n${stripWrappingQuotes(m[2])}`;
+  }
+  return val;
+};
+
 const unescapeNewlines = (val = '') =>
-  String(val)
-    .replace(/\\r\\n/g, '\n')
-    .replace(/\\n/g, '\n')
-    .replace(/\\t/g, '\t')
-    .replace(/\r\n/g, '\n')
-    .trimEnd();
+  stripWrappingQuotes(
+    String(val)
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '\t')
+      .replace(/\r\n/g, '\n')
+      .trimEnd()
+  );
+
+const cleanImportedInput = (val = '') => normalizeQuotedMultiStringInput(unescapeNewlines(val));
 
 /**
  * Parse test case strings from either JSON array or delimited `input => expected ;; input2 => expected2`.
@@ -54,7 +82,7 @@ const parseTestCaseString = (raw, { defaultSample = true } = {}) => {
         return parsed
           .filter((item) => item && typeof item === 'object')
           .map((item) => ({
-            input: unescapeNewlines(item.input ?? item.stdin ?? ''),
+            input: cleanImportedInput(item.input ?? item.stdin ?? ''),
             expectedOutput: unescapeNewlines(item.expectedOutput ?? item.output ?? item.expected ?? ''),
             isSample: item.isSample !== undefined ? Boolean(item.isSample) : defaultSample,
             explanation: String(item.explanation || '').trim(),
@@ -81,7 +109,7 @@ const parseTestCaseString = (raw, { defaultSample = true } = {}) => {
       }
     }
     if (sepIdx === -1) continue;
-    const input = unescapeNewlines(block.slice(0, sepIdx).trim());
+    const input = cleanImportedInput(block.slice(0, sepIdx).trim());
     const expectedOutput = unescapeNewlines(block.slice(sepIdx + sepLen).trim());
     if (expectedOutput === '' && input === '') continue;
     cases.push({
@@ -227,7 +255,7 @@ const parseCodingQuestionsFromRows = (rawRows = []) => {
       if (sOut !== '' || sIn !== '') {
         const isGeneric = !pickFirst(lookup, [`sampleoutput${i}`, `sampleout${i}`]);
         testCases.push({
-          input: unescapeNewlines(sIn),
+          input: cleanImportedInput(sIn),
           expectedOutput: unescapeNewlines(sOut),
           isSample: isGeneric ? i <= 2 : true,
           explanation: '',
@@ -238,7 +266,7 @@ const parseCodingQuestionsFromRows = (rawRows = []) => {
       const hOut = pickFirst(lookup, [`hiddenoutput${i}`, `hiddenout${i}`]);
       if (hOut !== '' || hIn !== '') {
         testCases.push({
-          input: unescapeNewlines(hIn),
+          input: cleanImportedInput(hIn),
           expectedOutput: unescapeNewlines(hOut),
           isSample: false,
           explanation: '',

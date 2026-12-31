@@ -311,13 +311,29 @@ const prepareNormalizedTestCases = (testCases = [], files = []) =>
     _execStdin: normalizeDsaStdin(tc?.input ?? '', files)
   }));
 
+const stripWrappingQuotes = (text = '') => {
+  const s = String(text ?? '').trim();
+  if (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+  ) {
+    const q = s[0];
+    const inner = s.slice(1, -1);
+    // Only unwrap standalone quoted strings (leaves JSON arrays/multi-arg strings untouched)
+    if (!inner.includes(q)) return inner;
+  }
+  return s;
+};
+
 const normalizeOutput = (text = '') =>
-  String(text || '')
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((line) => line.replace(/\s+$/g, ''))
-    .join('\n')
-    .trim();
+  stripWrappingQuotes(
+    String(text || '')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((line) => line.replace(/\s+$/g, ''))
+      .join('\n')
+      .trim()
+  );
 
 const sanitizeWorkspaceFiles = (files = []) => {
   if (!Array.isArray(files) || files.length === 0) {
